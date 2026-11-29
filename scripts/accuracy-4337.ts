@@ -529,18 +529,23 @@ async function replay(item: string): Promise<void> {
   // (Every run of a preview at the EntryPoint is kept, and the one the preview shows is found among them by its gas
   // (keptRun): the last run made isn't always it. A later stand-in, a bundler tried and dropped, or the other form
   // of an EIP-7702 marker each ran after the one kept, and the line of a differing operation described that one.)
-  type Ran = { from: string; overrides: SimulationRequest['stateOverrides']; logs?: Log[]; gasUsed?: bigint };
+  type Ran = { from: string; overrides: SimulationRequest['stateOverrides']; logs?: Log[]; returnData?: string };
   let atEntryPoint: Ran[] = [];
   const runsOf = new WeakMap<object, Ran[]>();
   let ranAs: string | undefined, ranLogs: Log[] | undefined, ranOverrides: SimulationRequest['stateOverrides'];
   const noted = async <T,>(qs: SimulationRequest[], out: Promise<T>): Promise<T> => {
-    const results = await out, each = ([] as unknown[]).concat(results) as ({ logs?: Log[]; gasUsed?: bigint } | null | undefined)[];
-    qs.forEach((q, i) => { if (q.to?.toLowerCase() === EP) atEntryPoint.push({ from: q.from.toLowerCase(), overrides: q.stateOverrides, ...(each[i]?.logs?.length && { logs: each[i]!.logs }), ...(each[i]?.gasUsed !== undefined && { gasUsed: each[i]!.gasUsed }) }); });
+    const results = await out, each = ([] as unknown[]).concat(results) as ({ logs?: Log[]; returnData?: string } | null | undefined)[];
+    qs.forEach((q, i) => { if (q.to?.toLowerCase() === EP) atEntryPoint.push({ from: q.from.toLowerCase(), overrides: q.stateOverrides, ...(each[i]?.logs?.length && { logs: each[i]!.logs }), ...(each[i]?.returnData && { returnData: each[i]!.returnData }) }); });
     return results;
   };
   const keptRun = (q: Preview) => {
     const latestFirst = [...(runsOf.get(q) ?? atEntryPoint)].reverse();
-    const kept = latestFirst.find(r => r.gasUsed !== undefined && String(r.gasUsed) === q.simulation?.gasUsed) ?? latestFirst[0];
+    // (A UserOperation's preview has no simulation of its own to go by: it shows what the operation paid, which is a
+    // word of the run's result, the EntryPoint's ExecutionResult. The run whose result has it is the one shown.)
+    const paid = q.details.find(d => d.label === 'Gas cost (simulated)')?.raw;
+    const word = paid !== undefined && /^\d+$/.test(paid) && BigInt(paid) > 0n ? BigInt(paid).toString(16).padStart(64, '0') : undefined;
+    const has = (r: Ran) => { const hex = (r.returnData ?? '').slice(2).toLowerCase(); for (const from of [0, 8]) for (let i = from; word && i + 64 <= hex.length; i += 64) if (hex.slice(i, i + 64) === word) return true; return false; };
+    const kept = latestFirst.find(has) ?? latestFirst[0];
     ranAs = kept?.from; ranOverrides = kept?.overrides; ranLogs = kept?.logs ?? latestFirst.find(r => r.logs)?.logs;
   };
   const simulator = { simulate: (q: SimulationRequest) => noted([q], node.simulate(atBundlePrice(q))), simulateBatch: (qs: SimulationRequest[]) => noted(qs, node.simulateBatch(qs.map(atBundlePrice))),
@@ -649,7 +654,8 @@ async function replay(item: string): Promise<void> {
   let deferred = false;
   if ((BigInt(op.nonce) >> 64n) & 2n) {
     const impl = code.startsWith('0xef0100') ? `0x${code.slice(8, 48)}` : `0x${String(await atParent.call(CHAIN, 'eth_getStorageAt', [sender, ERC1967_SLOT, 'latest']).catch(() => '0x')).slice(-40)}`;
-    if (MODULAR_ACCOUNTS_V2.has(impl.toLowerCase())) { supplied = op.signature; deferred = true; }
+    // (Or one the operation itself deploys through Modular Account v2's factory: it has no code to read yet.)
+    if (MODULAR_ACCOUNTS_V2.has(impl.toLowerCase()) || op.initCode.slice(0, 42).toLowerCase() === '0x00000000000017c61b5bee81050ec8efc9c6fecd') { supplied = op.signature; deferred = true; }
   }
 
   // The request the owner signed, and who might have signed it.
@@ -786,6 +792,8 @@ async function replay(item: string): Promise<void> {
   let prefixDropped: string | undefined;
   let prefixUnpriced = false;
   const wholeOf = (q: Preview) => q.decoding.notes.some(x => /whole operation was simulated/.test(x));
+  /** The block's earlier transactions were run on a little over what each used, where on their own limits the operation didn't run whole (see `crowded`). */
+  let earlierOnLess = false;
   const earlierUnpaid = (q: Preview) => q.warnings.some(w => w.code === 'userop_simulation_failed' && /insufficient funds for gas \* price \+ value/.test(w.message));
   // The first three candidates, then the account itself if it wasn't one of them: a passkey wallet of any kind signs
   // as the account, whatever its signature's bytes recover as.
@@ -806,7 +814,7 @@ async function replay(item: string): Promise<void> {
     if (crowded && ran(p) && !wholeOf(p)) {
       const first = p;
       prefix = pricedBefore!; p = await previewOf(request(signer));
-      if (!wholeOf(p)) { prefix = ownBefore!; p = first; }
+      if (!wholeOf(p)) { prefix = ownBefore!; p = first; } else earlierOnLess = true;
     }
     // The whole operation's run refused for an earlier transaction that can't pay ("insufficient funds for gas * price
     // + value"), where its calls alone ran: the stand-ins for the signature change what the block's earlier
@@ -1044,7 +1052,7 @@ async function replay(item: string): Promise<void> {
   }
   rows.push({
     hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
-    ...(supplied && !walletStub && !deferred && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(deferred && { deferredAction: true }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
+    ...(supplied && !walletStub && !deferred && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(deferred && { deferredAction: true }), ...(earlierOnLess && { earlierOnLess: true }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
     // Where the account rejected the stand-in, who the preview says signs it instead (the stand-in's own reason).
     ...(whole && rejectedWhy(p) && { rejectedWhy: rejectedWhy(p) }),
     ...(nodeFailed && { nodeFailed: true }),
@@ -1222,14 +1230,18 @@ async function replay(item: string): Promise<void> {
       const lone = new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: block.number, time, feeRecipient: block.miner, ...randomness, baseFeePerGas: block.baseFeePerGas }, before: [], warm, ...(state && { state }) }) });
       const alone = async (overrides?: SimulationRequest['stateOverrides']) => {
         const run = (await lone.simulateBatch([{ ...mined, ...(overrides && { stateOverrides: { ...mined.stateOverrides, ...overrides } }) }]).catch(() => null))?.[0];
-        return run?.status === 'success' && opEvent(run.logs ?? []) ? movedOf(run.logs ?? []) : undefined;
+        // (Only a run whose calls went through says what it moves: one that reverts alone moves nothing either way.)
+        const event = run?.status === 'success' ? opEvent(run.logs ?? []) : undefined;
+        return event && BigInt(`0x${event.data.slice(66, 130)}`) === 1n ? movedOf(run!.logs ?? []) : undefined;
       };
       const effect = standInsEffect(diffs, asOwn?.moved, asUnder?.moved, { plain: await alone(), under: await alone(ranOverrides) });
       if (effect === 'own') row.warned = [row.warned, "tokens: the preview's stand-ins change what the operation itself moves (the mined operation alone, with none of the block's earlier transactions, moves other amounts with them than without)"].filter(Boolean).join('; ');
+      // (Not told apart, it isn't excused: the difference stands, with what is known of it.)
+      else if (effect === 'untold') row.warned = [row.warned, "tokens: with the preview's stand-ins in the block the mined operation has the preview's amounts, without them the receipt's; whether that is the block's earlier transactions or the operation's own run isn't told (alone, without them, its calls don't go through)"].filter(Boolean).join('; ');
       else {
         differs.splice(differs.indexOf('tokens'), 1);
         row.earlierUnderStandIns = true;
-        row.warned = [row.warned, `tokens (the block's earlier transactions under the preview's stand-ins: the mined operation run with them in the block has the preview's amounts; without them, the receipt's${effect === 'untold' ? "; it doesn't run without the block's earlier transactions, so the stand-ins' effect on its own run couldn't be told from theirs" : '; alone, with none of them, it moves the same with the stand-ins as without'})`].filter(Boolean).join('; ');
+        row.warned = [row.warned, "tokens (the block's earlier transactions under the preview's stand-ins: the mined operation run with them in the block has the preview's amounts; without them, the receipt's; alone, with none of them, it moves the same with the stand-ins as without)"].filter(Boolean).join('; ');
         if (!differs.length) delete row.differs;
       }
     }
@@ -1247,7 +1259,7 @@ async function replay(item: string): Promise<void> {
       // Why the preview has it failing, in its own words; what stood in for the signature, and the mined one's length
       // (a passkey's assertion is hundreds of bytes, a key's signature 65 and its wrappers); a run a second late.
       failing && `the preview: ${failing.message.slice(0, 220)}`,
-      row.standIn && `stand-in ${row.standIn}, the mined signature ${(op.signature.length - 2) / 2} bytes`, timeBumped && 'run a second after its block',
+      row.standIn && `stand-in ${row.standIn}, the mined signature ${(op.signature.length - 2) / 2} bytes`, timeBumped && 'run a second after its block', earlierOnLess && "the block's earlier transactions on a little over what each used (their limits left the block less than the bundle had)",
       shown.length ? `shows ${shown.join(', ').slice(0, 300)}` : 'shows no token moving', asMined,
       // Where the preview's run and the receipt part, by their events (an operation alone in its bundle).
       apart && `the first event apart: ${apart}`].filter(Boolean).join(' | ');
@@ -1325,7 +1337,7 @@ say(`  outcome ${count(r => r.outcome === true)}/${rows.length} | ran whole ${co
 if (count(r => !!r.session)) say(`  session keys' operations (SmartSession): ${count(r => !!r.session)} (${['OwnableValidator', 'K1MeeValidator'].map(v => `through ${v} ${count(r => r.sessionValidator === v)}`).join(', ')}), the stand-in validated for ${count(r => !!r.session && r.standIn === 'validated')}`);
 if (count(r => !!r.meeOwner)) say(`  owners' operations through their own K1MeeValidator in simple mode (Biconomy Nexus): ${count(r => !!r.meeOwner)}, the stand-in validated for ${count(r => !!r.meeOwner && r.standIn === 'validated')}`);
 if (count(r => !!r.deferredAction)) say(`  Modular Account v2's deferred actions (previewed with their own signatures): ${count(r => !!r.deferredAction)}, run whole for ${count(r => !!r.deferredAction && !!r.whole)}`);
-if (count(r => !!r.enableMode)) say(`  Kernel's enable mode (previewed with ${ENABLE_DUMMIES ? "the SDK's dummies for" : 'their own'} signatures): ${count(r => !!r.enableMode)}, the stand-in validated for ${count(r => !!r.enableMode && r.standIn === 'validated')}${count(r => r.standIn === 'as signed') ? `, run with the signatures as they were for ${count(r => r.standIn === 'as signed')} (no stand-in made)` : ''}`);
+if (count(r => !!r.enableMode)) say(`  Kernel's enable mode (previewed with ${ENABLE_DUMMIES ? "the SDK's dummies for" : 'their own'} signatures): ${count(r => !!r.enableMode)}, the stand-in validated for ${count(r => !!r.enableMode && r.standIn === 'validated')}${count(r => !!r.enableMode && r.standIn === 'as signed') ? `, run with the signatures as they were for ${count(r => !!r.enableMode && r.standIn === 'as signed')} (no stand-in made)` : ''}`);
 say(`  gas paid (for ${count(r => !!(g(r) as { gasless?: boolean } | undefined)?.gasless)} gasless operations, the gas used), of ${count(r => !!g(r))} compared: exact ${count(r => g(r)?.percent === 0)}, within 0.05% ${count(r => !!g(r) && g(r)!.percent !== 0 && Math.abs(g(r)!.percent) < 0.05)}, 0.5% ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 0.05 && Math.abs(g(r)!.percent) < 0.5)}, 5% ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 0.5 && Math.abs(g(r)!.percent) < 5)}, more ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 5)}`);
 say(`  token movements, of ${count(r => !!r.tokens)}: exact ${count(r => r.tokens === 'exact')}, within a gas-priced fee's rounding ${count(r => r.tokens === 'fee')}, within 2 base units (a share token's rounding) ${count(r => r.tokens === 'units')}, other ${count(r => r.tokens === 'other')}`);
 const nat = (r: Row) => r.native as { simulated: string; actual: string; match: string; mixed?: string } | undefined;

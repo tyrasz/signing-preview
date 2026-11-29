@@ -546,6 +546,19 @@ test('What chains do their own way: blob transactions, Arbitrum’s header, Poly
       return ran({ ...failing, gasUsed: 16_777_216n, revertReason: 'out of gas', basis: 'fork' as const, source: "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)" });
     } } });
   assert.deepEqual([stopped.simulation!.revertReason, unlimited], ["out of gas: of its gas limit (70,000,000) the code has 16,777,216 to run on here (the rest only pays for new state), and it needs more: a higher limit doesn't help", 0]);
+  // New state is paid for from what a limit holds over the cap, and from the code's gas once that is gone: a run
+  // that used up the cap may only have had too small a limit. The same call on all a block holds says which: where
+  // it goes through there, the limit is what was short ("a higher limit doesn't help" was said of a creation that
+  // ran on 19,500,000).
+  const LOCAL = "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)";
+  const tight = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: transfer, gas: hex(17_000_000n), chainId: '0xaa36a7' }] }, { now: NOW },
+    { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async (q: SimulationRequest) => (q.gas === 17_000_000n
+      ? ran({ ...failing, gasUsed: 16_777_216n, revertReason: 'out of gas', basis: 'fork' as const, source: LOCAL }) : ran({ gasUsed: 18_571_341n, basis: 'fork' as const, source: LOCAL })) } });
+  assert.equal(tight.simulation!.revertReason, 'out of gas: the gas limit (17,000,000) is below the 18,571,341 gas this call needs, new state included (what a limit holds over 16,777,216 pays for new state alone, and the code runs on the rest)');
+  // (A run that stopped short of the cap, or past it, isn't the cap's doing: left as it failed.)
+  const elsewhere = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: transfer, gas: hex(70_000_000n), chainId: '0xaa36a7' }] }, { now: NOW },
+    { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async () => ran({ ...failing, gasUsed: 30_000_000n, revertReason: 'out of gas', basis: 'fork' as const, source: LOCAL }) } });
+  assert.equal(elsewhere.simulation!.revertReason, 'out of gas');
   const succeeded = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: transfer, gas: hex(70_000_000n), chainId: '0xaa36a7' }] }, { now: NOW },
     { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async () => ran({ gasUsed: 35_000_000n, basis: 'fork' as const, source: "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)" }) } });
   assert.ok(succeeded.decoding.notes.some(n => n.startsWith("Simulated in a local EVM over this chain's latest state, in the next block.")), succeeded.decoding.notes.join(' | '));

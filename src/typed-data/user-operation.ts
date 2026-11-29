@@ -232,7 +232,10 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
   const origin = run.origin, sent = origin?.by === 'factory' ? "deployed accounts through this account's factory" : "sent this account's operations";
   // (Where validation reverts as that bundler too, on something else, only the calls are shown, and those run on
   // their own, from the EntryPoint: nothing shown is "simulated as sent by" it, and the note doesn't say so.)
-  if (origin?.bundler && origin.by === 'account' && run.rejected?.startsWith('AA23')) b.note(`Sent by ${origin.bundler}, a bundler that recently ${sent}, the account's validation gets past what stops it for anyone else (sent by another address, the transaction's origin, it reverts: ${origin.rejected}), so only bundlers it accepts can include this operation. The calls below are simulated on their own, not as that bundler's transaction.`);
+  // (So for any rejection of the run as that bundler; where the calls are then shown alone, that is said: a validation
+  // that reverts, or one that pays nothing toward its gas for a signature it refuses.)
+  const callsAlone = !!run.rejected && (run.rejected.startsWith('AA23') || (run.rejected.startsWith('AA21') && !!run.unpaid && !b.warnings.some(w => w.code === 'userop_cannot_prefund')));
+  if (origin?.bundler && origin.by === 'account' && run.rejected) b.note(`Sent by ${origin.bundler}, a bundler that recently ${sent}, the account's validation gets past what stops it for anyone else (sent by another address, the transaction's origin, it reverts: ${origin.rejected}), so only bundlers it accepts can include this operation.${callsAlone ? " The calls below are simulated on their own, not as that bundler's transaction." : ''}`);
   else if (origin?.bundler) b.note(`Simulated as sent by ${origin.bundler}, a bundler that recently ${sent}: sent by anyone else (the transaction's origin), ${origin.by === 'factory' ? "deploying the account fails" : "the account's validation reverts"} (${origin.rejected}), so only bundlers it accepts can include this operation.`);
   if (run.rejected) {
     const code = run.rejected.slice(0, 4);

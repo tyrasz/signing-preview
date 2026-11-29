@@ -21,7 +21,7 @@
 import { toFunctionSelector, type Hex } from 'viem';
 import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
-import { normalizeTransaction, previewTransaction } from '../evm/transaction.ts';
+import { decodeTransaction, normalizeTransaction, previewTransaction } from '../evm/transaction.ts';
 import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, modularAccountAdmin } from '../evm/modular-account.ts';
 import type { ApprovalChange, AssetChange, Preview } from '../types.ts';
 import { FAILS, TX_DETAILS, TX_ONLY } from './delegation.ts';
@@ -49,14 +49,15 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
   if (!ADDRESS.test(account) || nonce === null || deadline === null || !BYTES.test(call) || nonce >= 1n << 256n || deadline >= 1n << 48n) return null;
   const chainId = domainChainId(data) ?? env.context.chainId ?? null;
   const signer = env.signer?.toLowerCase() ?? null, mine = !!signer && sameAddress(signer, account);
-  const who = 'your account', its = 'your';
   const b = new PreviewBuilder();
   const network = chainId !== null ? { kind: 'evm' as const, chainId, name: chainName(chainId) } : null;
   const at = modularAccountNonce(nonce), now = Math.floor(env.now / 1000);
-  const never = deadline === 0n, when = never ? 'no deadline' : formatTimestamp(Number(deadline) * 1000), until = never ? '' : ` until ${when}`;
+  // (A deadline too far off to be a date, or more than a year away, is none in effect.)
+  const never = deadline === 0n, beyond = deadline > 253_402_300_799n, distant = !never && deadline > BigInt(Math.floor(env.now / 1000)) + 366n * 86_400n;
+  const when = never ? 'no deadline' : beyond ? 'a time that will not come' : formatTimestamp(Number(deadline) * 1000), until = never || beyond ? '' : ` until ${when}`;
   const by = at.direct ? `the direct-call validation of ${at.direct}` : `the account's validation ${at.entityId}`;
 
-  b.detail('Kind', `a deferred action: a call ${who} makes on itself at the start of a user operation that carries this signature (Modular Account v2)`);
+  b.detail('Kind', 'a deferred action: a call the account makes on itself at the start of a user operation that carries this signature (Modular Account v2)');
   b.detail('Account', mine ? `${account} (the address asked to sign)` : account, account);
   if (chainId !== null) b.detail('Chain', chainName(chainId), String(chainId));
   b.detail('Valid until', when, deadline.toString());
@@ -68,7 +69,7 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
     b.warn('caution', 'deferred_action_domain', `It is signed under a domain ${others.length ? `that also has ${others.map(o => `"${o}"`).join(', ')}` : domainType !== undefined && domainType !== DOMAIN ? `whose fields aren't Modular Account v2's (${domainType})` : 'that names no chain'}: a Modular Account v2 computes the hash over the chain and the account alone, and wouldn't take this signature for a deferred action. What contract takes it, and what it does with it, isn't known.`);
   if (chainId !== null && env.context.chainId && chainId !== env.context.chainId) b.warn('caution', 'chain_mismatch', `The signature is for ${chainName(chainId)}, but the wallet is on ${chainName(env.context.chainId)}.`);
   if (!at.deferred) b.warn('info', 'deferred_action_no_flag', "The nonce it names doesn't carry the deferred-action flag: the account reads no deferred action from an operation with that nonce, so as it is this signature has no use.");
-  if (never) b.warn('caution', 'deferred_action_no_deadline', `It has no deadline: whoever holds it can use it whenever an operation with that nonce can run (while sequence ${at.sequence} is the next of its key).`);
+  if (never || distant) b.warn('caution', 'deferred_action_no_deadline', `${never ? 'It has no deadline' : beyond ? 'Its deadline is a time that will not come' : `Its deadline is more than a year away (${when})`}: whoever holds it can use it whenever an operation with that nonce can run (while sequence ${at.sequence} is the next of its key).`);
   else if (deadline < BigInt(now)) b.warn('info', 'deferred_action_expired', 'Its deadline has passed: the EntryPoint refuses an operation that carries it.');
 
   // What the chain says: the account runs Modular Account v2, and who its owner key is.
@@ -94,6 +95,9 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
     } catch { b.note("Whether the account runs Modular Account v2, and who its owner key is, wasn't read."); }
   } else b.note("Whether the account runs Modular Account v2 wasn't checked (no RPC for this chain).");
 
+  // ("Your account" only for one read to run Modular Account v2: beside a warning that it runs other code, or none,
+  // or with nothing read of it, it is the account named.)
+  const who = known ? 'your account' : `the account ${shortAddress(account)}`, its = known ? 'your' : "the account's";
   // The call. One of the account's own functions that changes who acts for it is read as that; anything else is a
   // call the account makes on itself (execute, executeBatch: decoded and simulated as its own).
   let title: string | null = null, status: 'full' | 'partial' | 'opaque' = 'partial', also = '';
@@ -105,8 +109,10 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
     b.warn('caution', 'deferred_action_unread', 'Its call is shorter than a function selector: the account refuses it.');
     status = 'opaque';
   } else if (MODULAR_ACCOUNT_ADMIN.has(selector)) {
-    title = modularAccountAdmin(call, b, '', chainId ?? 0, who, env.now);
-    if (title) status = (known || !rpc) && !b.warnings.some(w => /doesn't know|can't read|doesn't read|isn't read/.test(w.message) && w.code.startsWith('modular_account')) ? 'full' : 'partial';
+    const read: { partial?: boolean } = {};
+    title = modularAccountAdmin(call, b, '', chainId ?? 0, who, env.now, account, read);
+    // (Read whole only for an account known to run Modular Account v2, with nothing of the call left unread.)
+    if (title) status = known && !read.partial ? 'full' : 'partial';
     else { asSigned(); status = 'opaque'; b.warn('danger', 'deferred_action_unread', `Its call is one of the account's own functions that change who controls it (${selector}), with arguments that couldn't be read: what it installs or changes can't be shown, and it may be full control of the account. Don't sign it unless you know what it does.`); }
     // Who signs the operation that carries it: the validation it installs, in the usual case.
     if (title && selector === INSTALL_VALIDATION && at.entityId !== undefined) {
@@ -118,6 +124,23 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
   } else if (chainId === null) {
     asSigned();
     b.warn('caution', 'deferred_action_unread', "Which chain it is for isn't part of what is signed, nor known to the wallet: its call can't be read for a chain. The account runs it on itself with the account's own authority.");
+  } else if (runsNone) {
+    // An account not deployed yet: the operation that carries this deploys it first, so the call is read for what it
+    // says (it can't be run on an address with no code: read as a call to one, a batch was "nothing would happen").
+    try {
+      const d = await decodeTransaction({ chainId, from: account, to: account, data: call, value: 0n, codeInPlace: true }, env.deps, { ...env.context, chainId, account: undefined, block: undefined, pinned: undefined, replay: undefined });
+      for (const x of d.b.details) if (x.label !== 'Account') b.detail(x.label, x.value, x.raw);
+      for (const w of d.b.warnings) b.also(w.severity, w.code, w.message);
+      for (const note of d.b.notes) b.note(note);
+      b.note("Not simulated: the account has no code yet. What is shown is what the call says, once the account is deployed.");
+      assetChanges = d.assetChanges;
+      title = d.title;
+      also = d.summary;
+    } catch {
+      asSigned();
+      b.warn('caution', 'deferred_action_unread', "The call couldn't be decoded here: it is shown as signed. The account runs it on itself with the account's own authority.");
+      status = 'opaque';
+    }
   } else try {
     const context = { ...env.context, chainId, account: undefined, block: undefined, pinned: undefined, replay: undefined };
     const p: Preview = await previewTransaction(normalizeTransaction({ from: account, to: account, value: '0x0', data: call }, context, account, chainId), env.deps, context, 'eth_sendTransaction');
@@ -141,8 +164,9 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
 
   b.note(`An off-chain signature: it costs nothing now. Whoever holds it can put it in a user operation with that nonce${until}, once (the nonce is then used): the account runs the call on itself, and then validates that operation with ${by}. Before then, only using that nonce for something else voids it.`);
   return {
-    title: `Sign a deferred action for your Modular Account ${shortAddress(account)}: ${title ?? `a call that isn't read (${call.length >= 10 ? selector : 'no selector'})`}`,
-    summary: `A Modular Account v2 deferred action: a user operation carrying this signature has ${shortAddress(account)} make this call on itself before the operation is validated${never ? '' : `, until ${when}`}.${also ? ` ${also}` : ''}`,
+    // ("Your Modular Account" only for one known to run it: beside a warning that it runs other code, or none, it isn't said.)
+    title: `Sign a deferred action for ${known ? 'your Modular Account' : 'the account'} ${shortAddress(account)}: ${title ?? `a call that isn't read (${call.length >= 10 ? selector : 'no selector'})`}`,
+    summary: `A Modular Account v2 deferred action: a user operation carrying this signature has ${shortAddress(account)} make this call on itself before the operation is validated${until ? `,${until}` : ''}.${also ? ` ${also}` : ''}`,
     decoder: 'modular_account_deferred_action', status, b, network, ...(assetChanges && { assetChanges }), ...(approvals?.length && { approvals }),
   };
 };

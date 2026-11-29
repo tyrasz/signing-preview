@@ -340,7 +340,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
     if (named) b.note(`Simulated on the state after ${blockText(named.number, named.time)}, in the block that followed: what the calls would have done then, not now.`);
     if (context.stateOverrides) b.warn('caution', 'state_overridden', overriddenWarning(context.stateOverrides));
     if (untraced) b.note(untraced);
-    if (r.basis === 'state' || r.basis === 'fork' || r.balancesRead) b.note(simulationNote({ basis: r.basis, tokensRead: r.tokensRead ?? 0, balancesRead: !!r.balancesRead }));
+    if (r.basis === 'state' || r.basis === 'fork' || r.balancesRead) b.note(simulationNote({ basis: r.basis, tokensRead: r.tokensRead ?? 0, balancesRead: !!r.balancesRead, source: r.source }));
     const basis = r.basis === 'state' || r.basis === 'fork' || r.balancesRead ? 'simulated_state' as const : 'simulated_events' as const;
     assetChanges = [...await netChanges(r.transfers, account, deps, b, basis), ...await nftChanges(r.nftTransfers ?? [], account, deps, b, basis)];
     // (An approval a call makes on its own target is one the call names: the others were set along the way.)
@@ -369,7 +369,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
     if (context.stateOverrides) b.warn('caution', 'state_overridden', overriddenWarning(context.stateOverrides));
     if (untraced) b.note(untraced);
     if (priced) b.note(pricedNote('calls', priced));
-    if (results[0].basis === 'state' || results[0].basis === 'fork' || results.some(r => r.balancesRead)) b.note(simulationNote({ basis: results[0].basis, tokensRead: Math.max(...results.map(r => r.tokensRead ?? 0)), balancesRead: results.some(r => r.balancesRead) }));
+    if (results[0].basis === 'state' || results[0].basis === 'fork' || results.some(r => r.balancesRead)) b.note(simulationNote({ basis: results[0].basis, tokensRead: Math.max(...results.map(r => r.tokensRead ?? 0)), balancesRead: results.some(r => r.balancesRead), source: results[0].source }));
     if (failed === -1) {
       // Net across the batch: an intermediate token received by one call and spent by the next nets out, and an
       // approval used up or revoked by a later call shows its final state. (Each call's warnings already cover

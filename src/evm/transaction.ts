@@ -11,7 +11,7 @@ import { expectedGasPrice, transactionChecks } from './tx-checks.ts';
 import { erc20Adapter, nativeAdapter, unknownCallAdapter } from './erc20.ts';
 import { abiAdapter } from './abi-adapter.ts';
 import { textCalldataAdapter } from './text.ts';
-import { accountCallAdapter, smartAccountAdapter } from './smart-account.ts';
+import { accountCallAdapter, modularAccountCallAdapter, smartAccountAdapter } from './smart-account.ts';
 import { entryPointAdapter } from './entry-point.ts';
 import { seaportTxAdapter } from './seaport.ts';
 import { safeExecAdapter } from './safe.ts';
@@ -79,6 +79,7 @@ export const ADAPTERS: Adapter[] = [
   erc20Adapter,
   universalRouterAdapter,
   accountCallAdapter,
+  modularAccountCallAdapter,
   abiAdapter,
   textCalldataAdapter,
   unknownCallAdapter,
@@ -375,8 +376,24 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     // allowance, where the chain gives it the cap whatever the limit. Set beside the local run that stopped at the
     // cap, it read "the gas limit (36,147,392) is below the 20,000,000 gas this call needs". What stops it is the
     // cap, and that is said.)
-    const capped = tx.gas !== undefined && tx.gas > ORDINARY_GAS_CAP && (sim.source.includes(OVER_THE_CAP_LOCALLY) || sim.source === LOCAL_RUN);
-    if (capped && sim.status === 'reverted' && /out of gas/i.test(sim.revertReason ?? '')) sim = { ...sim, revertReason: `out of gas: of its gas limit (${tx.gas!.toLocaleString('en-US')}) the code has ${ORDINARY_GAS_CAP.toLocaleString('en-US')} to run on here (the rest only pays for new state), and it needs more: a higher limit doesn't help` };
+    // Only on a chain whose blocks are Amsterdam's (a replay's local run on any other chain has no such cap), and
+    // only where the run used up exactly the cap: one that ran out paying for new state stopped short of it or past
+    // it, and a higher limit does help that (a creation of 12,000 bytes of code ran out on 17,000,000 and runs on
+    // 19,500,000). That one is left as it failed: the node's run on no limit says nothing of it either.
+    const capped = !!at?.header.amsterdam && tx.gas !== undefined && tx.gas > ORDINARY_GAS_CAP && (sim.source.includes(OVER_THE_CAP_LOCALLY) || sim.source === LOCAL_RUN);
+    if (capped && sim.status === 'reverted' && /out of gas/i.test(sim.revertReason ?? '') && sim.gasUsed === ORDINARY_GAS_CAP) {
+      // Whether a higher limit helps: new state is paid for from what a limit holds over the cap, and from the gas
+      // the code runs on once that is gone, so a run that used up the cap may only have had too small a limit. The
+      // same call on all a block holds says (a limit over the cap is run in the local EVM: OVER_THE_CAP_LOCALLY).
+      const most = at!.header.gasLimit;
+      const roomy = deps.simulator && most > tx.gas! && !context.pendingTransactions?.length && !replay
+        ? await deps.simulator.simulate({ ...simulationRequest(tx, d), gas: most, at, ...(context.stateOverrides && { stateOverrides: context.stateOverrides }) }).catch(() => null) : null;
+      const local = !!roomy && roomy.source.includes(OVER_THE_CAP_LOCALLY);
+      const limit = tx.gas!.toLocaleString('en-US'), cap = ORDINARY_GAS_CAP.toLocaleString('en-US');
+      sim = { ...sim, revertReason: local && roomy!.status === 'success' && roomy!.gasUsed !== undefined
+        ? `out of gas: the gas limit (${limit}) is below the ${roomy!.gasUsed.toLocaleString('en-US')} gas this call needs, new state included (what a limit holds over ${cap} pays for new state alone, and the code runs on the rest)`
+        : `out of gas: of its gas limit (${limit}) the code has ${cap} to run on here (the rest only pays for new state), and it needs more${local ? ": a higher limit doesn't help" : ''}` };
+    }
     else if (sim.status === 'reverted' && tx.gas !== undefined && !capped && deps.simulator && !context.pendingTransactions?.length && !replay && !/^gas limit too high/.test(sim.revertReason ?? '')) {
       try {
         const unlimited = await deps.simulator.simulate({ ...simulationRequest(tx, d), gas: undefined, ...(at && { at }), ...(context.stateOverrides && { stateOverrides: context.stateOverrides }) });
