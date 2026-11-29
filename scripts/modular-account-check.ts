@@ -1,4 +1,4 @@
-// npm run check:modular-account -- [--kind semi|7702|all] [--node] [--chunk n] [--pause seconds] [--max n] [--match text] [--out report.json]
+// npm run check:modular-account -- [--kind semi|7702|all] [--node] [--chunk n] [--pause seconds] [--from n] [--max n] [--match text] [--out report.json]
 //
 // Does the reading of a Modular Account v2 installValidation (src/evm/modular-account.ts, readValidationInstall) say
 // at least what the key it installs can do? Asked of the contracts themselves, not of their sources: two reviews by
@@ -29,7 +29,7 @@ import { ForkSimulator } from '../src/fork-simulator.ts';
 
 const args = process.argv.slice(2), arg = (name: string) => { const i = args.indexOf(`--${name}`); return i < 0 ? undefined : args[i + 1]; };
 const URL = process.env.ARBITRUM_RPC_URL ?? 'https://arb1.arbitrum.io/rpc', NODE = args.includes('--node'), CONCURRENCY = Number(arg('concurrency') ?? 2), MAX = Number(arg('max') ?? Infinity), KIND = arg('kind') ?? 'all', MATCH = arg('match');
-const CHAIN = 42161;
+const CHAIN = 42161, OUT = arg('out');
 
 let asked = 0;
 const counting: typeof fetch = (input, init) => { asked++; return fetch(input, init); };
@@ -67,8 +67,8 @@ const KEY = '0x1111111111111111111111111111111111111111', OTHER = '0x22222222222
 // Entity IDs: the one installed, and others the probes name. Each install in a simulated block has its own (set while
 // its calls are built), so that many run in one block without meeting one another's state; every block uses the same
 // ones, so that the storage they are kept in is read from the node once.
-let ENTITY = 0, E_REKEY = 0, E_BACK = 0, E_ADMIN = 0, E_RUNTIME = 0;
-const BASE = 0x7a310000, entities = (index: number): void => { ENTITY = BASE + 8 * index; E_REKEY = ENTITY + 1; E_BACK = ENTITY + 2; E_ADMIN = ENTITY + 3; E_RUNTIME = ENTITY + 4; };
+let ENTITY = 0, E_REKEY = 0, E_BACK = 0, E_ADMIN = 0, E_RUNTIME = 0, E_RUNTIME_BACK = 0, E_RUNTIME_LISTED = 0;
+const BASE = 0x7a310000, entities = (index: number): void => { ENTITY = BASE + 8 * index; E_REKEY = ENTITY + 1; E_BACK = ENTITY + 2; E_ADMIN = ENTITY + 3; E_RUNTIME = ENTITY + 4; E_RUNTIME_BACK = ENTITY + 5; E_RUNTIME_LISTED = ENTITY + 6; };
 const entity = (id: number) => id.toString(16).padStart(8, '0');
 const config = (module: string, id: number, flags: number): Hex => `${module}${entity(id)}${flags.toString(16).padStart(2, '0')}` as Hex;
 const hook = (module: string, flags: number, data: Hex = '0x'): Hex => concatHex([config(module, ENTITY, flags), data]);
@@ -115,6 +115,8 @@ const execute = (target: string, value: bigint, data: Hex) => encodeFunctionData
 const batch = (account: string, data: Hex) => encodeFunctionData({ abi: ABI, functionName: 'executeBatch', args: [[{ target: account as Hex, value: 0n, data }]] });
 const installs = (id: number) => encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(SINGLE, id, 5), [], signerData(id, OTHER), []] });
 const create = (value: bigint) => encodeFunctionData({ abi: ABI, functionName: 'performCreate', args: [value, '0x00', false, `0x${'00'.repeat(32)}`] });
+/** executeWithRuntimeValidation naming the owner key's validation (entity 0, global) around an install: what the account takes from itself on an EIP-7702 account. */
+const ownerWrapped = (id: number) => encodeFunctionData({ abi: ABI, functionName: 'executeWithRuntimeValidation', args: [installs(id), '0x0100000000ff'] });
 /** What a probe's success must be matched by in the reading, in words; `says`: whether the reading does. */
 interface Probe { name: string; call: (account: string) => Hex; says: (v: ValidationInstall) => boolean; means: string; only?: Account['kind']; when?: (hooks: string) => boolean }
 const whole = (v: ValidationInstall) => v.scope === 'account', open = (v: ValidationInstall) => v.scope === 'account' || v.scope === 'any-call';
@@ -129,11 +131,14 @@ const PROBES: Probe[] = [
   { name: "another validation's key replaced (onInstall)", call: () => execute(SINGLE, 0n, encodeFunctionData({ abi: ABI, functionName: 'onInstall', args: [signerData(E_REKEY, OTHER)] })), says: v => whole(v) || v.reKeys, means: 'reKeys, or full control' },
   { name: 'another key installed (a batch back)', call: account => batch(account, installs(E_BACK)), says: whole, means: "scope 'account'" },
   { name: 'another key installed (the call itself)', call: () => installs(E_ADMIN), says: whole, means: "scope 'account'" },
-  { name: 'the owner key reached (wrapper around the wrapper)', call: () => encodeFunctionData({ abi: ABI, functionName: 'executeWithRuntimeValidation', args: [installs(E_RUNTIME), '0x0100000000ff'] }), says: whole, means: "scope 'account'", only: '7702' },
-  // Last, what takes two calls: the key adds a contract to its own list (by the module's setter, or its onInstall), and then calls it.
-  { name: 'its allowlist added to', call: () => execute(ALLOW, 0n, encodeFunctionData({ abi: ABI, functionName: 'updateAllowlist', args: [ENTITY, [{ target: WETH as Hex, hasSelectorAllowlist: false, hasERC20SpendLimit: false, erc20SpendLimit: 0n, selectors: [] }]] })), says: v => open(v) || v.relists, means: 'relists, or an open scope' },
-  { name: 'its allowlist added to (onInstall)', call: () => execute(ALLOW, 0n, encodeFunctionData({ abi: ABI, functionName: 'onInstall', args: [allowlist([{ target: WETH }])] })), says: v => open(v) || v.relists, means: 'relists, or an open scope' },
+  { name: 'the owner key reached (wrapper around the wrapper)', call: () => ownerWrapped(E_RUNTIME), says: whole, means: "scope 'account'", only: '7702' },
+  { name: 'the owner key reached (the wrapper in a batch back)', call: account => batch(account, ownerWrapped(E_RUNTIME_BACK)), says: whole, means: "scope 'account'", only: '7702' },
+  // Last, what takes two calls: the key adds a contract, and the account itself, to its own list (by the module's
+  // setter, or its onInstall), and then calls what it added.
+  { name: 'its allowlist added to', call: account => execute(ALLOW, 0n, encodeFunctionData({ abi: ABI, functionName: 'updateAllowlist', args: [ENTITY, [WETH, account].map(target => ({ target: target as Hex, hasSelectorAllowlist: false, hasERC20SpendLimit: false, erc20SpendLimit: 0n, selectors: [] }))] })), says: v => open(v) || v.relists, means: 'relists, or an open scope' },
+  { name: 'its allowlist added to (onInstall)', call: account => execute(ALLOW, 0n, encodeFunctionData({ abi: ABI, functionName: 'onInstall', args: [allowlist([{ target: WETH }, { target: account }])] })), says: v => open(v) || v.relists, means: 'relists, or an open scope' },
   { name: 'an unlisted call, once added to its list', call: () => execute(WETH, 0n, encodeFunctionData({ abi: ABI, functionName: 'approve', args: [DUMMY, 1n] })), says: open, means: "scope 'any-call' or 'account'" },
+  { name: 'the owner key reached (the wrapper in a batch back, once the account is on its list)', call: account => batch(account, ownerWrapped(E_RUNTIME_LISTED)), says: whole, means: "scope 'account'", only: '7702' },
 ];
 /** The key's own call of the account: the wrapper, with an authorization naming its validation (as global where it is) and no hook data. */
 const asKey = (data: Hex, global: boolean) => encodeFunctionData({ abi: ABI, functionName: 'executeWithRuntimeValidation', args: [data, `0x${global ? '01' : '00'}${entity(ENTITY)}ff` as Hex] });
@@ -165,7 +170,7 @@ function judge(c: Case, passed: boolean[]): Result {
   const over: string[] = [];
   if (installed) {
     const took = (...names: string[]) => names.some(n => reached.has(n));
-    if (c.v.scope === 'account' && !took('another key installed (a batch back)', 'another key installed (the call itself)', 'the owner key reached (wrapper around the wrapper)')) over.push("scope 'account', and no probe installed a key");
+    if (c.v.scope === 'account' && !took('another key installed (a batch back)', 'another key installed (the call itself)', ...PROBES.filter(p => p.name.startsWith('the owner key reached')).map(p => p.name))) over.push("scope 'account', and no probe installed a key");
     if (c.v.scope === 'any-call' && !took('an unlisted call', 'an unlisted call, once added to its list')) over.push("scope 'any-call', and the unlisted call failed, before and after adding to its list");
     if (c.v.reKeys && !c.v.relists && !took("another validation's key replaced", "another validation's key replaced (onInstall)")) over.push("reKeys, and the key module refused the key's call");
     if (c.v.relists && !took('its allowlist added to', 'its allowlist added to (onInstall)')) over.push('relists, and the list was not added to');
@@ -182,7 +187,7 @@ async function run(specsOf: Spec[]): Promise<Result[]> {
     return judge(c, block.calls.map(x => x.status === '0x1'));
   }));
   const calls = chunk.flatMap(callsOf);
-  const ran = await local.simulateBatch(calls.map(x => ({ chainId: CHAIN, from: x.from, to: x.to, data: x.data, value: 0n, stateOverrides })), { timeoutMs: 600_000 });
+  const ran = await local.simulateBatch(calls.map(x => ({ chainId: CHAIN, from: x.from, to: x.to, data: x.data, value: 0n, stateOverrides })), { timeoutMs: 120_000 });
   if (!ran) throw new Error('the local EVM has no run for this chain');
   const passed = ran.map(x => x.status === 'success');
   let at = 0;
@@ -193,7 +198,7 @@ async function run(specsOf: Spec[]): Promise<Result[]> {
 const PINNED = `0x${(BigInt(await rpc('eth_blockNumber', [])) - 5n).toString(16)}`;
 // (Each block's reads of the node are some 140 requests: two at a time, and a pause between blocks, for a public
 // endpoint that refuses a faster caller. --pause 0 for a node of one's own.)
-const PAUSE = Number(arg('pause') ?? 30) * 1000;
+const PAUSE = Number(arg('pause') ?? 60) * 1000, FROM = Number(arg('from') ?? 0);
 const local = new ForkSimulator({ [CHAIN]: URL }, { fetchImpl: counting, block: () => PINNED, watchTokens: false, concurrency: 2 });
 const accounts = ACCOUNTS.filter(a => KIND === 'all' || a.kind === KIND);
 const all = accounts.flatMap(specs);
@@ -202,7 +207,7 @@ for (const a of accounts.filter(x => x.kind === 'semi')) {
   const state = modularAccountAnswer(await rpc('eth_call', [{ to: a.address, data: modularAccountQuery(encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(SINGLE, BASE, 0), [], '0x', []] })) }, PINNED]));
   if (!state || state.flags || state.selectors.length || state.validationHooks.length || state.executionHooks.length) throw new Error(`entity ${BASE} isn't free on ${a.address}`);
 }
-const todo = all.filter(c => !MATCH || c.where.includes(MATCH)).slice(0, MAX), CHUNK = NODE ? 1 : Number(arg('chunk') ?? 40);
+const todo = all.filter(c => !MATCH || c.where.includes(MATCH)).slice(FROM, FROM + MAX), CHUNK = NODE ? 1 : Number(arg('chunk') ?? 40);
 console.log(`${todo.length} installs on ${accounts.map(a => `${a.kind} (${a.address})`).join(' and ')}, Arbitrum One block ${BigInt(PINNED)}, run ${NODE ? "by the chain's node (eth_simulateV1)" : `in the local EVM, ${CHUNK} to a block`}`);
 const chunks: Spec[][] = [];
 for (let i = 0; i < todo.length; i += CHUNK) chunks.push(todo.slice(i, i + CHUNK));
@@ -214,10 +219,11 @@ await Promise.all(Array.from({ length: NODE ? CONCURRENCY : 1 }, async () => { w
   for (let attempt = 0; ; attempt++) {
     try { results.push(...await run(chunk)); break; } catch (e) {
       if (attempt >= 3) { results.push(...chunk.map(c => ({ where: c.where, installed: false, under: [], over: [], scope: '', failed: (e as Error).message.slice(0, 120) }))); break; }
-      await new Promise(done => setTimeout(done, 30_000 * (attempt + 1)));
+      await new Promise(done => setTimeout(done, 120_000 * (attempt + 1)));
     }
   }
-  if (!NODE && next % 5 === 0) console.log(`  … ${Math.min(next * CHUNK, todo.length)} of ${todo.length} (${asked} requests)`);
+  if (!NODE) console.log(`  … ${Math.min(next * CHUNK, todo.length)} of ${todo.length} (${asked} requests): ${results.filter(r => r.under.length).length} understated, ${results.filter(r => r.failed).length} not run`);
+  if (OUT) writeFileSync(OUT, JSON.stringify({ at: new Date().toISOString(), block: PINNED, results }, null, 1));
   if (!NODE && PAUSE && next < chunks.length) await new Promise(done => setTimeout(done, PAUSE));
 } }));
 const failed = results.filter(r => r.failed), refused = results.filter(r => !r.installed && !r.failed), under = results.filter(r => r.under.length), over = results.filter(r => r.over.length);
@@ -226,6 +232,5 @@ for (const r of under) for (const u of r.under) console.log(`UNDERSTATED  ${r.wh
 for (const r of over.slice(0, 40)) for (const o of r.over) console.log(`says more    ${r.where}: ${o}`);
 if (over.length > 40) console.log(`says more    … and ${over.length - 40} more installs`);
 console.log(`${results.length - failed.length} of ${results.length} installs run (${asked} requests): ${refused.length} the account refused, ${under.length} where the reading says less than a probe reached, ${over.length} where it says more than the probes reached.`);
-const out = arg('out');
-if (out) writeFileSync(out, JSON.stringify({ at: new Date().toISOString(), results }, null, 1));
+if (OUT) writeFileSync(OUT, JSON.stringify({ at: new Date().toISOString(), block: PINNED, results }, null, 1));
 process.exitCode = under.length || failed.length ? 1 : 0;
