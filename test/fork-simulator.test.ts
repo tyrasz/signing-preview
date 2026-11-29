@@ -1514,6 +1514,22 @@ test('Amsterdam (Glamsterdam) blocks run Amsterdam’s rules: what Sepolia’s n
   const GASLEFT = '0x00000000000000000000000000000000000c0de6';
   await chain.putCode(GASLEFT, '0x5a60005260206000f3');
   assert.equal(BigInt((await run({ to: GASLEFT, gas: 100_000n })).returnData!), 100_000n - 15_000n - 2n);
+  // A creation that one of the checks before it stops (its creator at the nonce limit, or sending more than it
+  // holds) makes no account, and needs no gas for one: on Sepolia's node (2026-11-29) each ran on 60,000 gas as on
+  // 400,000, took 12,014 gas (CREATE2 12,017) and returned 0, the transaction 27,046 in all (27,049). The EVM
+  // library charges the new account's state gas (183,600 there) first and gives it back after: it ran out of gas
+  // on anything under about 200,000.
+  const creating = (value: number, two: boolean) => `0x5a${two ? '6000' : ''}6000600061${value.toString(16).padStart(4, '0')}${two ? 'f5' : 'f0'}905a900360205260005260406000f3` as Hex;
+  let at = 0xc0de9000;
+  for (const two of [false, true]) for (const [why, value, nonce] of [['at the nonce limit', 0, '0xffffffffffffffff'], ['of more than it holds', 1000, undefined]] as const) for (const limit of [60_000n, 400_000n]) {
+    const creator = `0x${'00'.repeat(16)}${(at++).toString(16)}`;
+    const failed = await run({ to: creator, gas: limit, at: { block: '0x10', header: amsterdam, state: { [creator]: { code: creating(value, two), balance: '0xa', ...(nonce && { nonce }) } } } });
+    assert.deepEqual([failed.status, failed.gasUsed, BigInt(`0x${failed.returnData!.slice(2, 66)}`), BigInt(`0x${failed.returnData!.slice(66, 130)}`)], ['success', two ? 27_049n : 27_046n, 0n, two ? 12_017n : 12_014n], `${two ? 'CREATE2' : 'CREATE'} ${why}, on ${limit}`);
+  }
+  // One that would go through does need it: on 60,000 it runs out of gas, as on the node.
+  const maker = `0x${'00'.repeat(16)}${(at++).toString(16)}`;
+  const tooLittle = await run({ to: maker, gas: 60_000n, at: { block: '0x10', header: amsterdam, state: { [maker]: { code: creating(0, false), balance: '0xa' } } } });
+  assert.deepEqual([tooLittle.status, tooLittle.gasUsed], ['reverted', 60_000n]);
 });
 
 test('A traced preview, sent through the HTTP server, matches the API’s schema', async () => {

@@ -1021,12 +1021,27 @@ function combinationPrograms(chainId: number, amsterdam: boolean): Program[] {
     add('EXTCODEHASH, EXTCODESIZE and BALANCE of an account a call with no value touched', `00 00 00 00 00 ${touched} GAS CALL POP ${ret([`${touched} EXTCODEHASH`, `${touched} EXTCODESIZE`, `${touched} BALANCE`])}`);
     add('EXTCODEHASH of an account named by a SELFDESTRUCT with nothing to give', `00 00 00 00 00 ${giver} GAS CALL POP ${ret([`${named} EXTCODEHASH`, `${named} BALANCE`, gasOf(`${named} BALANCE POP`)])}`, { state });
     add('EXTCODEHASH and BALANCE of an account sent a wei in a call that then reverted', `00 00 00 00 00 ${reverter} GAS CALL POP ${ret([`${sentBack} EXTCODEHASH`, `${sentBack} BALANCE`, `${reverter} BALANCE`])}`, { state });
-    // (Not at the limit under Amsterdam, where the local EVM charges the new account's state gas before EIP-2681's
-    // check and the node doesn't: in a call given less than that charge, the node's CREATE pushes 0 and the local
-    // one runs out of gas.)
-    for (const [label, nonce] of [...(amsterdam ? [] : [['the nonce limit, 2^64-1 (EIP-2681: no creation, the gas kept)', 0xffffffffffffffffn] as const]), ['a nonce of 2^64-2', 0xfffffffffffffffen] as const]) {
+    // (At the limit under Amsterdam too, in a call given 100,000 gas: less than the new account's state gas, which
+    // the EVM library charged before EIP-2681's check and Sepolia's node doesn't ask for. The local EVM lends it:
+    // src/fork-simulator.ts, lendFailFastCreates. And the same after the creator has written a new slot, whose state
+    // gas has come out of the call's own gas by then; and for a creation of more than its creator holds.)
+    for (const [label, nonce] of [['the nonce limit, 2^64-1 (EIP-2681: no creation, the gas kept)', 0xffffffffffffffffn] as const, ['a nonce of 2^64-2', 0xfffffffffffffffen] as const]) {
       const creator = `0x${helper()}`;
       add(`CREATE by an account at ${label}`, `60 00 00 00 00 ${creator.slice(2)} 0186a0 CALL POP 60 00 RETURN`, { state: { [creator]: { code: assemble(`GAS 00 00 00 CREATE SWAP1 GAS SWAP1 SUB SWAP1 DUP1 EXTCODEHASH ${'40 MSTORE 20 MSTORE 00 MSTORE'} 60 00 RETURN`), nonce: `0x${nonce.toString(16)}` } } });
+    }
+    {
+      const measured = (create: string) => assemble(`GAS ${create} SWAP1 GAS SWAP1 SUB SWAP1 DUP1 EXTCODEHASH ${'40 MSTORE 20 MSTORE 00 MSTORE'} 60 00 RETURN`);
+      const limit = '0xffffffffffffffff';
+      for (const [label, code, nonce, gas] of [
+        ['CREATE of more than its creator holds, in a call given 100,000 gas', measured('00 00 03e8 CREATE'), undefined, '0186a0'],
+        ['CREATE2 by an account at the nonce limit, in a call given 100,000 gas', measured('2a 00 00 00 CREATE2'), limit, '0186a0'],
+        ['CREATE2 of more than its creator holds, in a call given 60,000 gas', measured('2a 00 00 03e8 CREATE2'), undefined, 'ea60'],
+        ['CREATE by an account at the nonce limit, after it wrote a new slot, in a call given 300,000 gas', assemble(`01 2a SSTORE GAS 00 00 00 CREATE SWAP1 GAS SWAP1 SUB SWAP1 DUP1 EXTCODEHASH ${'40 MSTORE 20 MSTORE 00 MSTORE'} 60 00 RETURN`), limit, '0493e0'],
+        ['CREATE of more than its creator holds, after it wrote and cleared a slot, in a call given 300,000 gas', assemble(`01 2a SSTORE 00 2a SSTORE GAS 00 00 03e8 CREATE SWAP1 GAS SWAP1 SUB SWAP1 DUP1 EXTCODEHASH ${'40 MSTORE 20 MSTORE 00 MSTORE'} 60 00 RETURN`), undefined, '0493e0'],
+      ] as const) {
+        const creator = `0x${helper()}`;
+        add(label, `60 00 00 00 00 ${creator.slice(2)} ${gas} CALL 00 MSTORE RETURNDATASIZE 00 20 RETURNDATACOPY GAS 80 MSTORE a0 00 RETURN`, { state: { [creator]: { code, balance: '0xa', ...(nonce && { nonce }) } } });
+      }
     }
     const creator = `0x${helper()}`, failed = getContractAddress({ from: creator as Hex, nonce: 0n }).toLowerCase(), next = getContractAddress({ from: creator as Hex, nonce: 1n }).toLowerCase();
     programs.push({ label: 'combination: EXTCODEHASH of the address a CREATE that reverted would have made, and of the next one made', to: creator,

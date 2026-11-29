@@ -14,7 +14,7 @@ import { readOperation, userOpHash } from '../src/userop-hash.ts';
 import { simulateOperation } from '../src/erc4337-sim.ts';
 import type { Dependencies, Preview, SimulationRequest, SimulationResult } from '../src/types.ts';
 import { codes, detail, NOW } from './helpers.ts';
-import { testChain } from './evm-chain.ts';
+import { compiled, testChain } from './evm-chain.ts';
 
 const EP = '0x0000000071727de22e5e9d8baf0edac6f37da032', EP6 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789';
 const OWNER = privateKeyToAccount('0x7777777777777777777777777777777777777777777777777777777777777777').address.toLowerCase();
@@ -1459,4 +1459,29 @@ test('An EIP-7702 account’s operation whose paymaster signed its initCode as t
   const init = await run(withCall, keccak256(`${PADDED}deadbeef` as Hex));
   assert.deepEqual([...new Set(inits)], [`${PADDED}deadbeef`]);
   assert.deepEqual([codes(init).includes('userop_paymaster_signature'), bareNote(init)], [false, false]);
+});
+
+test('An account delegating to Calibur’s other deployment is stood in for in Calibur’s form: the whole operation, not its calls alone', async () => {
+  // Calibur takes an operation's signature as (key hash, signature, hook data); its deployment at 0x…9b8f00 takes
+  // no other form, and a bare stand-in left such accounts' operations with only their calls simulated.
+  const user = privateKeyToAccount('0x9999999999999999999999999999999999999999999999999999999999999999').address.toLowerCase();
+  const CALIBUR = '0x000000009b1d0af20d8c6d0a44e162d11f9b8f00', UNKNOWN = '0x00000000000000000000000000000000ca11b0b0';
+  const code = `0x${compiled('WrappedSignatureAccount').evm.deployedBytecode.object}` as Hex;
+  await chain.putCode(CALIBUR, code);
+  await chain.putCode(UNKNOWN, code);
+  await chain.setBalance(user, E);
+  await chain.exec(usdc, call('mint', [user, 10_000_000n]));
+  const typed = JSON.stringify({ domain: { name: 'ERC4337', version: '1', chainId: 999, verifyingContract: EP8 }, primaryType: 'PackedUserOperation',
+    types: { EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
+      PackedUserOperation: [{ name: 'sender', type: 'address' }, { name: 'nonce', type: 'uint256' }, { name: 'initCode', type: 'bytes' }, { name: 'callData', type: 'bytes' }, { name: 'accountGasLimits', type: 'bytes32' }, { name: 'preVerificationGas', type: 'uint256' }, { name: 'gasFees', type: 'bytes32' }, { name: 'paymasterAndData', type: 'bytes' }] },
+    message: { sender: user, nonce: '0', initCode: '0x', callData: call('execute', [usdc, 0n, call('transfer', [BOB, 5_000_000n])]), accountGasLimits: concatHex([word(200_000n), word(200_000n)]), preVerificationGas: '50000', gasFees: concatHex([word(1_000_000_000n), word(2_000_000_000n)]), paymasterAndData: '0x' } });
+  const as = async (delegate: string) => { await chain.putCode(user, `0xef0100${delegate.slice(2)}` as Hex); return previewRequest({ method: 'eth_signTypedData_v4', params: [user, typed] }, { now: NOW }, deps); };
+  const whole = (p: Preview) => p.decoding.notes.some(n => /whole operation was simulated as EntryPoint v0\.8 runs it/.test(n));
+  const calibur = await as(CALIBUR);
+  assert.deepEqual([whole(calibur), usdcChange(calibur), codes(calibur).includes('userop_execution_reverts')], [true, ['out 5'], false], calibur.decoding.notes.join(' | '));
+  assert.ok(calibur.details.some(d => d.label === 'Gas cost (simulated)'));
+  // The same code somewhere the previewer doesn't know: a bare signature, which it refuses.
+  const unknown = await as(UNKNOWN);
+  assert.equal(whole(unknown), false);
+  assert.ok(unknown.decoding.notes.some(n => /validation reverts on a stand-in for the signature \(AA23 reverted/.test(n)), unknown.decoding.notes.join(' | '));
 });

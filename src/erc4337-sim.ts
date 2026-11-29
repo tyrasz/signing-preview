@@ -2906,6 +2906,10 @@ const STUB_SHAPES: Record<string, (c: StubContext) => Stub | Stub[] | Promise<St
   // root key, the account's own), the signature and no hook data, which costs a little more to validate than the
   // bare signature it also accepts (its verified source; seen so on Ethereum).
   '0x000000005c84f8fd50b21cac312528a64437030e': () => ({ signature: encodeAbiParameters([{ type: 'bytes32' }, { type: 'bytes' }, { type: 'bytes' }], [`0x${'00'.repeat(32)}`, STUB_SIGNATURE, '0x']) }),
+  // Its other deployment (src/evm/smart-account.ts, CALIBUR_CODES), which takes that form alone: on a bare signature
+  // its validation reverts (custom error 0x3b99b53d), and two operations on Ethereum (EntryPoint v0.8, 2026-11-28)
+  // had only their calls simulated for it. Their own signatures were in this form, the key's hash 0.
+  '0x000000009b1d0af20d8c6d0a44e162d11f9b8f00': () => ({ signature: encodeAbiParameters([{ type: 'bytes32' }, { type: 'bytes' }, { type: 'bytes' }], [`0x${'00'.repeat(32)}`, STUB_SIGNATURE, '0x']) }),
   // Alchemy's LightAccount v2.0.0 and MultiOwnerLightAccount v2.0.0 implementations (ERC-1967): a type byte, 0x00
   // for an EOA owner, then its signature over the personal_sign form of the hash (their verified sources; checked
   // on LightAccount: it validates the shape as signed by its owner).

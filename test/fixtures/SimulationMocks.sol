@@ -312,6 +312,26 @@ contract OwnBundlerFeePaymaster {
         token.transferFrom(abi.decode(context, (address)), address(this), 36540);
     }
 }
+/// An EIP-7702 delegate that takes an operation's signature only as Uniswap's Calibur does: the key's hash (0 for the
+/// account's own key), the signature and hook data, ABI-encoded. Any other shape reverts.
+contract WrappedSignatureAccount {
+    error NotWrapped();
+    function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256 missing) external returns (uint256) {
+        if (missing > 0) { (bool paid, ) = payable(msg.sender).call{value: missing}(""); paid; }
+        bytes calldata s = op.signature;
+        if (s.length != 0x100 || bytes32(s[0x20:0x40]) != bytes32(uint256(0x60))) revert NotWrapped();
+        (bytes32 keyHash, bytes memory sig, ) = abi.decode(s, (bytes32, bytes, bytes));
+        if (keyHash != bytes32(0) || sig.length != 65) return 1;
+        bytes32 r; bytes32 ss; uint8 v;
+        assembly { r := mload(add(sig, 32)) ss := mload(add(sig, 64)) v := byte(0, mload(add(sig, 96))) }
+        return ecrecover(hash, v, r, ss) == address(this) ? 0 : 1;
+    }
+    function execute(address to, uint256 value, bytes calldata data) external {
+        (bool ok, bytes memory r) = to.call{value: value}(data);
+        if (!ok) assembly { revert(add(r, 32), mload(r)) }
+    }
+    receive() external payable {}
+}
 /// A paymaster whose approval covers the operation's initCode as its bytes are sent, as paymasters that hash the
 /// operation's fields themselves do: its data names the hash of the initCode it approved, and the same operation
 /// with its initCode in another form (an EIP-7702 account's marker, padded or not) fails its signature.

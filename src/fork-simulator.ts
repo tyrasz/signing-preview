@@ -1449,6 +1449,50 @@ function repayCallers(evm: EVM): GasBack {
   return back;
 }
 
+const LENT = Symbol.for('signing-preview.lentForCreate');
+/**
+ * Under Amsterdam the EVM library charges a CREATE or CREATE2 the new account's state gas (183,600 on Sepolia) before
+ * the checks that stop one without running anything (its creator at the nonce limit, sending more than it holds,
+ * 1,024 calls deep), and gives it back once they have: a creation that makes no account runs out of gas where its
+ * call hasn't that much to lend. The chain's node doesn't ask for it. Measured on Sepolia's (2026-11-29), CREATE and
+ * CREATE2 by an account at the nonce limit and of more than the account holds, in a call given 60,000, 100,000,
+ * 150,000 and 400,000 gas: each ran, made nothing, and took 12,014 gas (CREATE2 12,017) whatever it was given, where
+ * the library ran out on all but the 400,000. So where one of those checks will stop the creation, the call is lent
+ * what the charge takes out of its own gas, for the length of the opcode: the charge and its return go through as
+ * the library makes them, and the loan is taken back after. Only the charge: gas the creation needs otherwise (its
+ * memory, its initcode's words) it has to have, and one that hasn't runs out as before.
+ */
+function lendFailFastCreates(evm: EVM): void {
+  type Frame = GasFrame & { [LENT]?: bigint; env: { depth: number; contract: { balance: bigint; nonce: bigint } } };
+  const map = (evm as unknown as { _opcodeMap: ({ opHandler: (frame: Frame, common: unknown) => unknown; gasHandler: (frame: Frame, gas: bigint, common: { param(name: string): bigint | number }) => Promise<bigint> | bigint } | undefined)[] })._opcodeMap;
+  const LOAN = 1n << 48n;
+  for (const opcode of [0xf0, 0xf5]) {
+    const entry = map[opcode];
+    if (!entry?.gasHandler) continue;
+    const price = entry.gasHandler, run = entry.opHandler;
+    entry.gasHandler = async (frame, gas, common) => {
+      const value = frame.stack.peek(1)[0];
+      const stops = frame.env.depth >= Number(common.param('stackLimit')) || frame.env.contract.balance < value || frame.env.contract.nonce >= 0xffffffffffffffffn;
+      if (!stops) return price(frame, gas, common);
+      const spilled = frame.stateGasSpilled;
+      frame.gasLeft += LOAN;
+      let rest: bigint;
+      try { rest = await price(frame, gas, common); } catch (e) { frame.gasLeft -= LOAN; throw e; }
+      // What the charge took from the call's own gas is lent; the rest of the loan goes back now, so that the gas
+      // the opcode still has to pay (`rest`) is checked against what the call has.
+      const lent = frame.stateGasSpilled - spilled;
+      frame.gasLeft -= LOAN - lent;
+      frame[LENT] = lent;
+      return rest;
+    };
+    entry.opHandler = async (frame, common) => {
+      try { return await run(frame, common); } finally {
+        if (frame[LENT] !== undefined) { frame.gasLeft -= frame[LENT]; frame[LENT] = undefined; }
+      }
+    };
+  }
+}
+
 /** EIP-7825: the most ordinary gas a transaction may use. Under Amsterdam, gas over it pays for new state only. */
 const REGULAR_GAS_CAP = 16_777_216n;
 /** The EVM library's per-transaction state-gas fields (EIP-8037), which its transaction runner sets before a call. */
@@ -2378,6 +2422,7 @@ export class ForkSimulator implements Simulator {
     });
     // What a cleared slot gives back reaches the caller that paid for it, as on the chain (see repayCallers).
     const gasBack = profile.hardfork === 'amsterdam' ? repayCallers(evm) : undefined;
+    if (profile.hardfork === 'amsterdam') lendFailFastCreates(evm);
     // Only the calls themselves are traced, not the balance and approval reads around them.
     let trace: StorageStep[] | undefined, callIndex = 0, recording = false;
     if (this.opts.trace) {
