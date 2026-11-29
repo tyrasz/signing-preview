@@ -1,11 +1,13 @@
-// npm run check:modular-account -- [--kind semi|7702|all] [--concurrency n] [--max n] [--match text] [--out report.json]
+// npm run check:modular-account -- [--kind semi|7702|all] [--node] [--chunk n] [--pause seconds] [--max n] [--match text] [--out report.json]
 //
 // Does the reading of a Modular Account v2 installValidation (src/evm/modular-account.ts, readValidationInstall) say
 // at least what the key it installs can do? Asked of the contracts themselves, not of their sources: two reviews by
 // reading each found a dozen requests that read as less than they were.
 //
 // For each of a grid of installs (flags, the account functions given, Alchemy's hooks and allowlists of several
-// shapes), one eth_simulateV1 on Arbitrum One:
+// shapes), one block simulated on Arbitrum One's state, in the local EVM (ForkSimulator, at a block a few behind the
+// chain's head: the contracts' code and storage are read from the node once and kept), or with --node by the chain's
+// own node (eth_simulateV1; the public node's rate limit makes that slow, so it is for a sample to compare with):
 //   1. the account installs the validation, calling itself (a semi-modular account that is live there, and an address
 //      given the EIP-7702 delegate's code for the simulation);
 //   2. then, in the same simulated block, the installed key calls the account through executeWithRuntimeValidation
@@ -23,11 +25,14 @@
 import { writeFileSync } from 'node:fs';
 import { concatHex, encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters, toFunctionSelector, type Hex } from 'viem';
 import { modularAccountAnswer, modularAccountQuery, readValidationInstall, type ValidationInstall } from '../src/evm/modular-account.ts';
+import { ForkSimulator } from '../src/fork-simulator.ts';
 
 const args = process.argv.slice(2), arg = (name: string) => { const i = args.indexOf(`--${name}`); return i < 0 ? undefined : args[i + 1]; };
-const URL = process.env.ARBITRUM_RPC_URL ?? 'https://arb1.arbitrum.io/rpc', CONCURRENCY = Number(arg('concurrency') ?? 2), MAX = Number(arg('max') ?? Infinity), KIND = arg('kind') ?? 'all', MATCH = arg('match');
+const URL = process.env.ARBITRUM_RPC_URL ?? 'https://arb1.arbitrum.io/rpc', NODE = args.includes('--node'), CONCURRENCY = Number(arg('concurrency') ?? 2), MAX = Number(arg('max') ?? Infinity), KIND = arg('kind') ?? 'all', MATCH = arg('match');
+const CHAIN = 42161;
 
 let asked = 0;
+const counting: typeof fetch = (input, init) => { asked++; return fetch(input, init); };
 async function rpc(method: string, params: unknown[]): Promise<any> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -59,8 +64,11 @@ const SEMI = '0x000000000000c5a9089039570dd36455b5c07383', DELEGATE = '0x6900770
 const USDC = '0xaf88d065e77c8cc2239327c5edb3a432268e5831', WETH = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1';
 // The installed key, another key, an address nothing lists, and one given to a list as a target that takes coin.
 const KEY = '0x1111111111111111111111111111111111111111', OTHER = '0x2222222222222222222222222222222222222222', STRANGER = '0x3333333333333333333333333333333333333333', LISTED = '0x4444444444444444444444444444444444444444', DUMMY = '0x5555555555555555555555555555555555555555';
-// Entity IDs: the one installed, and others the probes name (each checked to be free on the account).
-const ENTITY = 0x7a31c9e5, E_REKEY = 0x7a31c9e6, E_BACK = 0x7a31c9e7, E_ADMIN = 0x7a31c9e8, E_RUNTIME = 0x7a31c9e9;
+// Entity IDs: the one installed, and others the probes name. Each install in a simulated block has its own (set while
+// its calls are built), so that many run in one block without meeting one another's state; every block uses the same
+// ones, so that the storage they are kept in is read from the node once.
+let ENTITY = 0, E_REKEY = 0, E_BACK = 0, E_ADMIN = 0, E_RUNTIME = 0;
+const BASE = 0x7a310000, entities = (index: number): void => { ENTITY = BASE + 8 * index; E_REKEY = ENTITY + 1; E_BACK = ENTITY + 2; E_ADMIN = ENTITY + 3; E_RUNTIME = ENTITY + 4; };
 const entity = (id: number) => id.toString(16).padStart(8, '0');
 const config = (module: string, id: number, flags: number): Hex => `${module}${entity(id)}${flags.toString(16).padStart(2, '0')}` as Hex;
 const hook = (module: string, flags: number, data: Hex = '0x'): Hex => concatHex([config(module, ENTITY, flags), data]);
@@ -69,8 +77,8 @@ type Input = { target: string; selectors?: Hex[]; limit?: bigint };
 const allowlist = (inputs: Input[]) => encodeAbiParameters(parseAbiParameters('uint32, (address target, bool hasSelectorAllowlist, bool hasERC20SpendLimit, uint256 erc20SpendLimit, bytes4[] selectors)[]'),
   [ENTITY, inputs.map(i => ({ target: i.target as Hex, hasSelectorAllowlist: !!i.selectors, hasERC20SpendLimit: i.limit !== undefined, erc20SpendLimit: i.limit ?? 0n, selectors: i.selectors ?? [] }))]);
 const FAR = 4_000_000_000;   // (a validUntil the simulated block is before, and a date: the year 2096)
-const timeRange = hook(TIME, 1, encodeAbiParameters(parseAbiParameters('uint32, uint48, uint48'), [ENTITY, FAR, 0]));
-const nativeLimit = [hook(LIMIT, 1, encodeAbiParameters(parseAbiParameters('uint32, uint256'), [ENTITY, 10n ** 17n])), hook(LIMIT, 4)];
+const timeRange = () => hook(TIME, 1, encodeAbiParameters(parseAbiParameters('uint32, uint48, uint48'), [ENTITY, FAR, 0]));
+const nativeLimit = () => [hook(LIMIT, 1, encodeAbiParameters(parseAbiParameters('uint32, uint256'), [ENTITY, 10n ** 17n])), hook(LIMIT, 4)];
 
 // ── The grid ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -92,10 +100,10 @@ const lists = (account: string): Record<string, Input[]> => ({
   'an address that takes coin, selector 0': [{ target: LISTED, selectors: ['0x00000000'] }],
 });
 function hookSets(account: string): Record<string, Hex[]> {
-  const sets: Record<string, Hex[]> = { 'no hooks': [], 'time range': [timeRange], 'native limit': nativeLimit };
+  const sets: Record<string, Hex[]> = { 'no hooks': [], 'time range': [timeRange()], 'native limit': nativeLimit() };
   for (const [name, list] of Object.entries(lists(account))) {
     sets[`allowlist at validation (${name})`] = [hook(ALLOW, 1, allowlist(list))];
-    sets[`allowlist both, time range, native limit (${name})`] = [hook(ALLOW, 1, allowlist(list)), hook(ALLOW, 4), timeRange, ...nativeLimit];
+    sets[`allowlist both, time range, native limit (${name})`] = [hook(ALLOW, 1, allowlist(list)), hook(ALLOW, 4), timeRange(), ...nativeLimit()];
   }
   sets['allowlist before execution only'] = [hook(ALLOW, 4, allowlist([{ target: USDC }]))];
   return sets;
@@ -132,25 +140,28 @@ const asKey = (data: Hex, global: boolean) => encodeFunctionData({ abi: ABI, fun
 
 // ── The run ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-interface Case { account: Account; flags: number; functions: string; hooks: string; install: Hex; v: ValidationInstall }
-function cases(account: Account): Case[] {
-  const out: Case[] = [];
-  for (const flags of FLAGS) for (const [functions, selectors] of Object.entries(FUNCTIONS)) for (const [hooks, list] of Object.entries(hookSets(account.address))) {
-    const cfg = config(SINGLE, ENTITY, flags), data = signerData(ENTITY, KEY);
-    const v = readValidationInstall(cfg, selectors, data, list, { account: account.address, runs: account.runs, existing: { flags: 0, selectors: [], validationHooks: [], executionHooks: [] } });
-    out.push({ account, flags, functions, hooks, install: encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [cfg, selectors, data, list] }), v });
-  }
+interface Spec { account: Account; flags: number; functions: string; hooks: string; where: string }
+interface Case extends Spec { install: Hex; v: ValidationInstall; probes: { probe: Probe; data: Hex }[] }
+/** The grid for an account. */
+function specs(account: Account): Spec[] {
+  const out: Spec[] = [];
+  for (const flags of FLAGS) for (const functions of Object.keys(FUNCTIONS)) for (const hooks of Object.keys(hookSets(account.address))) out.push({ account, flags, functions, hooks, where: `${account.kind}, flags ${flags}, [${functions}], ${hooks}` });
   return out;
 }
+/** An install of the grid under the entity IDs of its place in a block: its calldata, its reading, and the calls its key then makes. */
+function build(spec: Spec, place: number): Case {
+  entities(place);
+  const { account } = spec, selectors = FUNCTIONS[spec.functions], list = hookSets(account.address)[spec.hooks], cfg = config(SINGLE, ENTITY, spec.flags), data = signerData(ENTITY, KEY);
+  const v = readValidationInstall(cfg, selectors, data, list, { account: account.address, runs: account.runs, existing: { flags: 0, selectors: [], validationHooks: [], executionHooks: [] } });
+  const probes = PROBES.filter(p => (!p.only || p.only === account.kind) && (!p.when || p.when(spec.hooks))).map(probe => ({ probe, data: asKey(probe.call(account.address), v.global) }));
+  return { ...spec, install: encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [cfg, selectors, data, list] }), v, probes };
+}
 interface Result { where: string; installed: boolean; under: string[]; over: string[]; scope: string; failed?: string }
-async function run(c: Case): Promise<Result> {
-  const probes = PROBES.filter(p => (!p.only || p.only === c.account.kind) && (!p.when || p.when(c.hooks)));
-  const where = `${c.account.kind}, flags ${c.flags}, [${c.functions}], ${c.hooks}`;
-  const calls = [{ from: c.account.address, to: c.account.address, data: c.install }, ...probes.map(p => ({ from: KEY, to: c.account.address, data: asKey(p.call(c.account.address), c.v.global) }))];
-  const [block] = await rpc('eth_simulateV1', [{ blockStateCalls: [{ stateOverrides: { [c.account.address]: { balance: '0xde0b6b3a7640000', ...c.account.overrides } }, calls }], validation: false }, 'latest']) as [{ calls: { status: string }[] }];
-  const installed = block.calls[0].status === '0x1', under: string[] = [], reached = new Set<string>();
-  if (installed) for (const [i, p] of probes.entries()) if (block.calls[i + 1].status === '0x1') { reached.add(p.name); if (!p.says(c.v)) under.push(`${p.name} succeeded, and the reading doesn't say so (${p.means}): scope ${c.v.scope}, lifts [${c.v.lifts}], reKeys ${c.v.reKeys}, relists ${c.v.relists}, creates ${c.v.creates}/${c.v.createsUncounted}`); }
-  // What the reading says that no probe reached (by the runtime path alone): listed, not a failure.
+/** What a run of an install's calls says of its reading: `passed` for the install and then each probe. */
+function judge(c: Case, passed: boolean[]): Result {
+  const installed = passed[0], under: string[] = [], reached = new Set<string>();
+  if (installed) for (const [i, { probe: p }] of c.probes.entries()) if (passed[i + 1]) { reached.add(p.name); if (!p.says(c.v)) under.push(`${p.name} succeeded, and the reading doesn't say so (${p.means}): scope ${c.v.scope}, lifts [${c.v.lifts}], reKeys ${c.v.reKeys}, relists ${c.v.relists}, creates ${c.v.creates}/${c.v.createsUncounted}`); }
+  // What the reading says that no probe reached (by the runtime path alone, in the calls tried): listed, not a failure.
   const over: string[] = [];
   if (installed) {
     const took = (...names: string[]) => names.some(n => reached.has(n));
@@ -159,20 +170,56 @@ async function run(c: Case): Promise<Result> {
     if (c.v.reKeys && !c.v.relists && !took("another validation's key replaced", "another validation's key replaced (onInstall)")) over.push("reKeys, and the key module refused the key's call");
     if (c.v.relists && !took('its allowlist added to', 'its allowlist added to (onInstall)')) over.push('relists, and the list was not added to');
   }
-  return { where, installed, under, over, scope: c.v.scope };
+  return { where: c.where, installed, under, over, scope: c.v.scope };
+}
+const callsOf = (c: Case) => [{ from: c.account.address, to: c.account.address, data: c.install }, ...c.probes.map(p => ({ from: KEY, to: c.account.address, data: p.data }))];
+const stateOverrides = Object.fromEntries(ACCOUNTS.map(a => [a.address, { balance: '0x3635c9adc5dea00000', ...a.overrides }]));
+/** A chunk of installs in one simulated block of the local EVM (each under its own entity IDs), or, by the node, one install to a request (its node takes thirty calls). */
+async function run(specsOf: Spec[]): Promise<Result[]> {
+  const chunk = specsOf.map(build);
+  if (NODE) return Promise.all(chunk.map(async c => {
+    const [block] = await rpc('eth_simulateV1', [{ blockStateCalls: [{ stateOverrides, calls: callsOf(c) }], validation: false }, PINNED]) as [{ calls: { status: string }[] }];
+    return judge(c, block.calls.map(x => x.status === '0x1'));
+  }));
+  const calls = chunk.flatMap(callsOf);
+  const ran = await local.simulateBatch(calls.map(x => ({ chainId: CHAIN, from: x.from, to: x.to, data: x.data, value: 0n, stateOverrides })), { timeoutMs: 600_000 });
+  if (!ran) throw new Error('the local EVM has no run for this chain');
+  const passed = ran.map(x => x.status === 'success');
+  let at = 0;
+  return chunk.map(c => { const n = c.probes.length + 1, r = judge(c, passed.slice(at, at + n)); at += n; return r; });
 }
 
+// One block for the whole run, a few behind the head (so that every read of it is of settled state).
+const PINNED = `0x${(BigInt(await rpc('eth_blockNumber', [])) - 5n).toString(16)}`;
+// (Each block's reads of the node are some 140 requests: two at a time, and a pause between blocks, for a public
+// endpoint that refuses a faster caller. --pause 0 for a node of one's own.)
+const PAUSE = Number(arg('pause') ?? 30) * 1000;
+const local = new ForkSimulator({ [CHAIN]: URL }, { fetchImpl: counting, block: () => PINNED, watchTokens: false, concurrency: 2 });
 const accounts = ACCOUNTS.filter(a => KIND === 'all' || a.kind === KIND);
-// The entity IDs used must be free on the live account (one read each), or the installs would add to what is there.
-for (const a of accounts.filter(x => x.kind === 'semi')) for (const id of [ENTITY, E_REKEY, E_BACK, E_ADMIN, E_RUNTIME]) {
-  const state = modularAccountAnswer(await rpc('eth_call', [{ to: a.address, data: modularAccountQuery(encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(SINGLE, id, 0), [], '0x', []] })) }, 'latest']));
-  if (!state || state.flags || state.selectors.length || state.validationHooks.length || state.executionHooks.length) throw new Error(`entity ${id} isn't free on ${a.address}`);
+const all = accounts.flatMap(specs);
+// The entity IDs are taken from a range no account is likely to use; the first is checked to be free on the live one.
+for (const a of accounts.filter(x => x.kind === 'semi')) {
+  const state = modularAccountAnswer(await rpc('eth_call', [{ to: a.address, data: modularAccountQuery(encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(SINGLE, BASE, 0), [], '0x', []] })) }, PINNED]));
+  if (!state || state.flags || state.selectors.length || state.validationHooks.length || state.executionHooks.length) throw new Error(`entity ${BASE} isn't free on ${a.address}`);
 }
-const todo = accounts.flatMap(cases).filter(c => !MATCH || `${c.account.kind}, flags ${c.flags}, [${c.functions}], ${c.hooks}`.includes(MATCH)).slice(0, MAX);
-console.log(`${todo.length} installs on ${accounts.map(a => `${a.kind} (${a.address})`).join(' and ')}, ${URL.replace(/^https?:\/\//, '').split('/')[0]}`);
+const todo = all.filter(c => !MATCH || c.where.includes(MATCH)).slice(0, MAX), CHUNK = NODE ? 1 : Number(arg('chunk') ?? 40);
+console.log(`${todo.length} installs on ${accounts.map(a => `${a.kind} (${a.address})`).join(' and ')}, Arbitrum One block ${BigInt(PINNED)}, run ${NODE ? "by the chain's node (eth_simulateV1)" : `in the local EVM, ${CHUNK} to a block`}`);
+const chunks: Spec[][] = [];
+for (let i = 0; i < todo.length; i += CHUNK) chunks.push(todo.slice(i, i + CHUNK));
 const results: Result[] = [];
 let next = 0;
-await Promise.all(Array.from({ length: CONCURRENCY }, async () => { while (next < todo.length) { const c = todo[next++]; if (next % 200 === 0) console.log(`  … ${next} of ${todo.length}`); try { results.push(await run(c)); } catch (e) { results.push({ where: `${c.account.kind}, flags ${c.flags}, [${c.functions}], ${c.hooks}`, installed: false, under: [], over: [], scope: c.v.scope, failed: (e as Error).message.slice(0, 120) }); } } }));
+await Promise.all(Array.from({ length: NODE ? CONCURRENCY : 1 }, async () => { while (next < chunks.length) {
+  const chunk = chunks[next++];
+  // (A block the node refuses the reads of, for its rate limit, is run again after a pause: three times, then left.)
+  for (let attempt = 0; ; attempt++) {
+    try { results.push(...await run(chunk)); break; } catch (e) {
+      if (attempt >= 3) { results.push(...chunk.map(c => ({ where: c.where, installed: false, under: [], over: [], scope: '', failed: (e as Error).message.slice(0, 120) }))); break; }
+      await new Promise(done => setTimeout(done, 30_000 * (attempt + 1)));
+    }
+  }
+  if (!NODE && next % 5 === 0) console.log(`  … ${Math.min(next * CHUNK, todo.length)} of ${todo.length} (${asked} requests)`);
+  if (!NODE && PAUSE && next < chunks.length) await new Promise(done => setTimeout(done, PAUSE));
+} }));
 const failed = results.filter(r => r.failed), refused = results.filter(r => !r.installed && !r.failed), under = results.filter(r => r.under.length), over = results.filter(r => r.over.length);
 for (const r of failed) console.log(`not run      ${r.where}: ${r.failed}`);
 for (const r of under) for (const u of r.under) console.log(`UNDERSTATED  ${r.where}: ${u}`);
