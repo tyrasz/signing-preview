@@ -22,7 +22,7 @@ import { toFunctionSelector, type Hex } from 'viem';
 import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
 import { decodeTransaction, normalizeTransaction, previewTransaction } from '../evm/transaction.ts';
-import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, modularAccountAdmin } from '../evm/modular-account.ts';
+import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, isModularAccountProxy, modularAccountAdmin, modularAccountAnswer, modularAccountQuery, type ValidationState } from '../evm/modular-account.ts';
 import type { ApprovalChange, AssetChange, Preview } from '../types.ts';
 import { FAILS, TX_DETAILS, TX_ONLY } from './delegation.ts';
 import { big, domainChainId, str, type TypedAdapter } from './common.ts';
@@ -73,16 +73,22 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
   else if (deadline < BigInt(now)) b.warn('info', 'deferred_action_expired', 'Its deadline has passed: the EntryPoint refuses an operation that carries it.');
 
   // What the chain says: the account runs Modular Account v2, and who its owner key is.
-  let known: string | undefined, runsNone = false;
+  // (`known`: an account whose own code is a delegation to it, or the proxy its factory deploys, with it behind. Other
+  // code that keeps its address in the ERC-1967 slot says it runs it, which is told and not taken as read.)
+  let known: string | undefined, runsNone = false, runs: string | null | undefined, existing: ValidationState | undefined;
   const rpc = chainId !== null && env.deps.rpc?.has(chainId) ? env.deps.rpc : undefined;
   if (rpc && chainId !== null) {
     try {
-      const code = String(await rpc.call(chainId, 'eth_getCode', [account, 'latest'])).toLowerCase();
-      const runs = /^0xef0100[0-9a-f]{40}$/.test(code) ? `0x${code.slice(8)}` : code === '0x' ? null : `0x${String(await rpc.call(chainId, 'eth_getStorageAt', [account, ERC1967_SLOT, 'latest'])).slice(-40)}`.toLowerCase();
-      known = runs ? MODULAR_ACCOUNTS_V2[runs] : undefined;
+      const code = String(await rpc.call(chainId, 'eth_getCode', [account, 'latest'])).toLowerCase(), delegated = /^0xef0100[0-9a-f]{40}$/.test(code);
+      runs = delegated ? `0x${code.slice(8)}` : code === '0x' ? null : `0x${String(await rpc.call(chainId, 'eth_getStorageAt', [account, ERC1967_SLOT, 'latest'])).slice(-40)}`.toLowerCase();
+      const says = runs ? MODULAR_ACCOUNTS_V2[runs] : undefined, sure = delegated || isModularAccountProxy(code);
+      known = sure ? says : undefined;
       runsNone = code === '0x';
       if (runsNone) b.warn('caution', 'deferred_action_no_code', `${shortAddress(account)} runs no code now, so nothing takes this signature yet: it takes effect once a Modular Account v2 is deployed there (or the address is delegated to one), which the operation that carries it can do.`);
-      else if (!known) b.warn('caution', 'deferred_action_other_code', `${shortAddress(account)} doesn't run a Modular Account v2 this format was read from${runs && !/^0x0{40}$/.test(runs) ? ` (it runs ${shortAddress(runs)})` : ''}: the request is shaped like its deferred action, but what code takes this signature, and what it does with it, isn't known.`);
+      else if (says && !sure) {
+        b.detail('Account code', `${says}, as its ERC-1967 slot says: its own code isn't a proxy known here, so that isn't confirmed`);
+        b.warn('caution', 'deferred_action_other_code', `${shortAddress(account)} keeps a Modular Account v2's address where a proxy keeps its implementation, but its own code isn't a proxy this previewer knows: whether it runs Modular Account v2, and what it does with this signature, isn't confirmed. The call is read as a Modular Account v2 would take it.`);
+      } else if (!known) b.warn('caution', 'deferred_action_other_code', `${shortAddress(account)} doesn't run a Modular Account v2 this format was read from${runs && !/^0x0{40}$/.test(runs) ? ` (it runs ${shortAddress(runs)})` : ''}: the request is shaped like its deferred action, but what code takes this signature, and what it does with it, isn't known.`);
       else {
         b.detail('Account code', known);
         const owner = String(await rpc.call(chainId, 'eth_call', [{ to: account, data: FALLBACK_SIGNER }, 'latest']).catch(() => '0x'));
@@ -91,6 +97,9 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
           b.detail('Owner key', disabled ? `${key} (disabled)` : key, key);
           if (signer && !disabled && !sameAddress(signer, key)) b.note(`${shortAddress(signer)}, asked to sign, isn't the account's owner key (${shortAddress(key)}): the account takes this signature only from a validation installed on it that signs for it.`);
         }
+        // What the account already has under the entity the call installs on, or removes.
+        const query = modularAccountQuery(call);
+        if (query) existing = modularAccountAnswer(await rpc.call(chainId, 'eth_call', [{ to: account, data: query }, 'latest']).catch(() => undefined));
       }
     } catch { b.note("Whether the account runs Modular Account v2, and who its owner key is, wasn't read."); }
   } else b.note("Whether the account runs Modular Account v2 wasn't checked (no RPC for this chain).");
@@ -110,7 +119,7 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
     status = 'opaque';
   } else if (MODULAR_ACCOUNT_ADMIN.has(selector)) {
     const read: { partial?: boolean } = {};
-    title = modularAccountAdmin(call, b, '', chainId ?? 0, who, env.now, account, read);
+    title = modularAccountAdmin(call, b, '', chainId ?? 0, { whose: who, now: env.now, account, runs: runs ?? undefined, existing, self: true, read });
     // (Read whole only for an account known to run Modular Account v2, with nothing of the call left unread.)
     if (title) status = known && !read.partial ? 'full' : 'partial';
     else { asSigned(); status = 'opaque'; b.warn('danger', 'deferred_action_unread', `Its call is one of the account's own functions that change who controls it (${selector}), with arguments that couldn't be read: what it installs or changes can't be shown, and it may be full control of the account. Don't sign it unless you know what it does.`); }

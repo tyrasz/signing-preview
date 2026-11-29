@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { concatHex, encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters, recoverTypedDataAddress, toFunctionSelector, type Hex } from 'viem';
 import { previewRequest } from '../src/preview.ts';
 import { StaticTokenRegistry } from '../src/chains.ts';
-import { readValidationInstall } from '../src/evm/modular-account.ts';
+import { readValidationInstall, type ValidationState } from '../src/evm/modular-account.ts';
 import { modularAccountNonce } from '../src/typed-data/modular-account.ts';
 import type { Dependencies, Preview } from '../src/types.ts';
 import { codes, detail } from './helpers.ts';
@@ -15,7 +15,14 @@ import { codes, detail } from './helpers.ts';
 const MINED = JSON.parse(readFileSync(new URL('./fixtures/modular-account-deferred.json', import.meta.url), 'utf8')) as { chainId: number; account: string; owner: string; nonce: Hex; deadline: number; call: Hex; signature: Hex };
 const ABI = parseAbi(['function installValidation(bytes25 validationConfig, bytes4[] selectors, bytes installData, bytes[] hooks)', 'function uninstallValidation(bytes24 validationFunction, bytes uninstallData, bytes[] hookUninstallData)',
   'function execute(address target, uint256 value, bytes data)', 'function executeBatch((address target, uint256 value, bytes data)[] calls)', 'function transfer(address,uint256)',
-  'function updateFallbackSignerData(address fallbackSigner, bool isFallbackSignerDisabled)', 'function upgradeToAndCall(address newImplementation, bytes data)']);
+  'function updateFallbackSignerData(address fallbackSigner, bool isFallbackSignerDisabled)', 'function upgradeToAndCall(address newImplementation, bytes data)',
+  'function performCreate(uint256 value, bytes initCode, bool isCreate2, bytes32 salt)', 'function executeWithRuntimeValidation(bytes data, bytes authorization)',
+  'struct ManifestExecutionFunction { bytes4 executionSelector; bool skipRuntimeValidation; bool allowGlobalValidation; }', 'struct ManifestExecutionHook { bytes4 executionSelector; uint32 entityId; bool isPreHook; bool isPostHook; }',
+  'struct ExecutionManifest { ManifestExecutionFunction[] executionFunctions; ManifestExecutionHook[] executionHooks; bytes4[] interfaceIds; }',
+  'function installExecution(address module, ExecutionManifest manifest, bytes installData)', 'function uninstallExecution(address module, ExecutionManifest manifest, bytes uninstallData)',
+  // (the modules' own)
+  'function transferSigner(uint32 entityId, address newSigner)', 'function setTimeRange(uint32 entityId, uint48 validUntil, uint48 validAfter)',
+  'function updateAllowlist(uint32 entityId, (address target, bool hasSelectorAllowlist, bool hasERC20SpendLimit, uint256 erc20SpendLimit, bytes4[] selectors)[] inputs)']);
 const TYPES = { EIP712Domain: [{ name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }], DeferredAction: [{ name: 'nonce', type: 'uint256' }, { name: 'deadline', type: 'uint48' }, { name: 'call', type: 'bytes' }] };
 const typed = (call: Hex = MINED.call, message: Record<string, unknown> = {}, domain: Record<string, unknown> = {}, types: Record<string, unknown> = {}) => ({
   types: { ...structuredClone(TYPES), ...types }, primaryType: 'DeferredAction', domain: { chainId: MINED.chainId, verifyingContract: MINED.account, ...domain },
@@ -42,12 +49,18 @@ const allowlist = (id: number, inputs: { target: string; hasSelectorAllowlist?: 
 const install = (flags: number, selectors: Hex[], hooks: Hex[], id = 7, module = SINGLE, data: Hex = signerData(id)) => encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(module, id, flags), selectors, data, hooks] });
 const UNTIL = MINED.deadline + 3600;
 
-// A node that says what the account runs, and who its owner key is.
-const IMPLEMENTATION = '0x000000000000c5a9089039570dd36455b5c07383', PROXY_CODE = '0x363d3d373d3d363d7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc545af43d6000803e6038573d6000fd5b3d6000f3';
-const node = (o: { code?: string; implementation?: string; owner?: string; disabled?: boolean } = {}): Dependencies => ({ ...offline, rpc: { has: () => true, call: async (_c: number, method: string, params: unknown[]) => {
+// A node that says what the account runs, who its owner key is, and what it has under a validation's entity
+// (getValidationData: nothing, unless `state` says otherwise; `state: null` for a node that doesn't answer it).
+const IMPLEMENTATION = '0x000000000000c5a9089039570dd36455b5c07383', FULLY_MODULAR = '0x00000000000002377b26b1eda7b0bc371c60dd4f', DELEGATE = '0x69007702764179f14f51cdce752f4f775d74e139';
+const PROXY_CODE = '0x363d3d373d3d363d7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc545af43d6000803e6038573d6000fd5b3d6000f3';
+const NONE: ValidationState = { flags: 0, selectors: [], validationHooks: [], executionHooks: [] };
+const stateAnswer = (state: ValidationState) => encodeAbiParameters(parseAbiParameters('(uint8 validationFlags, bytes25[] validationHooks, bytes25[] executionHooks, bytes4[] selectors)'),
+  [{ validationFlags: state.flags, validationHooks: state.validationHooks as Hex[], executionHooks: state.executionHooks as Hex[], selectors: state.selectors as Hex[] }]);
+const node = (o: { code?: string; implementation?: string; owner?: string; disabled?: boolean; state?: ValidationState | null } = {}): Dependencies => ({ ...offline, rpc: { has: () => true, call: async (_c: number, method: string, params: unknown[]) => {
   if (method === 'eth_getCode') return (params[0] as string).toLowerCase() === MINED.account ? o.code ?? PROXY_CODE : '0x';
   if (method === 'eth_getStorageAt') return `0x${'00'.repeat(12)}${(o.implementation ?? IMPLEMENTATION).slice(2)}`;
   if (method === 'eth_call' && (params[0] as { data: string }).data === toFunctionSelector('function getFallbackSignerData()')) return `0x${'00'.repeat(12)}${(o.owner ?? MINED.owner).slice(2)}${(o.disabled ? 1 : 0).toString(16).padStart(64, '0')}`;
+  if (method === 'eth_call' && (params[0] as { data: string }).data.startsWith(toFunctionSelector('function getValidationData(bytes24)')) && o.state !== null) return stateAnswer(o.state ?? NONE);
   throw new Error(`no answer for ${method}`);
 } } } as Dependencies);
 
@@ -57,7 +70,8 @@ test('A mined deferred action: its owner key signed this typed data, and the pre
   const p = await sign(typed(), node());
   assert.equal(p.decoding.decoder, 'modular_account_deferred_action');
   assert.equal(p.decoding.status, 'full');
-  assert.equal(p.title, 'Sign a deferred action for your Modular Account 0xef13…2379: Install the key 0x47bc…e420 on your account, with full control until 2026-11-29T08:03:40Z');
+  // (No "until": a key with the whole account isn't held by a time range it can lift itself.)
+  assert.equal(p.title, 'Sign a deferred action for your Modular Account 0xef13…2379: Install the key 0x47bc…e420 on your account, with full control');
   assert.equal(detail(p, 'Account code'), 'Modular Account v2 (semi-modular)');
   assert.equal(detail(p, 'Owner key'), MINED.owner);
   assert.equal(detail(p, 'Valid until'), '2026-11-29T08:03:40Z');
@@ -68,12 +82,12 @@ test('A mined deferred action: its owner key signed this typed data, and the pre
   assert.equal(detail(p, 'Installs: limits'), 'only until 2026-11-29T08:03:40Z');
   const w = warning(p, 'modular_account_full_control')!;
   assert.equal(w.severity, 'danger');
-  assert.match(w.message, /^Whoever holds the key 0x47bc…e420 can do anything with your account until 2026-11-29T08:03:40Z: send any transaction from it, install other keys on it, replace its code\./);
+  assert.match(w.message, /^Whoever holds the key 0x47bc…e420 can do anything with your account: send any transaction from it, install other keys on it, replace its code\. The limits set here \(its time range, until 2026-11-29T08:03:40Z\) don't hold it: with that reach it can lift them, or install a key without them\./);
   assert.ok(p.decoding.notes.some(n => n.startsWith('The operation that carries this is validated by the validation it installs (entity 7096): its key signs that operation')), p.decoding.notes.join(' | '));
   assert.ok(p.decoding.notes.some(n => /^An off-chain signature: it costs nothing now\. Whoever holds it can put it in a user operation with that nonce until 2026-11-29T08:03:40Z, once/.test(n)));
   // With no node to ask: the same reading, said to be unchecked.
   const blind = await sign(typed());
-  assert.equal(blind.title, 'Sign a deferred action for the account 0xef13…2379: Install the key 0x47bc…e420 on the account 0xef13…2379, with full control until 2026-11-29T08:03:40Z');
+  assert.equal(blind.title, 'Sign a deferred action for the account 0xef13…2379: Install the key 0x47bc…e420 on the account 0xef13…2379, with full control');
   assert.deepEqual([blind.decoding.status, warning(blind, 'modular_account_full_control')?.severity], ['partial', 'danger']);
   assert.ok(blind.decoding.notes.includes("Whether the account runs Modular Account v2 wasn't checked (no RPC for this chain)."));
   // Asked of someone who isn't the account's owner key.
@@ -95,7 +109,7 @@ test('What the account runs: other code, or none yet', async () => {
 
 test('A validation as installValidation describes it: what it may run, through what, within which hooks', () => {
   const ACCOUNT = MINED.account, INSTALL = toFunctionSelector('function installValidation(bytes25,bytes4[],bytes,bytes[])'), CREATE = toFunctionSelector('function performCreate(uint256,bytes,bool,bytes32)');
-  const read = (flags: number, selectors: Hex[], hooks: Hex[], module = SINGLE, data: Hex = signerData(7)) => readValidationInstall(config(module, 7, flags), selectors, data, hooks, ACCOUNT);
+  const read = (flags: number, selectors: Hex[], hooks: Hex[], module = SINGLE, data: Hex = signerData(7)) => readValidationInstall(config(module, 7, flags), selectors, data, hooks, { account: ACCOUNT, existing: NONE });
   const nativeLimit = (id: number, amount: bigint) => encodeAbiParameters(parseAbiParameters('uint32, uint256'), [id, amount]);
   // Global: every function of the account's own, whatever else is said.
   const global = read(5, [], [timeRange(7, UNTIL, 100)]);
@@ -136,7 +150,7 @@ test('A validation as installValidation describes it: what it may run, through w
   assert.deepEqual(garbled.unread, [{ what: 'the allowlist the account already keeps for entity 7', why: "this message's data for it doesn't read" }]);
   // The module keeps what install data sets under the entity that data names. A key for another entity is that
   // validation's key; a limit for another entity isn't this hook's, and changes someone else's.
-  const rekeyed = readValidationInstall(config(SINGLE, 99, 1), [], signerData(1), [], ACCOUNT);
+  const rekeyed = readValidationInstall(config(SINGLE, 99, 1), [], signerData(1), [], { account: ACCOUNT, existing: NONE });
   assert.deepEqual([rekeyed.signer, rekeyed.rekeys, rekeyed.partial], [undefined, { entityId: 1, signer: KEY }, true]);
   const elsewhere = read(5, [], [hook(TIME, 7, 1, encodeAbiParameters(parseAbiParameters('uint32, uint48, uint48'), [8, UNTIL, 0]))]);
   assert.deepEqual([elsewhere.until, elsewhere.rewrites, elsewhere.partial], [undefined, [{ module: TIME, entityId: 8 }], true]);
@@ -160,7 +174,7 @@ test('A validation as installValidation describes it: what it may run, through w
   const unknown = read(5, [], [hook('0x4444444444444444444444444444444444444444', 7, 1)], '0x5555555555555555555555555555555555555555');
   assert.deepEqual([unknown.signer, unknown.unknownHooks, unknown.partial], [undefined, ['0x4444444444444444444444444444444444444444'], true]);
   // A direct-call validation (entity 0xffffffff): the address named may call the account itself.
-  const directly = readValidationInstall(config(KEY, 0xffffffff, 4), [], '0x', [], ACCOUNT);
+  const directly = readValidationInstall(config(KEY, 0xffffffff, 4), [], '0x', [], { account: ACCOUNT, existing: NONE });
   assert.deepEqual([directly.direct, directly.scope, directly.partial], [true, 'account', false]);
   // No install data for a known module: whose key it is isn't set here.
   assert.deepEqual([read(5, [], [], SINGLE, '0x').signer, read(5, [], [], SINGLE, '0x').partial], [undefined, true]);
@@ -181,7 +195,7 @@ test('Deferred installs: each grant is told for what it gives', async () => {
   assert.deepEqual(codes(limited), ['modular_account_allowlisted']);
   assert.deepEqual([warning(limited, 'modular_account_allowlisted')!.severity, limited.decoding.status], ['caution', 'full']);
   assert.equal(detail(limited, 'Installs: functions'), 'execute, executeBatch');
-  assert.equal(detail(limited, 'Installs: limits'), `only until ${new Date(UNTIL * 1000).toISOString().replace('.000Z', 'Z')}; user operations only through the paymaster ${PAYMASTER}; at most 0.01 ETH in what its calls send and the gas it pays itself; calls to ${USDC} (transfer (${TRANSFER})), its transfers and approvals up to 25000000 base units in all`);
+  assert.equal(detail(limited, 'Installs: limits'), `only until ${new Date(UNTIL * 1000).toISOString().replace('.000Z', 'Z')}; user operations only through the paymaster ${PAYMASTER}; at most 0.01 ETH in what its calls send and the gas it pays itself; calls to ${USDC} (transfer (${TRANSFER})), its transfers and approvals up to 25000000 base units in all; with any entries the module already keeps for that entity of the account (not read)`);
   assert.match(limited.title, /Install the key 0x1111…1111 on your account, for allowlisted calls until /);
   // (The operation named is validated by another validation than the one installed.)
   assert.ok(limited.decoding.notes.some(n => n === "The operation that carries this is validated by the account's validation 7096, not by the validation it installs (entity 7)."));
@@ -196,13 +210,15 @@ test('Deferred installs: each grant is told for what it gives', async () => {
   // A passkey behind a wildcard entry, which signs too: no direct calls, and the signature is the way round its list.
   const passkey = await sign(typed(install(3, [EXECUTE], [hook(ALLOW, 7, 1, allowlist(7, [{ target: '0x0000000000000000000000000000000000000000', selectors: ['0x095ea7b3'] }])), hook(ALLOW, 7, 4)], 7, '0x0000000000001d9d34e07d9834274df9ae575217', encodeAbiParameters(parseAbiParameters('uint32, uint256, uint256'), [7, 5n, 6n]))), known);
   assert.equal(detail(passkey, 'Installs: used through'), 'user operations, signatures for your account (ERC-1271)');
-  assert.equal(detail(passkey, 'Installs: limits'), 'approve (0x095ea7b3) on any contract');
+  assert.equal(detail(passkey, 'Installs: limits'), 'approve (0x095ea7b3) on any contract; with any entries the module already keeps for that entity of the account (not read)');
   assert.match(warning(passkey, 'modular_account_allowlisted')!.message, /^Whoever holds that passkey can make calls from your account, to what its allowlist names\. The list is wide: it allows a function on any contract/);
   assert.equal(warning(passkey, 'modular_account_signs')!.severity, 'danger');
-  // execute with nothing reading its targets: any transaction. A native limit that runs before execution bounds the
-  // coin sent, not tokens; as a validation hook alone it counts gas, and the coin isn't said to be limited.
-  const any = await sign(typed(install(1, [EXECUTE, BATCH], [hook(LIMIT, 7, 1, nativeLimit(10n ** 18n)), hook(LIMIT, 7, 4)])), known);
-  assert.match(warning(any, 'modular_account_any_call')!.message, /^Whoever holds the key 0x1111…1111 can send any transaction from your account: move everything it holds, and approve others to\. What its calls send in ETH is limited \(1 ETH\); tokens and approvals are not\./);
+  // execute with nothing reading its targets: any transaction, the modules that keep the account's keys and limits
+  // among its targets. Its native limit and time range are its own to lift there, so neither is said to hold it (it
+  // read "What its calls send in ETH is limited", and "until" in the title).
+  const any = await sign(typed(install(1, [EXECUTE, BATCH], [hook(LIMIT, 7, 1, nativeLimit(10n ** 18n)), hook(LIMIT, 7, 4), timeRange(7, UNTIL)])), known);
+  assert.match(warning(any, 'modular_account_any_call')!.message, /^Whoever holds the key 0x1111…1111 can send any transaction from your account: move everything it holds, and approve others to\. That includes calls to the modules that keep the account's keys and limits: it can lift the limits set here \(its time range, until [^;]+; its ETH limit\), and replace the key of any other validation the account has in Alchemy's SingleSignerValidationModule or its passkey module, and act as that one/);
+  assert.match(any.title, /Install the key 0x1111…1111 on your account, to send any transaction$/);
   const gasOnly = await sign(typed(install(1, [EXECUTE, BATCH], [hook(LIMIT, 7, 1, nativeLimit(10n ** 16n))])), known);
   assert.ok(!/is limited/.test(warning(gasOnly, 'modular_account_any_call')!.message));
   assert.equal(detail(gasOnly, 'Installs: limits'), "at most 0.01 ETH in the gas of user operations it pays for itself (what its calls send isn't counted)");
@@ -318,7 +334,7 @@ test('The message itself: its domain, nonce and deadline', async () => {
 test("The account's own call, as a transaction to itself and in a batch", async () => {
   const send = (data: Hex, d: Dependencies) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: MINED.account, to: MINED.account, data }] }, { now: NOW, chainId: MINED.chainId }, d);
   const own = await send(MINED.call, node());
-  assert.equal(own.title, 'Install the key 0x47bc…e420 on your account, with full control until 2026-11-29T08:03:40Z');
+  assert.equal(own.title, 'Install the key 0x47bc…e420 on your account, with full control');
   assert.deepEqual([own.decoding.decoder, own.decoding.status], ['smart_account', 'full']);
   assert.equal(detail(own, 'Account code'), `Modular Account v2 (semi-modular) (${IMPLEMENTATION})`);
   assert.equal(warning(own, 'modular_account_full_control')?.severity, 'danger');
@@ -338,7 +354,7 @@ test("The account's own call, as a transaction to itself and in a batch", async 
   // The owner key calling the account directly (a semi-modular account takes its owner's call): read of the account called.
   const direct = (data: Hex, d: Dependencies) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: MINED.owner, to: MINED.account, data }] }, { now: NOW, chainId: MINED.chainId }, d);
   const byOwner = await direct(MINED.call, node());
-  assert.equal(byOwner.title, 'Install the key 0x47bc…e420 on the account 0xef13…2379, with full control until 2026-11-29T08:03:40Z');
+  assert.equal(byOwner.title, 'Install the key 0x47bc…e420 on the account 0xef13…2379, with full control');
   assert.equal(warning(byOwner, 'modular_account_full_control')?.severity, 'danger');
   assert.equal(warning(await direct(upgrade, node()), 'modular_account_upgrade')?.severity, 'danger');
   assert.ok(!codes(await direct(MINED.call, node({ implementation: '0x3333333333333333333333333333333333333333' }))).includes('modular_account_full_control'));
@@ -352,7 +368,229 @@ test("The account's own call, as a transaction to itself and in a batch", async 
   // In a batch: the call is named, with what it installs.
   const transfer = encodeFunctionData({ abi: ABI, functionName: 'transfer', args: [FRIEND, 5_000_000n] });
   const batch = await send(encodeFunctionData({ abi: ABI, functionName: 'executeBatch', args: [[{ target: MINED.account as Hex, value: 0n, data: MINED.call }, { target: USDC, value: 0n, data: transfer }]] }), offline);
-  assert.match(warning(batch, 'modular_account_full_control')!.message, /^Call 1: whoever holds the key 0x47bc…e420 can do anything with your account until/);
+  assert.match(warning(batch, 'modular_account_full_control')!.message, /^Call 1: whoever holds the key 0x47bc…e420 can do anything with your account: send any transaction from it/);
   assert.equal(detail(batch, 'Call 1: Installs: limits'), 'only until 2026-11-29T08:03:40Z');
   assert.equal(detail(batch, 'Call 2'), 'Send 5 USDC (0xaf88…5831)');
+});
+
+// ── What a ninth review found the reading above to miss ───────────────────────────────────────────────────────────
+
+const ZERO = '0x0000000000000000000000000000000000000000', RUNTIME = toFunctionSelector('function executeWithRuntimeValidation(bytes,bytes)'), CREATE = toFunctionSelector('function performCreate(uint256,bytes,bool,bytes32)');
+const INSTALL = toFunctionSelector('function installValidation(bytes25,bytes4[],bytes,bytes[])'), APPROVE = toFunctionSelector('function approve(address,uint256)');
+const NO_MANIFEST = { executionFunctions: [], executionHooks: [], interfaceIds: [] };
+const word = (id: number) => encodeAbiParameters(parseAbiParameters('uint32'), [id]);
+const timeData = (id: number, until: number, after = 0) => encodeAbiParameters(parseAbiParameters('uint32, uint48, uint48'), [id, until, after]);
+
+test('installValidation on an entity the account already has adds to that validation', async () => {
+  // The account keeps a validation under its entity ID alone, and an install on one it has replaces its flags and
+  // key and keeps its functions and hooks. A key given nothing here read "it can do nothing" while it took over a
+  // session key's execute and executeBatch.
+  const session: ValidationState = { flags: 1, selectors: [EXECUTE, BATCH], validationHooks: [], executionHooks: [] };
+  const taken = await sign(typed(install(1, [], [])), node({ state: session }));
+  assert.equal(taken.title, 'Sign a deferred action for your Modular Account 0xef13…2379: Replace the key of the validation under entity 7 of your account with 0x1111…1111, to send any transaction');
+  assert.ok(!codes(taken).includes('modular_account_inert'), codes(taken).join(' '));
+  assert.equal(warning(taken, 'modular_account_any_call')?.severity, 'danger');
+  const changes = warning(taken, 'modular_account_changes_validation')!;
+  assert.equal(changes.severity, 'danger');
+  assert.match(changes.message, /^Your account already has the validation under entity 7, and this changes that one rather than installing another: it keeps its functions \(execute, executeBatch\) and its 0 hooks, and takes the flags here\. Its key is replaced by the key 0x1111111111111111111111111111111111111111/);
+  assert.equal(detail(taken, 'Installs: functions'), 'execute, executeBatch (those it already has)');
+  // Flags taken away: an owner validation that is no longer global can't change the account's keys.
+  const owner: ValidationState = { flags: 7, selectors: [], validationHooks: [], executionHooks: [] };
+  assert.match(warning(await sign(typed(install(1, [], [], 0)), node({ state: owner, implementation: FULLY_MODULAR })), 'modular_account_changes_validation')!.message, /It is no longer global \(it could run any function of the account\), no longer signs for the account: if nothing else of the account can do that, it is lost with it/);
+  // A hook it already has runs on what its module keeps: an allowlist this message adds to isn't a list to count on.
+  const listed: ValidationState = { flags: 1, selectors: [EXECUTE], validationHooks: [config(ALLOW, 7, 1)], executionHooks: [] };
+  const adds = readValidationInstall(config(SINGLE, 7, 1), [], signerData(7), [hook(ALLOW, 7, 4, allowlist(7, [{ target: USDC }]))], { account: MINED.account, runs: IMPLEMENTATION, existing: listed });
+  assert.deepEqual([adds.scope, adds.allowlist, adds.selectors, adds.partial], ['any-call', undefined, [EXECUTE], true]);
+  assert.deepEqual(adds.unread, [{ what: 'the allowlist the account already keeps for entity 7', why: 'a list the validation already has, which this message adds to' }]);
+  // The account refuses a function or a hook the validation already has: said, with what was asked for.
+  assert.equal(readValidationInstall(config(SINGLE, 7, 1), [EXECUTE], signerData(7), [], { existing: session }).reverts, 'it names a function the validation already has');
+  assert.equal(readValidationInstall(config(SINGLE, 7, 1), [], signerData(7), [hook(ALLOW, 7, 1)], { existing: listed }).reverts, 'it names a hook the validation already has, or names one twice');
+  // What the account has there not read: not "it can do nothing", and not read whole.
+  const unseen = await sign(typed(install(1, [], [])), node({ state: null }));
+  assert.deepEqual([codes(unseen), unseen.decoding.status], [['modular_account_unseen'], 'partial']);
+  assert.match(warning(unseen, 'modular_account_unseen')!.message, /^What your account already has under entity 7 wasn't read: if it has a validation there, this changes that one\./);
+});
+
+test('Install and uninstall data reach a module for whatever entity they name', async () => {
+  const known = node();
+  // installExecution hands its data to onInstall of the module named: one of Alchemy's sets a key or a limit there.
+  // It read "it adds no function", a caution, for the owner key of a Modular Account replaced.
+  const rekey = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'installExecution', args: [SINGLE, NO_MANIFEST, signerData(0)] })), known);
+  assert.equal(rekey.title, "Sign a deferred action for your Modular Account 0xef13…2379: Set 0x1111…1111 as the key Alchemy's SingleSignerValidationModule keeps for entity 0 of your account, through a module install");
+  assert.equal(warning(rekey, 'modular_account_rekeys')?.severity, 'danger');
+  assert.match(warning(rekey, 'modular_account_rekeys')!.message, /^Its install data goes to Alchemy's SingleSignerValidationModule, where it sets 0x1111111111111111111111111111111111111111 as the key it keeps for entity 0: whoever holds it can do whatever the validation under entity 0 may/);
+  const widened = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'installExecution', args: [ALLOW, NO_MANIFEST, allowlist(5, [{ target: USDC }])] })), known);
+  assert.equal(warning(widened, 'modular_account_rewrites')?.severity, 'danger');
+  assert.equal(warning(await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'installExecution', args: [TIME, NO_MANIFEST, timeData(5, UNTIL)] })), known), 'modular_account_rewrites')?.severity, 'caution');
+  // A manifest that names one of the account's own functions as needing no validation opens that function to anyone
+  // (the account doesn't refuse the name): it read as a function of the module's.
+  const opened = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'installExecution', args: [KEY, { executionFunctions: [{ executionSelector: EXECUTE, skipRuntimeValidation: true, allowGlobalValidation: false }], executionHooks: [], interfaceIds: [] }, '0x'] })), known);
+  assert.equal(warning(opened, 'modular_account_public_function')?.severity, 'danger');
+  assert.match(warning(opened, 'modular_account_public_function')!.message, /^Its manifest names execute, one of the account's own functions, as one that needs no validation: from then on anyone can call it on your account, and so send any transaction from it\.$/);
+  assert.match(opened.title, /Open execute on your account to anyone, through a module install$/);
+  // uninstallValidation hands its data to onUninstall of the module the call names (the account doesn't check that
+  // module against the validation removed): a time range cleared for another entity is a key with no end date.
+  const removes = (fn: Hex, data: Hex, hooks: Hex[] = []) => typed(encodeFunctionData({ abi: ABI, functionName: 'uninstallValidation', args: [fn, data, hooks] }));
+  const unbound = await sign(removes(`${TIME}${entity(999)}`, word(5)), known);
+  assert.equal(warning(unbound, 'modular_account_rewrites')?.severity, 'danger');
+  assert.match(warning(unbound, 'modular_account_rewrites')!.message, /^Its uninstall data goes to Alchemy's TimeRangeModule, where it clears the time range it keeps for entity 5: a key held to that time range by a hook under entity 5 is no longer: its user operations have no end date/);
+  assert.match(warning(unbound, 'modular_account_uninstall')!.message, /^Your account has nothing under entity 999: no validation is removed\./);
+  // A key cleared for another entity than the one removed: that validation is locked. Its own is the usual cleanup.
+  assert.equal(warning(await sign(removes(`${SINGLE}${entity(7)}`, word(0)), known), 'modular_account_rekeys')?.severity, 'danger');
+  assert.deepEqual(codes(await sign(removes(`${SINGLE}${entity(7)}`, word(7)), known)), ['modular_account_uninstall']);
+  // Each hook's data goes to that hook's module (the account keeps them newest first): for another entity than the
+  // hook's own, it clears someone else's.
+  const hooked: ValidationState = { flags: 5, selectors: [], validationHooks: [config(TIME, 7, 1)], executionHooks: [] };
+  const other = await sign(removes(`${SINGLE}${entity(7)}`, '0x', [word(5)]), node({ state: hooked }));
+  assert.match(warning(other, 'modular_account_rewrites')!.message, /^The uninstall data for its hook 1 \(entity 7\) goes to Alchemy's TimeRangeModule, where it clears the time range it keeps for entity 5/);
+  assert.equal(warning(other, 'modular_account_uninstall')?.severity, 'caution');   // (a global validation removed)
+  assert.deepEqual(codes(await sign(removes(`${SINGLE}${entity(7)}`, '0x', [word(7)]), node({ state: hooked }))), ['modular_account_uninstall']);
+  assert.ok(codes(await sign(removes(`${SINGLE}${entity(7)}`, '0x', [word(7), word(7)]), node({ state: hooked }))).includes('modular_account_install_refused'));
+  // What the validation has not read: its hook data can't be placed, which is said.
+  const blind = await sign(removes(`${SINGLE}${entity(7)}`, '0x', [word(5)]), node({ state: null }));
+  assert.deepEqual([codes(blind).sort(), blind.decoding.status], [['modular_account_uninstall', 'modular_account_uninstall_data', 'modular_account_unseen'], 'partial']);
+  // uninstallExecution, the same.
+  assert.equal(warning(await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'uninstallExecution', args: [TIME, NO_MANIFEST, word(5)] })), known), 'modular_account_rewrites')?.severity, 'danger');
+});
+
+test('An allowlist as its module keeps it: functions once listed, data that reads on chain alone, token functions', async () => {
+  const on = { account: MINED.account, runs: IMPLEMENTATION, existing: NONE };
+  const read = (flags: number, selectors: Hex[], hooks: Hex[]) => readValidationInstall(config(SINGLE, 7, flags), selectors, signerData(7), hooks, on);
+  // A function listed for a target stays listed in the module while the target is switched to "any function" and
+  // back: the last entry read "balanceOf alone" for a target whose transfer and approve were still allowed.
+  const balanceOf = '0x70a08231' as Hex;
+  const kept = read(1, [EXECUTE], [hook(ALLOW, 7, 1, allowlist(7, [{ target: USDC, hasSelectorAllowlist: true, selectors: [TRANSFER, APPROVE] }, { target: USDC }, { target: USDC, hasSelectorAllowlist: true, selectors: [balanceOf] }])), hook(ALLOW, 7, 4)]);
+  assert.deepEqual(kept.allowlist, [{ target: USDC, selectors: [TRANSFER, APPROVE, balanceOf], limit: null }]);
+  // Data this decoder refuses and Solidity's takes (two thousand element offsets naming one struct): what it sets
+  // isn't known, but where is, from its first word. For another entity it is a rewrite, as readable data is.
+  const w = (x: bigint | number) => BigInt(x).toString(16).padStart(64, '0');
+  const aliased = (id: number, n: number): Hex => {
+    const empty = [w(0), w(0), w(0), w(0), w(0xa0), w(0)], real = [w(BigInt(USDC)), w(0), w(0), w(0), w(0xa0), w(0)], size = 32 * (n + 1);
+    return `0x${[w(id), w(0x40), w(n + 1), ...Array.from({ length: n }, () => w(size)), w(size + 32 * empty.length), ...empty, ...real].join('')}`;
+  };
+  const elsewhere = read(1, [], [hook(ALLOW, 7, 1, aliased(5, 2000))]);
+  assert.deepEqual(elsewhere.rewrites, [{ module: ALLOW, entityId: 5 }]);
+  assert.deepEqual(read(1, [], [hook(ALLOW, 7, 1, aliased(5, 3))]).rewrites, [{ module: ALLOW, entityId: 5 }]);
+  const own = read(1, [EXECUTE], [hook(ALLOW, 7, 1, aliased(7, 2000)), hook(ALLOW, 7, 4)]);
+  assert.deepEqual([own.scope, own.allowlist, own.rewrites, own.unread], ['any-call', undefined, [], [{ what: 'the allowlist the account already keeps for entity 7', why: "this message's data for it doesn't read" }]]);
+  assert.equal(warning(await sign(typed(install(1, [], [hook(ALLOW, 7, 1, aliased(5, 2000))])), node()), 'modular_account_rewrites')?.severity, 'danger');
+  // A module that isn't read, handed data by a hook that never runs: said.
+  assert.deepEqual(read(1, [], [hook('0x4444444444444444444444444444444444444444', 7, 0, '0x1234')]).handed, ['0x4444444444444444444444444444444444444444']);
+  // transferFrom, increaseAllowance and setApprovalForAll move what an account holds as transfer and approve do.
+  for (const fn of ['0x23b872dd', '0x39509351', '0xa22cb465'] as Hex[]) {
+    const p = await sign(typed(install(1, [EXECUTE], [hook(ALLOW, 7, 1, allowlist(7, [{ target: USDC, hasSelectorAllowlist: true, selectors: [fn] }])), hook(ALLOW, 7, 4)])), node());
+    assert.equal(warning(p, 'modular_account_allowlisted')?.severity, 'danger', fn);
+  }
+});
+
+test('Ways round a list and a limit: the modules as targets, a batch back into the account, executeUserOp', async () => {
+  const on = { account: MINED.account, runs: IMPLEMENTATION, existing: NONE };
+  // (`runs` null: what the account runs wasn't read.)
+  const read = (flags: number, selectors: Hex[], hooks: Hex[], runs: string | null = IMPLEMENTATION) => readValidationInstall(config(SINGLE, 7, flags), selectors, signerData(7), hooks, { ...on, runs: runs ?? undefined });
+  const both = (inputs: Parameters<typeof allowlist>[1]) => [hook(ALLOW, 7, 1, allowlist(7, inputs)), hook(ALLOW, 7, 4)];
+  const TRANSFER_SIGNER = toFunctionSelector('function transferSigner(uint32,address)'), SET_TIME_RANGE = toFunctionSelector('function setTimeRange(uint32,uint48,uint48)'), ON_INSTALL = toFunctionSelector('function onInstall(bytes)');
+  const nativeLimit = encodeAbiParameters(parseAbiParameters('uint32, uint256'), [7, 10n ** 16n]);
+  // What a module keeps for the account, any call from the account changes: a list that admits the modules lets the
+  // key replace another validation's key and lift its own time range. It read "for allowlisted calls until …".
+  const hooks = [...both([{ target: SINGLE, hasSelectorAllowlist: true, selectors: [TRANSFER_SIGNER] }, { target: TIME, hasSelectorAllowlist: true, selectors: [SET_TIME_RANGE] }]), timeRange(7, UNTIL)];
+  const reaches = read(1, [EXECUTE, BATCH], hooks);
+  assert.deepEqual([reaches.scope, reaches.reKeys, reaches.lifts], ['allowlisted', true, ['time range']]);
+  const told = await sign(typed(install(1, [EXECUTE, BATCH], hooks)), node());
+  assert.equal(warning(told, 'modular_account_reaches_modules')?.severity, 'danger');
+  assert.match(warning(told, 'modular_account_reaches_modules')!.message, /it can lift the limits set here \(its time range, until [^)]+\), and replace the key of any other validation the account has/);
+  assert.ok(!/until/.test(told.title), told.title);
+  // (onInstall is a setter like any other, on any contract too.)
+  assert.equal(read(1, [EXECUTE], both([{ target: ZERO, selectors: [ON_INSTALL] }])).reKeys, true);
+  assert.deepEqual([read(1, [EXECUTE], both([{ target: USDC, hasSelectorAllowlist: true, selectors: [TRANSFER] }])).reKeys, read(1, [EXECUTE], [...both([{ target: USDC, hasSelectorAllowlist: true, selectors: [TRANSFER] }]), timeRange(7, UNTIL)]).lifts], [false, []]);
+  // The AllowlistModule itself on the list: the key can add to its own list, which then bounds nothing.
+  const relists = read(1, [EXECUTE], both([{ target: ALLOW }]));
+  assert.deepEqual([relists.scope, relists.relists], ['any-call', true]);
+  assert.match(warning(await sign(typed(install(1, [EXECUTE], both([{ target: ALLOW }]))), node()), 'modular_account_any_call')!.message, /Its allowlist doesn't hold it: the list admits calls to the AllowlistModule itself, where the key can add to its own list\./);
+  // performCreate through a batch back into the account runs no hook of the validation: the native limit doesn't
+  // count what it sends. It read "(within its ETH limit)", and with both allowlist hooks, nothing.
+  const creates = read(5, [], [...both([{ target: MINED.account, hasSelectorAllowlist: true, selectors: [CREATE] }]), hook(LIMIT, 7, 4, nativeLimit)]);
+  assert.deepEqual([creates.scope, creates.creates, creates.createsUncounted], ['allowlisted', true, true]);
+  assert.match(warning(await sign(typed(install(5, [], [...both([{ target: MINED.account, hasSelectorAllowlist: true, selectors: [CREATE] }]), hook(LIMIT, 7, 4, nativeLimit)])), node()), 'modular_account_creates')!.message, /which its ETH limit doesn't count: reached through a batch back into the account, no hook of the validation runs\.$/);
+  // executeWithRuntimeValidation called by the account itself is checked with the account as the caller: the owner
+  // key on an EIP-7702 account. Reached in a batch where the list admits it, and by an operation through
+  // executeUserOp unless an allowlist runs before execution. Nothing on an account read to run the other code.
+  const admitted = both([{ target: MINED.account, hasSelectorAllowlist: true, selectors: [RUNTIME] }]);
+  assert.deepEqual([read(5, [], admitted, DELEGATE).scope, read(5, [], admitted, DELEGATE).runtime, read(5, [], admitted).scope], ['account', true, 'allowlisted']);
+  assert.deepEqual([read(1, [RUNTIME], [], DELEGATE).scope, read(1, [RUNTIME], [hook(ALLOW, 7, 4)], DELEGATE).scope, read(1, [RUNTIME], []).scope, read(0, [RUNTIME], [], DELEGATE).scope], ['account', 'functions', 'functions', 'functions']);
+  const delegated = await sign(typed(install(1, [RUNTIME], [])), node({ code: `0xef0100${DELEGATE.slice(2)}` }));
+  assert.match(warning(delegated, 'modular_account_full_control')!.message, /It gets there through executeWithRuntimeValidation, which the account checks with itself as the caller when the call comes from the account \(an operation through executeUserOp, or a batch back into the account\): on an EIP-7702 account the account is its own owner key/);
+  // (What the account runs not read: said as what it would be.)
+  const unsure = read(1, [RUNTIME], [], null);
+  assert.deepEqual([unsure.scope, unsure.runtimeUnsure], ['functions', true]);
+  assert.equal(warning(await sign(typed(install(1, [RUNTIME], []))), 'modular_account_runtime_route')?.severity, 'danger');
+  // A key with every call, or the whole account, isn't held by limits it can lift: no "until" in what it is told.
+  assert.deepEqual([read(1, [EXECUTE, BATCH], [timeRange(7, UNTIL), hook(LIMIT, 7, 4, nativeLimit)]).lifts, read(5, [], [timeRange(7, UNTIL)]).lifts, read(1, ['0xdeadbeef'], [timeRange(7, UNTIL)]).lifts], [['time range', 'native limit'], ['time range'], []]);
+  assert.match((await sign(typed(install(1, ['0xdeadbeef'], [timeRange(7, UNTIL)])), node())).title, /Install the key 0x1111…1111 on your account until /);
+});
+
+test("A semi-modular account's owner key: hooks installed on its own validation", async () => {
+  // (The zero address, entity 0) is where a semi-modular account keeps its owner key's validation: an install there
+  // adds hooks to it. It read "it can do nothing" for a time range that ends the owner key's user operations.
+  const past = MINED.deadline - 86_400, call = encodeFunctionData({ abi: ABI, functionName: 'installValidation', args: [config(ZERO, 0, 0), [], '0x', [timeRange(0, past)]] });
+  const p = await sign(typed(call), node());
+  assert.equal(p.title, 'Sign a deferred action for your Modular Account 0xef13…2379: Add limits to the owner key of your account');
+  assert.deepEqual([codes(p), warning(p, 'modular_account_owner_hooks')?.severity], [['modular_account_owner_hooks'], 'caution']);
+  assert.match(warning(p, 'modular_account_owner_hooks')!.message, /from then on user operations signed with the owner key are held to them: only until [^ ]+ \(already past\)\. With a time range already past, the owner key can send none\. Its deferred actions stop too\. A call sent straight from the owner key isn't held to them, and can remove them\./);
+  // On an account that isn't semi-modular there is no such validation.
+  assert.equal(readValidationInstall(config(ZERO, 0, 0), [], '0x', [timeRange(0, past)], { runs: FULLY_MODULAR, existing: NONE }).owner, false);
+  // Removing them again.
+  const removal = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'uninstallValidation', args: [`${ZERO}${entity(0)}`, '0x', []] })), node({ state: { flags: 0, selectors: [], validationHooks: [config(TIME, 0, 1)], executionHooks: [] } }));
+  assert.match(removal.title, /Remove the hooks on the owner key of your account$/);
+});
+
+test('Calls to the modules, performCreate and executeWithRuntimeValidation, and an account that only says what it runs', async () => {
+  const send = (data: Hex, d: Dependencies, from = MINED.account) => previewRequest({ method: 'eth_sendTransaction', params: [{ from, to: MINED.account, data }] }, { now: NOW, chainId: MINED.chainId }, d);
+  const batch = (calls: { target: string; data: Hex }[]) => encodeFunctionData({ abi: ABI, functionName: 'executeBatch', args: [calls.map(c => ({ target: c.target as Hex, value: 0n, data: c.data }))] });
+  // A call from the account to a module changes what the module keeps for it: beside an install held to a narrow
+  // list, a call that adds transfer and approve on any contract to that list read "could not be decoded", a caution.
+  const narrow = install(1, [EXECUTE, BATCH], [hook(ALLOW, 7, 1, allowlist(7, [{ target: USDC, hasSelectorAllowlist: true, hasERC20SpendLimit: true, erc20SpendLimit: 25_000_000n, selectors: [TRANSFER] }])), hook(ALLOW, 7, 4)]);
+  const widen = encodeFunctionData({ abi: ABI, functionName: 'updateAllowlist', args: [7, [{ target: ZERO, hasSelectorAllowlist: false, hasERC20SpendLimit: false, erc20SpendLimit: 0n, selectors: [TRANSFER, APPROVE] }]] });
+  const beside = await send(batch([{ target: MINED.account, data: narrow }, { target: ALLOW, data: widen }]), node());
+  assert.equal(warning(beside, 'modular_account_module_limit')?.severity, 'danger');
+  assert.match(warning(beside, 'modular_account_module_limit')!.message, /^Call 2: This call adds to the allowlist Alchemy's AllowlistModule keeps for entity 7: transfer \(0xa9059cbb\), approve \(0x095ea7b3\) on any contract, for your account/);
+  assert.equal(detail(beside, 'Call 2'), 'Add to the allowlist kept for entity 7 of your account (0x0000…a59a)');
+  assert.ok(!codes(beside).includes('unknown_function'), codes(beside).join(' '));
+  // The key of a validation replaced by a call to its module.
+  const rekey = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'execute', args: [SINGLE, 0n, encodeFunctionData({ abi: ABI, functionName: 'transferSigner', args: [0, KEY] })] })));
+  assert.equal(warning(rekey, 'modular_account_module_key')?.severity, 'danger');
+  assert.match(rekey.title, /Set 0x1111…1111 as the key Alchemy's SingleSignerValidationModule keeps for entity 0 of your account$/);
+  assert.equal(warning(await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'execute', args: [TIME, 0n, encodeFunctionData({ abi: ABI, functionName: 'setTimeRange', args: [7, 0, 1] })] }))), 'modular_account_module_limit')?.severity, 'caution');
+  // performCreate, as the call itself.
+  const created = await sign(typed(encodeFunctionData({ abi: ABI, functionName: 'performCreate', args: [10n ** 18n, '0x6000', false, `0x${'00'.repeat(32)}`] })));
+  assert.match(created.title, /Create a contract from your account, sending it 1 ETH$/);
+  assert.equal(warning(created, 'modular_account_create')?.severity, 'danger');
+  // executeWithRuntimeValidation around one of the account's own functions: read as that function, and said to be wrapped.
+  const fallback = '0x0100000000' as Hex, wrap = (data: Hex) => encodeFunctionData({ abi: ABI, functionName: 'executeWithRuntimeValidation', args: [data, fallback] });
+  const wrapped = await send(wrap(install(5, [], [])), node());
+  assert.equal(wrapped.title, 'Install the key 0x1111…1111 on your account, with full control (through executeWithRuntimeValidation)');
+  assert.deepEqual([warning(wrapped, 'modular_account_full_control')?.severity, warning(wrapped, 'modular_account_runtime_call')?.severity], ['danger', 'caution']);
+  assert.equal(detail(wrapped, 'Through'), "executeWithRuntimeValidation, checked by the validation under entity 0 (a semi-modular account's owner key, named as global)");
+  const inBatch = await send(batch([{ target: MINED.account, data: wrap(install(5, [], [])) }]), node());
+  assert.match(warning(inBatch, 'modular_account_full_control')!.message, /^Call 1: whoever holds the key 0x1111…1111 can do anything with your account/);
+  // …with arguments that don't read: it may be anything.
+  assert.equal(warning(await send(wrap(`${INSTALL}${'ff'.repeat(40)}` as Hex), node()), 'modular_account_unread')?.severity, 'danger');
+  // …around a batch, sent by a key of the account's (its own call is taken only so): the calls are the account's.
+  const transfer = encodeFunctionData({ abi: ABI, functionName: 'transfer', args: [FRIEND, 5_000_000n] });
+  const byKey = await send(wrap(encodeFunctionData({ abi: ABI, functionName: 'execute', args: [USDC, 0n, transfer] })), node(), KEY);
+  assert.match(byKey.title, /Send 5 USDC.* \(through executeWithRuntimeValidation\)$/);
+  assert.equal(detail(byKey, 'Recipient')?.toLowerCase(), FRIEND);
+  assert.match(warning(byKey, 'modular_account_runtime_call')!.message, /Sent by anyone that validation doesn't take, it fails\.$/);
+  // An EIP-7702 account on this code refuses upgradeToAndCall.
+  const upgrade = encodeFunctionData({ abi: ABI, functionName: 'upgradeToAndCall', args: [KEY, '0x'] });
+  const refused = await send(upgrade, node({ code: `0xef0100${DELEGATE.slice(2)}` }));
+  assert.deepEqual([warning(refused, 'modular_account_upgrade')?.severity, /refused by this account$/.test(refused.title)], ['info', true]);
+  // Code that keeps a Modular Account's address in the ERC-1967 slot without being a proxy known here only says what
+  // it runs: the call is read, and neither "your Modular Account" nor read whole.
+  const says = node({ code: '0x60806040526004361061' });
+  const unsure = await sign(typed(), says);
+  assert.equal(unsure.title, 'Sign a deferred action for the account 0xef13…2379: Install the key 0x47bc…e420 on the account 0xef13…2379, with full control');
+  assert.deepEqual([warning(unsure, 'deferred_action_other_code')?.severity, unsure.decoding.status, warning(unsure, 'modular_account_full_control')?.severity], ['caution', 'partial', 'danger']);
+  const own = await send(MINED.call, says);
+  assert.equal(own.decoding.status, 'partial');
+  assert.match(detail(own, 'Account code')!, /as its ERC-1967 slot says: its own code isn't a proxy known here, so that isn't confirmed$/);
 });

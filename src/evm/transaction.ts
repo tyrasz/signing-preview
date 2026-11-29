@@ -11,7 +11,7 @@ import { expectedGasPrice, transactionChecks } from './tx-checks.ts';
 import { erc20Adapter, nativeAdapter, unknownCallAdapter } from './erc20.ts';
 import { abiAdapter } from './abi-adapter.ts';
 import { textCalldataAdapter } from './text.ts';
-import { accountCallAdapter, modularAccountCallAdapter, smartAccountAdapter } from './smart-account.ts';
+import { accountCallAdapter, modularAccountCallAdapter, modularModuleAdapter, smartAccountAdapter } from './smart-account.ts';
 import { entryPointAdapter } from './entry-point.ts';
 import { seaportTxAdapter } from './seaport.ts';
 import { safeExecAdapter } from './safe.ts';
@@ -80,6 +80,7 @@ export const ADAPTERS: Adapter[] = [
   universalRouterAdapter,
   accountCallAdapter,
   modularAccountCallAdapter,
+  modularModuleAdapter,
   abiAdapter,
   textCalldataAdapter,
   unknownCallAdapter,
