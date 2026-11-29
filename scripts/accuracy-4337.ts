@@ -644,9 +644,12 @@ async function replay(item: string): Promise<void> {
   const enabling = (q: Preview) => q.decoding.notes.some(x => /whole operation was simulated.*Kernel's enable mode/.test(x));
   // Modular Account v2's deferred actions (the nonce key's flag 0x02) are the same: the owner signs the action
   // installing a validation, as typed data, and that validation signs the operation.
+  // They are replayed as Kernel's are: with the operation's own signature, which carries the action and the owner's
+  // signature over it (what the owner signed is previewed on its own: src/typed-data/modular-account.ts). Counted apart.
+  let deferred = false;
   if ((BigInt(op.nonce) >> 64n) & 2n) {
     const impl = code.startsWith('0xef0100') ? `0x${code.slice(8, 48)}` : `0x${String(await atParent.call(CHAIN, 'eth_getStorageAt', [sender, ERC1967_SLOT, 'latest']).catch(() => '0x')).slice(-40)}`;
-    if (MODULAR_ACCOUNTS_V2.has(impl.toLowerCase())) return skip('a Modular Account v2 operation with a deferred action (signed by the validation it installs, which its owner approves as typed data)');
+    if (MODULAR_ACCOUNTS_V2.has(impl.toLowerCase())) { supplied = op.signature; deferred = true; }
   }
 
   // The request the owner signed, and who might have signed it.
@@ -782,6 +785,7 @@ async function replay(item: string): Promise<void> {
   const ran = (q: Preview) => q.decoding.notes.some(x => /simulat/.test(x)) || q.details.some(d => d.label === 'Gas cost (simulated)');
   let prefixDropped: string | undefined;
   let prefixUnpriced = false;
+  const wholeOf = (q: Preview) => q.decoding.notes.some(x => /whole operation was simulated/.test(x));
   const earlierUnpaid = (q: Preview) => q.warnings.some(w => w.code === 'userop_simulation_failed' && /insufficient funds for gas \* price \+ value/.test(w.message));
   // The first three candidates, then the account itself if it wasn't one of them: a passkey wallet of any kind signs
   // as the account, whatever its signature's bytes recover as.
@@ -792,6 +796,18 @@ async function replay(item: string): Promise<void> {
     p = await previewOf(request(signer));
     if (!ran(p) && prefix === ownBefore && pricedBefore) { prefix = pricedBefore; p = await previewOf(request(signer)); }
     if (!ran(p) && (prefix === pricedBefore || prefix === ownBefore)) { prefix = before; p = await previewOf(request(signer)); }
+    // The earlier transactions' own gas limits can leave the block less than the bundle had on the chain. A node that
+    // adds limits up (BNB Chain's) then holds the operation to what is left, and says nothing: on BNB Chain
+    // (2026-11-29, block 136,409,841) 62 transactions with limits of 79,921,855 in a block of 80,000,000 left an
+    // operation 78,145 gas. Its validation ran out, which read as the account refusing the stand-in ("AA23
+    // reverted"), and only its calls were shown; with none of them it validated and ran whole. Such a block's earlier
+    // transactions are run on a little over what each used instead, where the operation then runs whole.
+    const crowded = prefix === ownBefore && !!ownBefore && !!pricedBefore && ownBefore.every(q => q.gas !== undefined) && ownBefore.reduce((sum, q) => sum + q.gas!, 0n) + BigInt(tx.gas) > BigInt(block.gasLimit);
+    if (crowded && ran(p) && !wholeOf(p)) {
+      const first = p;
+      prefix = pricedBefore!; p = await previewOf(request(signer));
+      if (!wholeOf(p)) { prefix = ownBefore!; p = first; }
+    }
     // The whole operation's run refused for an earlier transaction that can't pay ("insufficient funds for gas * price
     // + value"), where its calls alone ran: the stand-ins for the signature change what the block's earlier
     // transactions cost too (a call to ecrecover goes on to the precompile at another address, cold for them: 2,900
@@ -1028,7 +1044,7 @@ async function replay(item: string): Promise<void> {
   }
   rows.push({
     hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
-    ...(supplied && !walletStub && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
+    ...(supplied && !walletStub && !deferred && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(deferred && { deferredAction: true }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
     // Where the account rejected the stand-in, who the preview says signs it instead (the stand-in's own reason).
     ...(whole && rejectedWhy(p) && { rejectedWhy: rejectedWhy(p) }),
     ...(nodeFailed && { nodeFailed: true }),
@@ -1308,6 +1324,7 @@ if (PREFIX && count(r => !!r.earlierRoomy)) say(`  (for ${count(r => !!r.earlier
 say(`  outcome ${count(r => r.outcome === true)}/${rows.length} | ran whole ${count(r => r.whole === true)} (the stand-in validated for ${count(r => r.standIn === 'validated')}) | not simulated at all (the node refused) ${count(r => !!r.notSimulated)} | not whole, the node failed it ${count(r => !!r.nodeFailed)} | SafeOps ${count(r => r.kind === 'SafeOp')}`);
 if (count(r => !!r.session)) say(`  session keys' operations (SmartSession): ${count(r => !!r.session)} (${['OwnableValidator', 'K1MeeValidator'].map(v => `through ${v} ${count(r => r.sessionValidator === v)}`).join(', ')}), the stand-in validated for ${count(r => !!r.session && r.standIn === 'validated')}`);
 if (count(r => !!r.meeOwner)) say(`  owners' operations through their own K1MeeValidator in simple mode (Biconomy Nexus): ${count(r => !!r.meeOwner)}, the stand-in validated for ${count(r => !!r.meeOwner && r.standIn === 'validated')}`);
+if (count(r => !!r.deferredAction)) say(`  Modular Account v2's deferred actions (previewed with their own signatures): ${count(r => !!r.deferredAction)}, run whole for ${count(r => !!r.deferredAction && !!r.whole)}`);
 if (count(r => !!r.enableMode)) say(`  Kernel's enable mode (previewed with ${ENABLE_DUMMIES ? "the SDK's dummies for" : 'their own'} signatures): ${count(r => !!r.enableMode)}, the stand-in validated for ${count(r => !!r.enableMode && r.standIn === 'validated')}${count(r => r.standIn === 'as signed') ? `, run with the signatures as they were for ${count(r => r.standIn === 'as signed')} (no stand-in made)` : ''}`);
 say(`  gas paid (for ${count(r => !!(g(r) as { gasless?: boolean } | undefined)?.gasless)} gasless operations, the gas used), of ${count(r => !!g(r))} compared: exact ${count(r => g(r)?.percent === 0)}, within 0.05% ${count(r => !!g(r) && g(r)!.percent !== 0 && Math.abs(g(r)!.percent) < 0.05)}, 0.5% ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 0.05 && Math.abs(g(r)!.percent) < 0.5)}, 5% ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 0.5 && Math.abs(g(r)!.percent) < 5)}, more ${count(r => !!g(r) && Math.abs(g(r)!.percent) >= 5)}`);
 say(`  token movements, of ${count(r => !!r.tokens)}: exact ${count(r => r.tokens === 'exact')}, within a gas-priced fee's rounding ${count(r => r.tokens === 'fee')}, within 2 base units (a share token's rounding) ${count(r => r.tokens === 'units')}, other ${count(r => r.tokens === 'other')}`);
@@ -1317,7 +1334,7 @@ if (count(r => !!bg(r))) say(`  in bundles of several or relayed by a bundler's 
 if (Object.keys(skipped).length) say(`  skipped: ${Object.entries(skipped).map(([k, v]) => `${k}: ${v}`).join('; ')}`);
 for (const r of rows) {
   const issues = [!r.outcome && `outcome: simulated ${r.succeeded ? 'failing' : 'succeeding'}, the receipt ${r.succeeded ? 'succeeded' : 'failed'}${r.minedOutcome ? ` (as mined: ${r.minedOutcome})` : ''}`, !r.whole && `${r.nodeFailed ? 'not whole, the node failed it' : 'calls only'}: ${String(r.callsOnlyBecause ?? '').slice(0, 140)}`,
-    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && "Kernel's enable mode: no stand-in made (run with its signatures as they were)", g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
+    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && `${r.deferredAction ? "Modular Account v2's deferred action" : "Kernel's enable mode"}: no stand-in made (run with its signatures as they were)`, g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
     nat(r)?.match === 'other' && `native coin: simulated ${nat(r)!.simulated}, actual ${nat(r)!.actual}${nat(r)!.mixed ? ` (${nat(r)!.mixed})` : ''}`].filter(Boolean);
   if (issues.length) say(`    ${r.hash} (${r.kind}): ${issues.join('; ')}`);
   if (issues.length && r.digest) say(`      ${r.digest}`);
