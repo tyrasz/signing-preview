@@ -3033,6 +3033,8 @@ async function stubFor(c: StubContext, delegate?: string, initCode?: Hex): Promi
   return [{ signature: STUB_SIGNATURE }];
 }
 
+/** A refusal that says in words that it turns on who sends the operation (its bundler, the transaction's origin). */
+const NAMES_SENDER = /bundler|tx\.?origin/i;
 /** Where the real ecrecover and P256VERIFY move while their stand-ins take their addresses. */
 const ECRECOVER_MOVED = '0x0000000000000000000000000000000000ec0001', P256_MOVED = '0x0000000000000000000000000000000000ec0100', VERIFIER_MOVED = '0x0000000000000000000000000000000000ec0da1';
 /**
@@ -3473,6 +3475,10 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   const originCheck = async (rejected: string): Promise<'factory' | 'account' | null> => {
     if (rejected.startsWith('AA13')) return factory ? 'factory' : null;
     if (!rejected.startsWith('AA23') || factory) return null;
+    // Its refusal says so itself: the check can be in a validator the account calls, not in its own code (an account
+    // on BNB Chain whose validator module, behind two proxies, reverts "called by illegal bundler": seven operations
+    // in a scheduled run had only their calls simulated, all sent by the one bundler its operations come through).
+    if (NAMES_SENDER.test(rejected)) return 'account';
     readsOrigin ??= runningCode(deps, op.chainId, sender).then(code => !!code && executes(code, 0x32));
     return (await readsOrigin) ? 'account' : null;
   };
@@ -3637,6 +3643,11 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
         try { again = await another(bundler, recover); } catch (e) { if (e instanceof NodeFailure) throw nodeFailed(e, whose, ran); throw e; }
         if (!again) { unanswered++; continue; }
         if (!again.rejected?.startsWith(code)) { origin = { by, rejected: ran.rejected, bundler, tried: answered + 1 }; return again; }
+        // Refused still, but no longer for who sends it (the first refusal named the sender, this one doesn't): past
+        // that check, so this run is the one that says what the account makes of the stand-in. (The account on BNB
+        // Chain above, run as its bundler, reverted on the stand-in's form instead, Panic(0x21): its validator reads
+        // a type byte and a deadline before the signature. Its first refusal was all the preview gave as the reason.)
+        if (NAMES_SENDER.test(ran.rejected) && !NAMES_SENDER.test(again.rejected)) { origin = { by, rejected: ran.rejected, bundler, tried: answered + 1 }; return again; }
         answered++;
         // Rejected exactly as the simulation's own bundler was (the same revert data, for the same gas): that bundler
         // was taken as anyone else is, so the failure doesn't turn on who sends it, and the rest aren't run (an AA13

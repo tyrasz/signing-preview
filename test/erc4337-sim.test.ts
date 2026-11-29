@@ -1485,3 +1485,48 @@ test('An account delegating to Calibur’s other deployment is stood in for in C
   assert.equal(whole(unknown), false);
   assert.ok(unknown.decoding.notes.some(n => /validation reverts on a stand-in for the signature \(AA23 reverted/.test(n)), unknown.decoding.notes.join(' | '));
 });
+
+test('An account whose validator, not its own code, takes only its bundler: the refusal says so, and the operation runs as that bundler', async () => {
+  const { executes } = await import('../src/erc4337-sim.ts');
+  const ALLOWED = '0xb0d1e70000000000000000000000000000064337';
+  const gate = await chain.deploy('BundlerGate', 'address', [ALLOWED]);
+  const gated = await chain.deploy('GatedAccount', 'address,address,address,bool', [OWNER, EP, gate, false]);
+  const typed = await chain.deploy('GatedAccount', 'address,address,address,bool', [OWNER, EP, gate, true]);
+  for (const account of [gated, typed]) { await chain.exec(usdc, call('mint', [account, 100_000_000n])); await chain.setBalance(account, E); }
+  // The account's own code never reads tx.origin: its validator does.
+  assert.deepEqual([executes(`0x${compiled('GatedAccount').evm.deployedBytecode.object}`, 0x32), executes(`0x${compiled('BundlerGate').evm.deployedBytecode.object}`, 0x32)], [false, true]);
+  const op = operation({ sender: gated });
+  const hash = userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7');
+  const lookups: any[] = [];
+  const rpc = { has: (c: number) => deps.rpc!.has(c), call: async (c: number, m: string, ps: any[]) => {
+    if (m === 'eth_blockNumber') return '0x100';
+    if (m === 'eth_getLogs') { lookups.push(ps[0]); return [gated, typed].some(a => ps[0].topics[2] === `0x${'00'.repeat(12)}${a.slice(2)}`) ? [{ transactionHash: `0x${'ad'.repeat(32)}`, data: '0x' }] : []; }
+    if (m === 'eth_getTransactionByHash') return { from: ALLOWED, input: '0x' };
+    return deps.rpc!.call(c, m, ps);
+  } } as Dependencies['rpc'];
+  const run = (d: Dependencies) => previewRequest({ method: 'personal_sign', params: [hash, OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, d);
+  // With none of its operations to look in, its calls alone, and why.
+  const alone = await run(deps);
+  assert.ok(alone.decoding.notes.some(n => /validation reverts on a stand-in for the signature \(AA23 reverted: called by illegal bundler\)/.test(n)), alone.decoding.notes.join(' | '));
+  const accepted = await run({ ...deps, rpc });
+  assert.ok(accepted.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, a bundler that recently sent this account's operations: sent by anyone else (the transaction's origin), the account's validation reverts (AA23`)), accepted.decoding.notes.join(' | '));
+  assert.ok(accepted.decoding.notes.some(n => /whole operation was simulated as EntryPoint v0\.7 runs it/.test(n)), accepted.decoding.notes.join(' | '));
+  assert.deepEqual(usdcChange(accepted), ['out 50']);
+  assert.deepEqual(lookups[0].topics, ['0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f', null, `0x${'00'.repeat(12)}${gated.slice(2)}`]);
+  // Behind the same gate, an account that reads a kind byte and a deadline ahead of the signature (as the account on
+  // BNB Chain does): as its bundler it is past the gate, and reverts on the stand-in's form instead. Each refusal is
+  // given for what it is, not the gate's for both.
+  const { STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
+  const typedOp = operation({ sender: typed });
+  const asked = (o: typeof typedOp & { signature?: string }) => previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(o, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: o } }, { ...deps, rpc });
+  const bare = await asked(typedOp);
+  assert.ok(bare.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, a bundler that recently sent this account's operations: sent by anyone else (the transaction's origin), the account's validation reverts (AA23 reverted: called by illegal bundler)`)), bare.decoding.notes.join(' | '));
+  const form = bare.decoding.notes.find(n => /validation reverts on a stand-in for the signature/.test(n));
+  assert.ok(form && !/illegal bundler/.test(form) && /only its calls were simulated/.test(form), bare.decoding.notes.join(' | '));
+  // With the wallet's own stub in that form, the whole operation, as its bundler.
+  const deadline = BigInt(Math.floor(NOW / 1000) + 600).toString(16).padStart(64, '0');
+  const stubbed = await asked({ ...typedOp, signature: `0x00${deadline}${STUB_SIGNATURE.slice(2)}` });
+  assert.ok(stubbed.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, `)), stubbed.decoding.notes.join(' | '));
+  assert.ok(stubbed.decoding.notes.some(n => /whole operation was simulated as EntryPoint v0\.7 runs it/.test(n)), stubbed.decoding.notes.join(' | '));
+  assert.deepEqual(usdcChange(stubbed), ['out 50']);
+});

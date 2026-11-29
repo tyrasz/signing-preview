@@ -387,6 +387,39 @@ contract BundlerAccount {
     }
     receive() external payable {}
 }
+/// A module that lets only its bundler's transactions through, and an account that asks it in its validation: the
+/// account's own code never reads tx.origin, and the refusal names the bundler in words.
+contract BundlerGate {
+    address public bundler;
+    constructor(address b) { bundler = b; }
+    function check() external view { require(tx.origin == bundler, "called by illegal bundler"); }
+}
+/// (`typed`: its signature is a kind byte and a deadline before the 65 bytes, and any other kind is a Panic(0x21).)
+contract GatedAccount {
+    enum Kind { Owner }
+    address public owner;
+    address public entryPoint;
+    BundlerGate public gate;
+    bool public typed;
+    constructor(address o, address ep, BundlerGate g, bool t) { owner = o; entryPoint = ep; gate = g; typed = t; }
+    function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256 missing) external returns (uint256) {
+        require(msg.sender == entryPoint, "entrypoint");
+        gate.check();
+        if (missing > 0) { (bool paid, ) = payable(msg.sender).call{value: missing}(""); paid; }
+        bytes calldata sig = op.signature;
+        uint256 until;
+        if (typed) { Kind kind = Kind(uint8(sig[0])); kind; until = uint256(bytes32(sig[1:33])); sig = sig[33:]; }
+        if (sig.length != 65) return 1;
+        bytes32 h = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", hash));
+        return (ecrecover(h, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])) == owner ? 0 : 1) | (uint256(uint48(until)) << 160);
+    }
+    function execute(address to, uint256 value, bytes calldata data) external {
+        require(msg.sender == entryPoint, "entrypoint");
+        (bool ok, bytes memory r) = to.call{value: value}(data);
+        if (!ok) assembly { revert(add(r, 32), mload(r)) }
+    }
+    receive() external payable {}
+}
 /// An account whose validation only takes operations it sends itself (tx.origin is the account: an EIP-7702 account
 /// can be its own bundler), its prefund and its calls paid from its own balance.
 contract SelfAccount {
