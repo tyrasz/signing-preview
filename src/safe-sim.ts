@@ -156,20 +156,28 @@ export function safeSignatures(parts: { owner: string; signature?: Hex; contract
  * P-256 verifiers it names: a precompile, then a fallback verifier contract.
  */
 export const SAFE_WEBAUTHN_SHARED_SIGNER = '0x94a4f6affbd8975951142c3999aeab7ecee555c2';
+/**
+ * Its deployments in use: that one, and an earlier build of the same contract (verified on Sourcify as
+ * SafeWebAuthnSharedSigner too; the same getConfiguration, configure and WebAuthn check). A Safe on Base deployed
+ * with the earlier one as its owner, its passkey checked by the fallback verifier alone, got the ECDSA stand-in, which
+ * the Safe takes for an owner with code as for any other and which skips the P-256 check in Solidity: its preview
+ * came out 25% low (664,921 gas of 891,556; 2026-11-29).
+ */
+export const SAFE_WEBAUTHN_SHARED_SIGNERS = new Set([SAFE_WEBAUTHN_SHARED_SIGNER, '0xfd90fad33ee8b58f32c00aceead1358e4afc23f9']);
 const SHARED_SIGNER = parseAbi(['function getConfiguration(address account) view returns ((uint256 x, uint256 y, uint176 verifiers))']);
 const CONFIGURE = toFunctionSelector('configure((uint256,uint256,uint176))').slice(2);
 /**
  * The verifiers a Safe's passkey is checked with through the shared signer (each address 0 if unset): from the Safe's
  * storage, or for a Safe its operation deploys, from the configure call in its setup. Null when it has no passkey.
  */
-export async function sharedSignerVerifiers(deps: Dependencies, chainId: number, safe: string, initCode?: string): Promise<{ precompile: string; fallback: string } | null> {
+export async function sharedSignerVerifiers(deps: Dependencies, chainId: number, safe: string, initCode?: string, signer = SAFE_WEBAUTHN_SHARED_SIGNER): Promise<{ precompile: string; fallback: string } | null> {
   let verifiers = 0n;
   if (initCode && initCode.length > 2) {
     const i = initCode.toLowerCase().indexOf(CONFIGURE);
     if (i >= 0 && initCode.length >= i + 8 + 192) verifiers = BigInt(`0x${initCode.slice(i + 8 + 128, i + 8 + 192)}`);
   } else if (deps.rpc?.has(chainId)) {
     try {
-      const out = String(await deps.rpc.call(chainId, 'eth_call', [{ to: SAFE_WEBAUTHN_SHARED_SIGNER, data: encodeFunctionData({ abi: SHARED_SIGNER, functionName: 'getConfiguration', args: [safe as Hex] }) }, 'latest']));
+      const out = String(await deps.rpc.call(chainId, 'eth_call', [{ to: signer, data: encodeFunctionData({ abi: SHARED_SIGNER, functionName: 'getConfiguration', args: [safe as Hex] }) }, 'latest']));
       if (/^0x[0-9a-f]{192}$/i.test(out)) verifiers = BigInt(`0x${out.slice(130)}`);
     } catch { /* unreadable */ }
   }
@@ -193,6 +201,24 @@ export async function webAuthnSignerVerifiers(deps: Dependencies, chainId: numbe
     const out = String(await deps.rpc.call(chainId, 'eth_call', [{ to: owner, data: SIGNER_CONFIGURATION }, 'latest']));
     if (!/^0x[0-9a-f]{192}$/i.test(out) || /^0x0{128}/.test(out)) return null;
     return verifiersOf(BigInt(`0x${out.slice(130)}`));
+  } catch { return null; }
+}
+/**
+ * The verifiers a Safe owner that checks a passkey has it checked with, or null for any other owner (an EOA, a
+ * contract that is neither): a deployment of the shared signer (the passkey in the Safe's storage, or, for a Safe its
+ * operation deploys, in its setup's configure call), or the passkey's own signer contract. A shared signer is one of
+ * SAFE_WEBAUTHN_SHARED_SIGNERS, or any contract that answers getConfiguration(address) as it does: three words, the
+ * passkey and its verifiers (zeros for a Safe not set up yet), so that another deployment is stood in for as these are.
+ */
+export async function passkeyOwnerVerifiers(deps: Dependencies, chainId: number, owner: string, safe: string, initCode?: string): Promise<{ precompile: string; fallback: string } | null> {
+  owner = owner.toLowerCase();
+  if (SAFE_WEBAUTHN_SHARED_SIGNERS.has(owner)) return sharedSignerVerifiers(deps, chainId, safe, initCode, owner);
+  const own = await webAuthnSignerVerifiers(deps, chainId, owner);
+  if (own || !deps.rpc?.has(chainId)) return own;
+  try {
+    const out = String(await deps.rpc.call(chainId, 'eth_call', [{ to: owner, data: encodeFunctionData({ abi: SHARED_SIGNER, functionName: 'getConfiguration', args: [safe as Hex] }) }, 'latest']));
+    if (!/^0x[0-9a-f]{192}$/i.test(out)) return null;
+    return initCode && initCode.length > 2 ? sharedSignerVerifiers(deps, chainId, safe, initCode, owner) : verifiersOf(BigInt(`0x${out.slice(130)}`));
   } catch { return null; }
 }
 /**
@@ -381,7 +407,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     // running its real check, as for a SafeOp (src/typed-data/safe.ts): the ECDSA stand-in recovered to its address,
     // so Safe took it as an EOA's and the check (about 225,000 gas, in Solidity) never ran.
     const executor = (opts.executor && before.owners.includes(opts.executor.toLowerCase()) ? opts.executor : before.owners[0]).toLowerCase();
-    const verifiers = executor === SAFE_WEBAUTHN_SHARED_SIGNER ? await sharedSignerVerifiers(deps, chainId, safe) : await webAuthnSignerVerifiers(deps, chainId, executor);
+    const verifiers = await passkeyOwnerVerifiers(deps, chainId, executor, safe);
     const passkey = verifiers ? await passkeyVerifiersStandIn(deps, chainId, verifiers) : null;
     // A Zeal passkey owner checks the passkey's P-256 signature itself, in Solidity, with no verifier to stand in at:
     // it signs a real assertion, by a passkey made up for the run (see zealStandIn).

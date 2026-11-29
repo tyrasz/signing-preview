@@ -5,11 +5,12 @@ import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../f
 import { chainName } from '../chains.ts';
 import { describeSafeTx, reportConfigChanges, safeOutcome, viaExecTransaction, type SafeExecution } from '../safe.ts';
 import { mergeOverrides, NodeFailure, simulateExecution, simulateOperation, STUB_SIGNATURE, stubSignature } from '../erc4337-sim.ts';
-import { approvalsFor, config as safeConfig, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, SAFE_WEBAUTHN_SHARED_SIGNER, sharedSignerVerifiers, webAuthnSignerVerifiers, zealStandIn } from '../safe-sim.ts';
+import { approvalsFor, config as safeConfig, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, zealStandIn } from '../safe-sim.ts';
 import { callerOverrides, decodeTransaction, warnOverridden } from '../evm/transaction.ts';
 import { gasDetails, nodeFailed, nonceCheck, paymasterOf, reportRun } from './user-operation.ts';
 import { big, domainChainId, str, typedDataDigest, type TypedAdapter, type TypedEnv } from './common.ts';
 import { combineChanges, type OperationChanges } from '../operation-changes.ts';
+import type { Dependencies } from '../types.ts';
 
 const ZERO = '0x0000000000000000000000000000000000000000';
 
@@ -42,6 +43,15 @@ export const safeTxAdapter: TypedAdapter = async (data, env) => {
   b.note('This is an off-chain owner signature; it costs no gas. Once enough owners have signed, anyone can execute the transaction.');
   return { title: `Safe transaction: ${r.title}`, summary: r.summary, decoder: 'safe_tx', status: r.status, b, network: { kind: 'evm', chainId, name: chainName(chainId) }, assetChanges: r.assetChanges };
 };
+
+/** Whether `address` has code of its own: not an EIP-7702 delegation, whose account still signs with its key. False where unreadable. */
+async function hasOwnCode(deps: Dependencies, chainId: number, address: string): Promise<boolean> {
+  if (!deps.rpc?.has(chainId)) return false;
+  try {
+    const code = String(await deps.rpc.call(chainId, 'eth_getCode', [address, 'latest']));
+    return code.length > 2 && !/^0xef0100[0-9a-f]{40}$/i.test(code);
+  } catch { return false; }
+}
 
 /**
  * A SafeMessage: an owner's approval of a message in the Safe's name (once enough owners sign, the Safe's ERC-1271
@@ -155,14 +165,17 @@ const safeOp: TypedAdapter = async (data, env) => {
         // ECDSA stand-in for that owner left out the check, a P-256 verification in Solidity, and SafeOps came out
         // 44-51% low (Ethereum, Base, Polygon; about 225,000 gas).
         const signingOwner = owner ?? primary;
-        const verifiers = signingOwner === SAFE_WEBAUTHN_SHARED_SIGNER ? await sharedSignerVerifiers(env.deps, chainId, safe, deploys ? initCode : undefined)
-          : signingOwner ? await webAuthnSignerVerifiers(env.deps, chainId, signingOwner) : null;
+        const verifiers = signingOwner ? await passkeyOwnerVerifiers(env.deps, chainId, signingOwner, safe, deploys ? initCode : undefined) : null;
         // A Zeal passkey owner checks the passkey's P-256 signature itself (FreshCryptoLib, in Solidity), with no
         // verifier to stand in at: it signs a real assertion, by a passkey made up for the run, in the form its wallet
         // signed the Safe's last operation in (see zealStandIn). With the ECDSA stand-in its check never ran, and a
         // SafeOp on Ethereum came out 72% low (205,000 gas of 734,000).
         const zeal = !verifiers && signingOwner && digest ? await zealStandIn(env.deps, chainId, signingOwner, { safe, hash: digest as Hex, singleton: before?.singleton, ...(deploys && { initCode }), entryPoints: [entryPoint], signaturesAt: (known.signaturePrefix?.length ?? 0) / 2 + 12 }) : null;
         const passkey = verifiers ? safeWebAuthnStub() : zeal?.contract;
+        // An owner with code that is neither signs through its own check (isValidSignature), which nothing here
+        // stands in for. The Safe takes the ECDSA stand-in for it all the same (it recovers an address, and doesn't
+        // ask whether that address has code), so the run validates without that owner's check: said, below.
+        const ownerContract = !passkey && !!signingOwner && await hasOwnCode(env.deps, chainId, signingOwner);
         const approvals = before && digest ? approvalsFor(before, digest as Hex, owner ? { owner, signature: STUB_SIGNATURE, ...(passkey && { contract: passkey }) } : undefined) : null;
         const signing = setup && primary && setup.threshold <= 16n ? [primary, ...[...setup.owners].sort(asc).filter(o => o !== primary)].slice(0, Number(setup.threshold)).sort(asc) : null;
         const cosigners = signing ? signing.filter(o => o !== primary).map((o, i) => ({ signature: stubSignature(i + 1), signer: o })) : [];
@@ -177,6 +190,7 @@ const safeOp: TypedAdapter = async (data, env) => {
           ...(verifiers && BigInt(verifiers.precompile) === 0x100n && { p256: true }), ...(verifiers && !zero(verifiers.fallback) && { verifier: verifiers.fallback }), ...(zeal && { warm: zeal.warm }),
           ...((zeal || (approvals && Object.keys(approvals.stateDiff).length) || overrides) && { stateOverrides: mergeOverrides(overrides, { ...zeal?.stateOverrides, ...(approvals && Object.keys(approvals.stateDiff).length && { [safe]: { stateDiff: approvals.stateDiff } }) }) }), ...(before && { after: reads(safe).map(r => ({ chainId, from: ZERO, to: r.to, data: r.data, value: 0n })) }) }, env.deps).catch((e: unknown) => { if (e instanceof NodeFailure) nodeFailed(b, e); return null; });
         if (run) warnOverridden(b, overrides);
+        if (run && ownerContract) b.warn('info', 'safe_owner_contract', `The owner whose signature is stood in for, ${shortAddress(signingOwner!)}, is a contract: it signs through its own check (ERC-1271), of a kind not known here. The Safe takes the stand-in, an ECDSA signature, in its place, so that check isn't part of the simulation: the operation's validation will use more gas than shown, and can be refused where this isn't.`);
         const changes = await reportRun(run, { sender: safe, paymaster: pm.paymaster, entryPointName: known.entryPointName, signature }, chainId, env, b,
           { deploys, validation: passkey ? `with a stand-in for the owner's passkey signature (${zeal ? "a WebAuthn assertion by a passkey made up for the run, which the owner's own P-256 check is given in place of its key" : 'a WebAuthn assertion, which the P-256 verifier its passkey is checked with accepts, after running its real check'})${approvals && before!.threshold > 1n ? `, and ${before!.threshold - 1n} other owner${before!.threshold === 2n ? '' : 's'} approving it on-chain in place of theirs` : cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, which ecrecover attributes to each` : ''}`
             : approvals ? `with a stand-in for ${owner === env.signer?.toLowerCase() ? 'your' : 'an owner\'s'} signature, which ecrecover attributes to ${owner === env.signer?.toLowerCase() ? 'you' : 'that owner'}${before!.threshold > 1n ? `, and ${before!.threshold - 1n} other owner${before!.threshold === 2n ? '' : 's'} approving it on-chain in place of theirs` : ''}`

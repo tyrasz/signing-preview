@@ -497,6 +497,39 @@ test('A passkey owner through Safe’s WebAuthn shared signer: a contract signat
   const configure = encodeFunctionData({ abi: parseAbi(['function configure((uint256 x, uint256 y, uint176 verifiers) signer)']), functionName: 'configure', args: [{ x: 1n, y: 2n, verifiers: (0x100n << 160n) | 0xa86e0054c51e4894d88762a017ecc5e5235f5dban }] });
   assert.deepEqual(await sharedSignerVerifiers({} as Dependencies, 42161, ALICE, `0x${'ab'.repeat(40)}${configure.slice(2)}${'cd'.repeat(20)}`),
     { precompile: '0x0000000000000000000000000000000000000100', fallback: '0xa86e0054c51e4894d88762a017ecc5e5235f5dba' });
+
+  // Whichever deployment of the shared signer the Safe's owner is. The earlier one (a Safe on Base: its passkey
+  // checked by the fallback verifier alone, no precompile named), known by its address: a Safe being deployed is read
+  // from its setup, a deployed one from the signer, asked for that Safe.
+  const { passkeyOwnerVerifiers, SAFE_WEBAUTHN_SHARED_SIGNERS } = await import('../src/safe-sim.ts');
+  const EARLIER = '0xfd90fad33ee8b58f32c00aceead1358e4afc23f9', FCL = '0xa86e0054c51e4894d88762a017ecc5e5235f5dba', NONE = `0x${'0'.repeat(40)}`;
+  assert.ok(SAFE_WEBAUTHN_SHARED_SIGNERS.has(EARLIER) && SAFE_WEBAUTHN_SHARED_SIGNERS.has(SAFE_WEBAUTHN_SHARED_SIGNER));
+  const fallbackOnly = encodeFunctionData({ abi: parseAbi(['function configure((uint256 x, uint256 y, uint176 verifiers) signer)']), functionName: 'configure', args: [{ x: 1n, y: 2n, verifiers: BigInt(FCL) }] });
+  const asked: string[] = [];
+  const word = (v: bigint | string) => BigInt(v).toString(16).padStart(64, '0');
+  const SIGNERS: Record<string, (data: string) => string> = {
+    // The shared signer: getConfiguration(address) (0x5c3a1b2e…'s three words), nothing else.
+    [EARLIER]: data => (data.length === 10 + 64 ? `0x${word(1n)}${word(2n)}${word(FCL)}` : '0x'),
+    // A deployment not known here, answering the same way: for a Safe not set up yet, zeros.
+    '0x00000000000000000000000000000000000051de': data => (data.length === 10 + 64 ? `0x${data.endsWith(ALICE.slice(2).toLowerCase()) ? `${word(1n)}${word(2n)}${word((0x100n << 160n) | BigInt(FCL))}` : word(0n).repeat(3)}` : '0x'),
+    // A passkey's own signer: getConfiguration() with no argument.
+    '0x0000000000000000000000000000000000005167': data => (data.length === 10 ? `0x${word(1n)}${word(2n)}${word(BigInt(FCL))}` : '0x'),
+    // Some other contract, which answers every call with one word.
+    '0x0000000000000000000000000000000000000c0d': () => `0x${word(1n)}`,
+  };
+  const node = { rpc: { has: () => true, call: async (_c: number, _m: string, [{ to, data }]: [{ to: string; data: string }]) => { asked.push(to); const f = SIGNERS[to.toLowerCase()]; if (!f) return '0x'; return f(data); } } } as unknown as Dependencies;
+  const fcl = { precompile: NONE, fallback: FCL };
+  assert.deepEqual(await passkeyOwnerVerifiers(node, 8453, EARLIER, ALICE, `0x${'ab'.repeat(40)}${fallbackOnly.slice(2)}`), fcl);
+  assert.deepEqual(asked, [], 'a Safe being deployed is read from its setup');
+  assert.deepEqual(await passkeyOwnerVerifiers(node, 8453, EARLIER, ALICE), fcl);
+  assert.deepEqual(await passkeyOwnerVerifiers(node, 8453, '0x00000000000000000000000000000000000051DE', ALICE), { precompile: '0x0000000000000000000000000000000000000100', fallback: FCL });
+  // (That one, for a Safe being deployed: it answers for the Safe with zeros, and the setup's configure call says.)
+  assert.deepEqual(await passkeyOwnerVerifiers(node, 8453, '0x00000000000000000000000000000000000051de', BOB, `0x${'ab'.repeat(40)}${fallbackOnly.slice(2)}`), fcl);
+  assert.equal(await passkeyOwnerVerifiers(node, 8453, '0x00000000000000000000000000000000000051de', BOB), null, 'no passkey set for that Safe');
+  assert.deepEqual(await passkeyOwnerVerifiers(node, 8453, '0x0000000000000000000000000000000000005167', ALICE), fcl);
+  // An owner with no code, and a contract that is neither: an ECDSA owner, as before.
+  assert.equal(await passkeyOwnerVerifiers(node, 8453, BOB, ALICE), null);
+  assert.equal(await passkeyOwnerVerifiers(node, 8453, '0x0000000000000000000000000000000000000c0d', ALICE, `0x${'ab'.repeat(40)}${fallbackOnly.slice(2)}`), null);
 });
 
 test('A Zeal passkey owner’s stand-in: a real P-256 assertion by a passkey made up for the run, in the form the wallet signs in', async () => {
@@ -928,6 +961,12 @@ test('A SafeOp run whole lists the native coin its calls send, without the gas p
   const failed = await run(env(false));
   assert.ok(codes(failed).includes('userop_execution_reverts'), codes(failed).join());
   assert.deepEqual(native(failed).filter(c => c[2] !== 'requested'), []);
+  // The owner asked to sign has code here (every address of this node does), of no kind the preview stands in for.
+  // The Safe takes the ECDSA stand-in for it all the same, so the preview says that owner's own check isn't in the run.
+  assert.match(p.warnings.find(w => w.code === 'safe_owner_contract')?.message ?? '', /^The owner whose signature is stood in for, 0x[0-9a-fA-F…]+, is a contract: it signs through its own check \(ERC-1271\), of a kind not known here\. .* will use more gas than shown, and can be refused where this isn't\.$/);
+  // An owner with a key (no code, or an EIP-7702 delegation, whose account still signs with it): nothing of the kind.
+  const keyed = (code: string): Dependencies => { const d = env(true); return { ...d, rpc: { has: () => true, call: async (c: number, m: string, ps: unknown[]) => (m === 'eth_getCode' && String(ps[0]).toLowerCase() === OWNERS[0].toLowerCase() ? code : d.rpc!.call(c, m, ps)) } } as Dependencies; };
+  for (const code of ['0x', `0xef0100${'ab'.repeat(20)}`]) assert.ok(!codes(await run(keyed(code))).includes('safe_owner_contract'), code);
 });
 
 // A Safe whose views answer for these owners (threshold 1), for the two tests below.
