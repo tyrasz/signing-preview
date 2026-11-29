@@ -15,6 +15,7 @@ import { CHAINS } from '../chains.ts';
 import { decoded, readsAt, type Adapter, type Decoded } from './common.ts';
 import { decodeTransaction } from './transaction.ts';
 import { ownDelegateAfter } from './eip7702.ts';
+import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, modularAccountAdmin } from './modular-account.ts';
 
 const ABI = parseAbi([
   'function execute(bytes32 mode, bytes executionData)',
@@ -278,10 +279,50 @@ async function caliburOwn(tx: Parameters<Adapter>[0], env: Parameters<Adapter>[1
   return title ? decoded({ title, summary: `Your account calls one of its own functions (${CALIBUR_CODES[runs]}'s), which changes the account itself.`, decoder: 'smart_account', status: 'full', b }) : null;
 }
 
+const ERC1967_IMPLEMENTATION = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc', UPGRADE = '0x4f1ef286';
+/**
+ * Whether a call an account makes to itself is read as Modular Account v2's (src/evm/modular-account.ts): one of its
+ * functions that change who acts for the account. installValidation, installExecution and their removals are
+ * ERC-6900's own (any account that has them reads their arguments so); upgradeToAndCall is every UUPS proxy's, and
+ * is read so only for an account known to run Modular Account v2 (`runs`).
+ */
+const modularOwnCall = (data: string, runs: string | undefined): boolean => {
+  const selector = data.slice(0, 10).toLowerCase();
+  return MODULAR_ACCOUNT_ADMIN.has(selector) && (selector !== UPGRADE || !!MODULAR_ACCOUNTS_V2[runs ?? '']);
+};
+/**
+ * A call an account sends straight to itself, to one of Modular Account v2's own functions that change who acts for
+ * it (a validation installed or removed, its owner key, its code). Null for anything else, and for an account whose
+ * code is read and isn't Modular Account v2's (its EIP-7702 delegate, or the implementation behind its proxy).
+ */
+async function modularOwn(tx: Parameters<Adapter>[0], env: Parameters<Adapter>[1]): Promise<Decoded | null> {
+  if (!MODULAR_ACCOUNT_ADMIN.has(tx.data.slice(0, 10).toLowerCase())) return null;
+  let runs: string | undefined, read = false;
+  const delegate = await ownDelegateAfter(tx);
+  if (delegate === null) return null;
+  if (delegate !== undefined) { runs = delegate; read = true; }
+  else if (!tx.codeInPlace && env.deps.rpc?.has(tx.chainId)) {
+    try {
+      const code = String(await env.deps.rpc.call(tx.chainId, 'eth_getCode', [tx.from, readsAt(env)])).toLowerCase();
+      if (code.startsWith('0xef0100')) runs = `0x${code.slice(8, 48)}`;
+      else if (code !== '0x') runs = `0x${String(await env.deps.rpc.call(tx.chainId, 'eth_getStorageAt', [tx.from, ERC1967_IMPLEMENTATION, readsAt(env)])).slice(-40)}`.toLowerCase();
+      read = code !== '0x';
+    } catch { /* not read: taken for what its function says */ }
+  }
+  if ((read && !MODULAR_ACCOUNTS_V2[runs ?? '']) || !modularOwnCall(tx.data, runs)) return null;
+  const b = new PreviewBuilder().detail('Account', `your account (${tx.from})`);
+  if (read) b.detail('Account code', `${MODULAR_ACCOUNTS_V2[runs!]} (${runs})`, runs);
+  const title = modularAccountAdmin(tx.data, b, '', tx.chainId, 'your account', env.context.now ?? Date.now());
+  if (!title) return null;
+  if (!read) b.note("The account's code wasn't read (it isn't deployed yet, or no RPC answers for this chain): the call is read as ERC-6900's, as Modular Account v2 has it.");
+  const unread = b.warnings.some(w => w.code.startsWith('modular_account') && /doesn't know|can't read|doesn't read|isn't read/.test(w.message));
+  return decoded({ title, summary: 'Your account calls one of its own functions, which changes who can act for the account.', decoder: 'smart_account', status: read && !unread ? 'full' : 'partial', b });
+}
+
 export const smartAccountAdapter: Adapter = async (tx, env) => {
   if (!tx.to || !sameAddress(tx.to, tx.from) || tx.data.length < 10) return null;
   const read = batchCalls(tx.data);
-  if (!read) return caliburOwn(tx, env);
+  if (!read) return await caliburOwn(tx, env) ?? modularOwn(tx, env);
   if (!read.calls.length && !read.unread) return null;
   const b = new PreviewBuilder().detail('Account', `your account (${tx.from})`).detail('Format', read.standard);
   // Only code at the account runs the calls: a delegation set in this transaction, or one (or a contract) already there.
@@ -335,6 +376,16 @@ export const smartAccountAdapter: Adapter = async (tx, env) => {
     }
     // (Calibur's own functions, where the account is known to run it, or the batch is in a form only Calibur has.)
     const calibur = self && !back && (CALIBUR_CODES[runs ?? ''] || parsed.standard.startsWith('Calibur')) ? caliburAdmin(c.data, sub, `Call ${i + 1}: `, tx.chainId) : null;
+    // (Modular Account v2's own: a validation installed or removed, its owner key; its upgrade, where it is known to run it.)
+    // Its details go with the call's own (told under "Call n:"), its warnings as they are (they name the call).
+    const own = new PreviewBuilder();
+    const modular = self && !back && !calibur && modularOwnCall(c.data, runs) ? modularAccountAdmin(c.data as Hex, own, `Call ${i + 1}: `, tx.chainId, 'your account', env.context.now ?? Date.now()) : null;
+    if (modular) {
+      sub.warnings.push(...own.warnings);
+      const told = new PreviewBuilder();
+      told.details.push(...own.details);
+      return { d: decoded({ title: modular, summary: '', decoder: 'smart_account', status: 'full', b: told }), sub };
+    }
     if (self && !calibur) {
       const where = sameAddress(c.target, tx.from) ? 'a call back into your account' : "a call to the zero address with calldata, which your account's code (Calibur) takes to mean the account itself: a call back into your account";
       if (back?.delegatecall) sub.warn('danger', 'smart_account_delegatecall', `Call ${i + 1}: has your account run ${back.calls[0] ? `${shortAddress(back.calls[0].target)}'s` : "another contract's"} code inside itself (a delegatecall, through a call back into the account): it can do anything with the account and everything in it.`);

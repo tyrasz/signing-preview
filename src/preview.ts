@@ -20,6 +20,7 @@ import { safeTxAdapter } from './typed-data/safe.ts';
 import { cowOrderAdapter, veloraDeltaAdapter, oneInchOrderAdapter } from './typed-data/orders.ts';
 import { creditDelegationTypedAdapter } from './typed-data/credit-delegation.ts';
 import { kernelEnableAdapter } from './typed-data/kernel-enable.ts';
+import { deferredActionAdapter } from './typed-data/modular-account.ts';
 import { delegationAdapter } from './typed-data/delegation.ts';
 import { spendPermissionAdapter } from './typed-data/spend-permission.ts';
 import { polymarketAdapter } from './typed-data/polymarket.ts';
@@ -40,7 +41,7 @@ import { caliburSignedBatchAdapter } from './typed-data/calibur.ts';
 import { CALIBUR_CODES } from './evm/smart-account.ts';
 import { asOneTransaction, asOneTransactionOfPlain, failedCall } from './evm/one-transaction.ts';
 
-export const TYPED_DATA_ADAPTERS: TypedAdapter[] = [hyperliquidL1Adapter, hyperliquidUserSignedAdapter, eip3009Adapter, creditDelegationTypedAdapter, userOperationAdapter, safeTxAdapter, seaportAdapter, cowOrderAdapter, oneInchOrderAdapter, veloraDeltaAdapter, permitAdapter, kernelEnableAdapter, delegationAdapter, spendPermissionAdapter, polymarketAdapter, morphoAuthorizationAdapter, cometAuthorizationAdapter, snapshotAdapter, governanceAdapter, relayMulticallAdapter, metaTransactionAdapter, authorizedExecutionsAdapter, caliburSignedBatchAdapter, walletCoreSessionAdapter, genericTypedDataAdapter];
+export const TYPED_DATA_ADAPTERS: TypedAdapter[] = [hyperliquidL1Adapter, hyperliquidUserSignedAdapter, eip3009Adapter, creditDelegationTypedAdapter, userOperationAdapter, safeTxAdapter, seaportAdapter, cowOrderAdapter, oneInchOrderAdapter, veloraDeltaAdapter, permitAdapter, kernelEnableAdapter, deferredActionAdapter, delegationAdapter, spendPermissionAdapter, polymarketAdapter, morphoAuthorizationAdapter, cometAuthorizationAdapter, snapshotAdapter, governanceAdapter, relayMulticallAdapter, metaTransactionAdapter, authorizedExecutionsAdapter, caliburSignedBatchAdapter, walletCoreSessionAdapter, genericTypedDataAdapter];
 
 /** Methods that ask the user to sign something. Everything else passes through an interceptor untouched. */
 export const SIGNING_METHODS = ['eth_sendTransaction', 'eth_signTransaction', 'wallet_sendCalls', 'eth_signTypedData_v4', 'eth_signTypedData_v3', 'eth_signTypedData', 'personal_sign', 'eth_sign', 'wallet_requestExecutionPermissions'] as const;
