@@ -233,7 +233,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
         if (results?.every(r => r.status === 'success' && !r.limited && r.gasUsed !== undefined)) {
           try {
             const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
-            const pricedRequests = requests.map((q, i) => ({ ...q, gas: txs[i].gas ?? roomFor(results![i].gasUsed!), gasPrice: price?.gasPrice, baseFee: price?.baseFee }));
+            const pricedRequests = requests.map((q, i) => ({ ...q, gas: txs[i].gas ?? roomFor(results![i].gasUsed!), ...(txs[i].gas === undefined && { gasRoom: true }), gasPrice: price?.gasPrice, baseFee: price?.baseFee }));
             const again = price && await deps.simulator.simulateBatch(pricedRequests);
             // (Not a priced run whose balances couldn't be read, where the first run's were: what differs may be only
             // that. Nor one with a call refused before it ran, as a single transaction's isn't: a batch from an
@@ -270,7 +270,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
                   // Once more at the price it would pay now, as the calls in order are: shown where that changes what it does.
                   if (result.gasUsed !== undefined) try {
                     const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
-                    const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), gasPrice: price.gasPrice, baseFee: price.baseFee };
+                    const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), ...(gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
                     const again = at_ && await deps.simulator.simulate(at_);
                     if (price && at_ && again?.status === 'success' && !again.limited && !again.refused && !(again.stateReadError && !result.stateReadError) && [txs[0].from, ...acting].some(account => effectOf(again, account) !== effectOf(result, account))) { whole = { ...whole, result: again }; priced = price; ran = [at_]; }
                   } catch { /* the node refused the priced run: the first stands */ }

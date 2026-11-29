@@ -336,7 +336,7 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
       const price = first?.status === 'success' && !first.limited && first.gasUsed !== undefined ? await pricing : undefined;
       if (first && price) {
         try {
-          const priced: SimulationRequest = { ...request, gas: tx.gas ?? roomFor(first.gasUsed!), gasPrice: price.gasPrice, baseFee: price.baseFee };
+          const priced: SimulationRequest = { ...request, gas: tx.gas ?? roomFor(first.gasUsed!), ...(tx.gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
           const again = pending.length && deps.simulator.simulateBatch ? (await deps.simulator.simulateBatch([...pending, priced]))?.at(-1) : await deps.simulator.simulate(priced);
           // (Not a priced run whose balances couldn't be read, where the first run's were: what differs may be only that.
           // Nor one that was refused before it ran, by the node or by the local EVM (`refused`; the node's is
@@ -371,7 +371,13 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     let sim = outcome.result;
     // A revert under the request's own gas limit: run it again without the limit to see whether the limit is why.
     // (Not one refused for a limit that is too high: without the limit it runs, and too little gas isn't why.)
-    if (sim.status === 'reverted' && tx.gas !== undefined && deps.simulator && !context.pendingTransactions?.length && !replay && !/^gas limit too high/.test(sim.revertReason ?? '')) {
+    // (Nor a local run of a limit over Amsterdam's cap: the node, asked with no limit, runs the code on its whole
+    // allowance, where the chain gives it the cap whatever the limit. Set beside the local run that stopped at the
+    // cap, it read "the gas limit (36,147,392) is below the 20,000,000 gas this call needs". What stops it is the
+    // cap, and that is said.)
+    const capped = tx.gas !== undefined && tx.gas > ORDINARY_GAS_CAP && (sim.source.includes(OVER_THE_CAP_LOCALLY) || sim.source === LOCAL_RUN);
+    if (capped && sim.status === 'reverted' && /out of gas/i.test(sim.revertReason ?? '')) sim = { ...sim, revertReason: `out of gas: of its gas limit (${tx.gas!.toLocaleString('en-US')}) the code has ${ORDINARY_GAS_CAP.toLocaleString('en-US')} to run on here (the rest only pays for new state), and it needs more: a higher limit doesn't help` };
+    else if (sim.status === 'reverted' && tx.gas !== undefined && !capped && deps.simulator && !context.pendingTransactions?.length && !replay && !/^gas limit too high/.test(sim.revertReason ?? '')) {
       try {
         const unlimited = await deps.simulator.simulate({ ...simulationRequest(tx, d), gas: undefined, ...(at && { at }), ...(context.stateOverrides && { stateOverrides: context.stateOverrides }) });
         // (What it needs is its peak, before its refund, where the simulator says: a call clearing slots used 36,824
@@ -643,9 +649,11 @@ export function pendingRequests(tx: Tx, context: PreviewContext): SimulationRequ
 }
 
 /** How the simulated balance changes were found, for the preview's notes. */
-export function simulationNote(sim: Pick<SimulationResult, 'basis' | 'tokensRead' | 'balancesRead' | 'stateReadError'>): string {
+export function simulationNote(sim: Pick<SimulationResult, 'basis' | 'tokensRead' | 'balancesRead' | 'stateReadError'> & { source?: string }): string {
   if (sim.basis === 'state') return stateBasisNote(sim);
-  if (sim.basis === 'fork') return "Simulated in a local EVM over this chain's latest state (its RPC has no eth_simulateV1), in the next block. Balance changes were read from the state before and after, for every token the transaction's events touch; the final result can differ if state changes before inclusion.";
+  // (A run that is local for another reason, which its own note gives (a gas limit over Amsterdam's cap), isn't
+  // said to be so for want of eth_simulateV1: the chain's node has it.)
+  if (sim.basis === 'fork') return `Simulated in a local EVM over this chain's latest state${sim.source === undefined || sim.source.includes('has no eth_simulateV1') ? ' (its RPC has no eth_simulateV1)' : ''}, in the next block. Balance changes were read from the state before and after, for every token the transaction's events touch; the final result can differ if state changes before inclusion.`;
   if (sim.balancesRead) return 'Simulated at the latest block. Balance changes were read from the state before and after, for every token the transaction\'s events or calldata mention; the final result can differ if state changes before inclusion.';
   // (Where the node didn't answer the reads of balances after the run, which would have given them, its answer.)
   return `Simulated balance changes are derived from transfer events at the latest block${sim.stateReadError ? ` (the balances couldn't be read after it: ${sim.stateReadError})` : ''}; the final result can differ if state changes before inclusion.`;

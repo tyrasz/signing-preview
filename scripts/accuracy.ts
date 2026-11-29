@@ -408,7 +408,8 @@ for (const row of rows) for (const name of SIMULATORS) {
   const ownHas = (right: (cell: Record<string, any>) => boolean) => !!own && !own.error && own.outcome === true && right(own);
   const lateNative = !r.native && !unreadNative && ownHas(c => c.native === true);
   const lateTokens = !r.unread && tokensDiffer && ownHas(c => !c.unread && !c.tokenDiffs.some((d: { actual: string; simulated: string }) => !near(1_000_000n)(d)));
-  const lateApprovals = r.approvals < r.approvalTotal && ownHas(c => c.approvals === c.approvalTotal);
+  // (Only for a run that failed that second late: one that succeeded and still set fewer approvals has missed them.)
+  const lateApprovals = !r.outcome && r.approvals < r.approvalTotal && ownHas(c => c.approvals === c.approvalTotal);
   if (lateNative || lateTokens || lateApprovals) r.warned = [r.warned, `${[lateNative && 'native change', lateTokens && 'token movements', lateApprovals && 'approvals'].filter(Boolean).join(' and ')} (run a second after its block; at its own time, in the local EVM, as the receipt)`].filter(Boolean).join('; ');
   const differs = [!r.outcome && !row.timeBumped && 'outcome', !r.unread && tokensDiffer && !lateTokens && 'tokens',
     !r.native && !unreadNative && !lateNative && 'native', r.approvals < r.approvalTotal && !lateApprovals && 'approvals', !r.gas && !row.timeBumped && r.gasPercent !== undefined && Math.abs(r.gasPercent) >= GAS_FAIL_PERCENT && 'gas'].filter(Boolean);

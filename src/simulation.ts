@@ -451,7 +451,7 @@ export class RpcSimulator implements Simulator {
     if (room < BigInt(free) * 100_000n) return undefined;
     const share = room / BigInt(free) < most ? room / BigInt(free) : most;
     const limits = reqs.map(r => r.gas ?? share);
-    const run = (ls: bigint[]) => this.simulateAt(reqs.map((r, i) => ({ ...r, gas: ls[i] })), undefined, false, true).catch(() => null);
+    const run = (ls: bigint[]) => this.simulateAt(reqs.map((r, i) => ({ ...r, gas: ls[i], ...(r.gas === undefined && { gasRoom: true }) })), undefined, false, true).catch(() => null);
     let ran = await run(limits);
     if (!ran || ran.length !== reqs.length) return undefined;
     // (Used up: within a sixty-fourth of its limit, what a call keeps back from one it makes.)
@@ -593,8 +593,11 @@ export class RpcSimulator implements Simulator {
     // 36,147,392 (it used 35,861,609, most of it for the code's state), reverted in the node's simulation on that
     // limit and ran there on 60,000,000, for the receipt's gas; and code that needs more ordinary gas than the cap
     // runs there where the chain stops it at the cap. Such a call is run in the local EVM, which keeps the chain's
-    // accounts (that creation: the receipt's gas to the unit), where one is set up for the chain.
-    if (this.fork?.covers(chainId) && reqs.some(r => r.gas !== undefined && r.gas > TRANSACTION_GAS_CAP)
+    // accounts (that creation: the receipt's gas to the unit), where one is set up for the chain. Only for a limit
+    // the request names: one the previewer made up (room for a priced run, twice what the first used; a share of
+    // the node's allowance for a batch's call; room for an earlier transaction) asks for no reservoir, and a
+    // transaction with no limit that used over 8,388,608 gas, or a two-call batch on Sepolia, was handed over too.
+    if (this.fork?.covers(chainId) && reqs.some(r => r.gas !== undefined && !r.gasRoom && !r.roomy && r.gas > TRANSACTION_GAS_CAP)
       && await this.amsterdam(url, reqs, this.at(chainId, reqs).tag, body.result?.[0] as { blockAccessListHash?: string } | undefined)) {
       const local = await this.fork.simulateBatch(reqs).catch(() => null);
       if (local?.length === reqs.length) return local.map(r => ({ ...r, source: r.source.replace('(the RPC has no eth_simulateV1)', OVER_THE_CAP_LOCALLY) }));
@@ -1206,6 +1209,18 @@ export const REFUSAL = /insufficient funds|intrinsic gas too low/i;
 /** A node's words for gas limits a block doesn't hold: one transaction's, or those of a batch's calls together. */
 export const OVER_BLOCK = /block gas limit (exceeded|reached)|exceeds block gas limit/i;
 /**
+ * Whether a node's failure is about transactions that aren't the requests' own: RpcSimulator's words for the
+ * transactions run before them, or a refusal naming an account none of them is sent from (geth says whose funds fall
+ * short: "insufficient funds for gas * price + value: address 0x… have … want …"). A block's earlier transaction that
+ * can't pay as the simulation has it makes the node refuse the lot, and that is no call's refusal: two approvals
+ * replayed behind one were each shown "the account can't cover the value it sends".
+ */
+function aboutOthers(message: string, reqs: SimulationRequest[]): boolean {
+  if (EARLIER_FAILED.test(message)) return true;
+  const whose = /\baddress (0x[0-9a-fA-F]{40})\b/.exec(message)?.[1].toLowerCase();
+  return !!whose && !reqs.some(r => r.from.toLowerCase() === whose);
+}
+/**
  * Whether a node's failure of a batch is its refusal of calls the network wouldn't take, which withoutRefused finds:
  * the reason it starts from, and whether it is a gas limit (a call may name one no block holds; the node says the
  * same where the calls' limits together pass a block's, which is no call's fault and isn't found).
@@ -1215,7 +1230,7 @@ export function batchRefusal(message: string, reqs: SimulationRequest[]): { firs
   // too, and are about its allowance for one simulation, which they used up, not about a call of the batch. A batch
   // mined 671st in its block, behind 56.9 million gas of transactions on a node that allows 50, was shown with its
   // first call "out of gas: the gas limit is below the minimum any transaction with this calldata needs".
-  if (EARLIER_FAILED.test(message)) return null;
+  if (aboutOthers(message, reqs)) return null;
   if (REFUSAL.test(message)) { const first = rejection(message); return first ? { first, overBlock: false } : null; }
   return OVER_BLOCK.test(message) && reqs.some(r => r.gas !== undefined) ? { first: message, overBlock: true } : null;
 }
@@ -1254,7 +1269,8 @@ export async function withoutRefused(all: SimulationRequest[], simulator: Simula
       return refused ? refused.revertReason ?? 'the network refuses it' : rs as SimulationResult[];
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      return REFUSAL.test(message) ? rejection(message) ?? undefined : undefined;
+      // (Not a failure of the block's earlier transactions, which the node's words for a refusal are in too.)
+      return REFUSAL.test(message) && !aboutOthers(message, reqs) ? rejection(message) ?? undefined : undefined;
     }
   };
   const refused = new Map<number, string>();

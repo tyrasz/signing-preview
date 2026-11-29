@@ -2600,7 +2600,7 @@ const EXPECTED: Record<number, Record<string, string>> = {
  * its time aren't the local EVM's to know. On OP Mainnet's fork of 2027-01-11 these eight were all that differed of
  * 1,374 programs.
  */
-const AFTER_ACTIVATION = /^(BLOCKHASH of the block before|EIP-2935's history contract, asked for the block (two )?before$|EIP-2935 history 2 blocks back|EIP-2935 history and BLOCKHASH agree, 2 blocks back$|EIP-4788 beacon root at the time of the block before$)/;
+const AFTER_ACTIVATION = /^(BLOCKHASH of the block before(, whether there is one)?|EIP-2935's history contract, asked for the block (two )?before|EIP-2935 history 2 blocks back(, 1 wei sent)?|EIP-2935 history and BLOCKHASH agree, 2 blocks back|EIP-4788 beacon root at the time of the block before)$/;
 
 /**
  * Whether a gas difference is more than `slack` either way. A random program on Arbitrum is allowed the L1 charge

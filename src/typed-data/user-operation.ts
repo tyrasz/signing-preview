@@ -230,7 +230,10 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
   // An account that only deploys, or validates, for certain bundlers (tx.origin): who the operation ran as, or that
   // the bundlers it took lately fared no better (see simulateOperation).
   const origin = run.origin, sent = origin?.by === 'factory' ? "deployed accounts through this account's factory" : "sent this account's operations";
-  if (origin?.bundler) b.note(`Simulated as sent by ${origin.bundler}, a bundler that recently ${sent}: sent by anyone else (the transaction's origin), ${origin.by === 'factory' ? "deploying the account fails" : "the account's validation reverts"} (${origin.rejected}), so only bundlers it accepts can include this operation.`);
+  // (Where validation reverts as that bundler too, on something else, only the calls are shown, and those run on
+  // their own, from the EntryPoint: nothing shown is "simulated as sent by" it, and the note doesn't say so.)
+  if (origin?.bundler && origin.by === 'account' && run.rejected?.startsWith('AA23')) b.note(`Sent by ${origin.bundler}, a bundler that recently ${sent}, the account's validation gets past what stops it for anyone else (sent by another address, the transaction's origin, it reverts: ${origin.rejected}), so only bundlers it accepts can include this operation. The calls below are simulated on their own, not as that bundler's transaction.`);
+  else if (origin?.bundler) b.note(`Simulated as sent by ${origin.bundler}, a bundler that recently ${sent}: sent by anyone else (the transaction's origin), ${origin.by === 'factory' ? "deploying the account fails" : "the account's validation reverts"} (${origin.rejected}), so only bundlers it accepts can include this operation.`);
   if (run.rejected) {
     const code = run.rejected.slice(0, 4);
     // A reverting validation is most likely the stand-in signature's shape (passkeys, wrapped signatures): the

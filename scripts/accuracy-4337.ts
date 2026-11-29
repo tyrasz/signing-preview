@@ -61,7 +61,7 @@ import { SAFE_4337_MODULES } from '../src/typed-data/safe.ts';
 import { deployedFallbackHandler, safeSetupOf } from '../src/safe-sim.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
 import { chainName, EVM_RPCS, OP_STACK, rpcUrlFor } from '../src/chains.ts';
-import { compareTokens, firstDifference, keptEarlier, movedAlike, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
+import { compareTokens, firstDifference, keptEarlier, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), VERSION = arg('entrypoint', '0.7'), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '100')), MAX = Number(arg('max', '30'));
@@ -526,11 +526,22 @@ async function replay(item: string): Promise<void> {
   // aren't the receipt's, to say where the two runs part (firstDifference).
   // (And the state it set for the run: the stand-ins for the signature and the EntryPoint's simulation code, which
   // the block's earlier transactions run under too. See the mined operation's runs below.)
+  // (Every run of a preview at the EntryPoint is kept, and the one the preview shows is found among them by its gas
+  // (keptRun): the last run made isn't always it. A later stand-in, a bundler tried and dropped, or the other form
+  // of an EIP-7702 marker each ran after the one kept, and the line of a differing operation described that one.)
+  type Ran = { from: string; overrides: SimulationRequest['stateOverrides']; logs?: Log[]; gasUsed?: bigint };
+  let atEntryPoint: Ran[] = [];
+  const runsOf = new WeakMap<object, Ran[]>();
   let ranAs: string | undefined, ranLogs: Log[] | undefined, ranOverrides: SimulationRequest['stateOverrides'];
   const noted = async <T,>(qs: SimulationRequest[], out: Promise<T>): Promise<T> => {
-    const results = await out, each = ([] as unknown[]).concat(results) as ({ logs?: Log[] } | null | undefined)[];
-    qs.forEach((q, i) => { if (q.to?.toLowerCase() !== EP) return; ranAs = q.from.toLowerCase(); ranOverrides = q.stateOverrides; if (each[i]?.logs?.length) ranLogs = each[i]!.logs; });
+    const results = await out, each = ([] as unknown[]).concat(results) as ({ logs?: Log[]; gasUsed?: bigint } | null | undefined)[];
+    qs.forEach((q, i) => { if (q.to?.toLowerCase() === EP) atEntryPoint.push({ from: q.from.toLowerCase(), overrides: q.stateOverrides, ...(each[i]?.logs?.length && { logs: each[i]!.logs }), ...(each[i]?.gasUsed !== undefined && { gasUsed: each[i]!.gasUsed }) }); });
     return results;
+  };
+  const keptRun = (q: Preview) => {
+    const latestFirst = [...(runsOf.get(q) ?? atEntryPoint)].reverse();
+    const kept = latestFirst.find(r => r.gasUsed !== undefined && String(r.gasUsed) === q.simulation?.gasUsed) ?? latestFirst[0];
+    ranAs = kept?.from; ranOverrides = kept?.overrides; ranLogs = kept?.logs ?? latestFirst.find(r => r.logs)?.logs;
   };
   const simulator = { simulate: (q: SimulationRequest) => noted([q], node.simulate(atBundlePrice(q))), simulateBatch: (qs: SimulationRequest[]) => noted(qs, node.simulateBatch(qs.map(atBundlePrice))),
     ...(state && LOCAL && { trace: (qs: SimulationRequest[]) => LOCAL.trace(qs.map(q => warmed({ ...atBundlePrice(q), at: replayAt() }))) }) };
@@ -765,7 +776,7 @@ async function replay(item: string): Promise<void> {
   add(sender);
   let p!: Preview, tried = 0;
   // A supertransaction's preview shows its operation as "Operation 1 (chain): …": read as the operation's own.
-  const previewOf = async (q: { method: string; params: unknown[] }) => { const r = await previewRequest(q, ctx, deps); return kind === 'supertransaction' ? asOperation(r) : r; };
+  const previewOf = async (q: { method: string; params: unknown[] }) => { atEntryPoint = []; const r = await previewRequest(q, ctx, deps), shown = kind === 'supertransaction' ? asOperation(r) : r; runsOf.set(shown, atEntryPoint); return shown; };
   // Public nodes refuse heavy simulations: with the block's earlier transactions, a full block can be one. The
   // preview then has no simulation at all, and runs again without them.
   const ran = (q: Preview) => q.decoding.notes.some(x => /simulat/.test(x)) || q.details.some(d => d.label === 'Gas cost (simulated)');
@@ -1121,21 +1132,27 @@ async function replay(item: string): Promise<void> {
   // bundler it doesn't know: on Arbitrum One, 2026-11-25, a preview of an account's first operation was 39.8% short
   // in gas and showed no fee paid to its paymaster, and nothing kept said which of these it was).
   let asMined: string | undefined;
+  keptRun(p);
   if (differs.includes('gas') || differs.includes('tokens') || DIGEST) {
     // (What each run moved of the account's tokens, by its events, and the gas its operation used.)
     const ranFrom = new Map<string, { moved: Map<string, bigint>; gasUsed: bigint; paid: bigint }>();
     const UNDER = "under the preview's stand-ins";
+    /** What a run moved of each token for the account, by its Transfer events. */
+    const movedOf = (logs: { address: string; topics: string[]; data: string }[]) => {
+      const net = new Map<string, bigint>();
+      for (const l of logs) if (l.topics[0] === TRANSFER_TOPIC && l.topics.length === 3 && /^0x[0-9a-f]{64}$/i.test(l.data)) {
+        const [a, b] = [`0x${l.topics[1].slice(26)}`, `0x${l.topics[2].slice(26)}`], token = l.address.toLowerCase();
+        if (b === sender) net.set(token, (net.get(token) ?? 0n) + BigInt(l.data));
+        if (a === sender) net.set(token, (net.get(token) ?? 0n) - BigInt(l.data));
+      }
+      return net;
+    };
     const fared = async (from: string, overrides?: SimulationRequest['stateOverrides']) => {
       const run = (await node.simulateBatch([{ ...mined, from, ...((from !== mined.from || overrides) && { stateOverrides: { ...mined.stateOverrides, ...overrides, ...(from !== mined.from && { [from]: { ...overrides?.[from], balance: `0x${(10n ** 24n).toString(16)}` } }) } }) }]).catch(() => null))?.[0];
       const event = run?.status === 'success' ? opEvent(run.logs ?? []) : undefined;
       if (overrides) from = UNDER;
       if (event) {
-        const net = new Map<string, bigint>();
-        for (const l of run!.logs ?? []) if (l.topics[0] === TRANSFER_TOPIC && l.topics.length === 3 && /^0x[0-9a-f]{64}$/i.test(l.data)) {
-          const [a, b] = [`0x${l.topics[1].slice(26)}`, `0x${l.topics[2].slice(26)}`], token = l.address.toLowerCase();
-          if (b === sender) net.set(token, (net.get(token) ?? 0n) + BigInt(l.data));
-          if (a === sender) net.set(token, (net.get(token) ?? 0n) - BigInt(l.data));
-        }
+        const net = movedOf(run!.logs ?? []);
         ranFrom.set(from, { moved: net, gasUsed: BigInt(`0x${event.data.slice(194, 258)}`), paid: BigInt(`0x${event.data.slice(130, 194)}`) });
       }
       // (FailedOp, FailedOpWithRevert: the EntryPoint turns the operation away in validation, as a paymaster that
@@ -1180,12 +1197,25 @@ async function replay(item: string): Promise<void> {
       if (!differs.length) delete row.differs;
     }
     // (Tokens only: gas under the stand-ins is the stand-ins' own, which is what the preview's gas is judged for.)
-    const earlierTokens = !!asUnder && differs.includes('tokens') && (row.tokenDiffs as Compared[] | undefined ?? []).every(t => (asUnder.moved.get(t.token.toLowerCase()) ?? 0n) === BigInt(t.simulated) && (asOwn?.moved.get(t.token.toLowerCase()) ?? 0n) === BigInt(t.actual));
-    if (earlierTokens) {
-      differs.splice(differs.indexOf('tokens'), 1);
-      row.earlierUnderStandIns = true;
-      row.warned = [row.warned, "tokens (the block's earlier transactions under the preview's stand-ins: the mined operation run with them in the block has the preview's amounts; without them, the receipt's)"].filter(Boolean).join('; ');
-      if (!differs.length) delete row.differs;
+    // The same two runs come out so where the stand-ins change what the operation itself moves, which a wallet's
+    // preview would have too: that isn't the replay's. The mined operation alone, with none of the block's earlier
+    // transactions, tells them apart (standInsEffect): the same amounts with the stand-ins as without, and the
+    // difference came through the earlier transactions; other amounts, and it is the preview's own, and fails.
+    const diffs = row.tokenDiffs as Compared[] | undefined ?? [];
+    if (differs.includes('tokens') && standInsEffect(diffs, asOwn?.moved, asUnder?.moved)) {
+      const lone = new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: block.number, time, feeRecipient: block.miner, ...randomness, baseFeePerGas: block.baseFeePerGas }, before: [], warm, ...(state && { state }) }) });
+      const alone = async (overrides?: SimulationRequest['stateOverrides']) => {
+        const run = (await lone.simulateBatch([{ ...mined, ...(overrides && { stateOverrides: { ...mined.stateOverrides, ...overrides } }) }]).catch(() => null))?.[0];
+        return run?.status === 'success' && opEvent(run.logs ?? []) ? movedOf(run.logs ?? []) : undefined;
+      };
+      const effect = standInsEffect(diffs, asOwn?.moved, asUnder?.moved, { plain: await alone(), under: await alone(ranOverrides) });
+      if (effect === 'own') row.warned = [row.warned, "tokens: the preview's stand-ins change what the operation itself moves (the mined operation alone, with none of the block's earlier transactions, moves other amounts with them than without)"].filter(Boolean).join('; ');
+      else {
+        differs.splice(differs.indexOf('tokens'), 1);
+        row.earlierUnderStandIns = true;
+        row.warned = [row.warned, `tokens (the block's earlier transactions under the preview's stand-ins: the mined operation run with them in the block has the preview's amounts; without them, the receipt's${effect === 'untold' ? "; it doesn't run without the block's earlier transactions, so the stand-ins' effect on its own run couldn't be told from theirs" : '; alone, with none of them, it moves the same with the stand-ins as without'})`].filter(Boolean).join('; ');
+        if (!differs.length) delete row.differs;
+      }
     }
   }
   if (differs.length || !row.outcome || row.tokens === 'other' || (gasPercent !== undefined && Math.abs(gasPercent) >= 5) || DIGEST) {

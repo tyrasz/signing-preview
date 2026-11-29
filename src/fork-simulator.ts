@@ -1463,9 +1463,40 @@ const LENT = Symbol.for('signing-preview.lentForCreate');
  * memory, its initcode's words) it has to have, and one that hasn't runs out as before.
  */
 function lendFailFastCreates(evm: EVM): void {
-  type Frame = GasFrame & { [LENT]?: bigint; env: { depth: number; contract: { balance: bigint; nonce: bigint } } };
-  const map = (evm as unknown as { _opcodeMap: ({ opHandler: (frame: Frame, common: unknown) => unknown; gasHandler: (frame: Frame, gas: bigint, common: { param(name: string): bigint | number }) => Promise<bigint> | bigint } | undefined)[] })._opcodeMap;
+  type Common = { param(name: string): bigint | number; isActivatedEIP(eip: number): boolean };
+  type Frame = GasFrame & { [LENT]?: bigint; memoryWordCount: bigint; highestMemCost: bigint; env: { depth: number; contract: { balance: bigint; nonce: bigint } } };
+  const map = (evm as unknown as { _opcodeMap: ({ opHandler: (frame: Frame, common: Common) => unknown; gasHandler: (frame: Frame, gas: bigint, common: Common) => Promise<bigint> | bigint } | undefined)[] })._opcodeMap;
   const LOAN = 1n << 48n;
+  const outOfGas = () => new EVMError(EVMError.errorMessages.OUT_OF_GAS);
+  /**
+   * What the creation pays before the library looks at its target, as the library adds it up (create7928Gas: the
+   * opcode's own fee, its memory, its initcode's words, and for CREATE2 the words it hashes): the gas the library
+   * checks the call has before it reads the initcode out of memory. Undefined where it can't be worked out.
+   */
+  const ordinary = (frame: Frame, gas: bigint, common: Common, create2: boolean): bigint | undefined => {
+    try {
+      const [, offset, length] = frame.stack.peek(3);
+      const words = (length + 31n) / 32n, reach = length === 0n ? 0n : (offset + length + 31n) / 32n;
+      let cost = gas;
+      if (reach > frame.memoryWordCount) {
+        const memory = reach * BigInt(common.param('memoryGas')) + (reach * reach) / BigInt(common.param('quadCoefficientDivGas'));
+        if (memory > frame.highestMemCost) cost += memory - frame.highestMemCost;
+      }
+      if (common.isActivatedEIP(3860)) cost += words * BigInt(common.param('initCodeWordGas'));
+      if (create2) cost += words * BigInt(common.param('keccak256WordGas'));
+      return cost;
+    } catch { return undefined; }
+  };
+  /** The loan taken back once the opcode is done; true where the call hasn't it to give (the charge was kept). */
+  const settle = (frame: Frame): boolean => {
+    const lent = frame[LENT];
+    if (lent === undefined) return false;
+    frame[LENT] = undefined;
+    frame.gasLeft -= lent;
+    if (frame.gasLeft >= 0n) return false;
+    frame.gasLeft = 0n;
+    return true;
+  };
   for (const opcode of [0xf0, 0xf5]) {
     const entry = map[opcode];
     if (!entry?.gasHandler) continue;
@@ -1474,6 +1505,13 @@ function lendFailFastCreates(evm: EVM): void {
       const value = frame.stack.peek(1)[0];
       const stops = frame.env.depth >= Number(common.param('stackLimit')) || frame.env.contract.balance < value || frame.env.contract.nonce >= 0xffffffffffffffffn;
       if (!stops) return price(frame, gas, common);
+      // Nothing is lent to a call that hasn't the gas the creation costs anyway: the library checks that before it
+      // reads the initcode out of memory, and with the loan in the call's gas the check passes for any memory the
+      // loan would pay for. (A creation sending more than its creator holds, of one byte 1 GiB into memory, in a
+      // call given 100,000 gas: 1.5 GiB allocated and four seconds before it ran out of gas, where unlent it runs
+      // out at once.) Unlent, it runs out as before.
+      const needs = ordinary(frame, gas, common, opcode === 0xf5);
+      if (needs === undefined || needs > frame.gasLeft) return price(frame, gas, common);
       const spilled = frame.stateGasSpilled;
       frame.gasLeft += LOAN;
       let rest: bigint;
@@ -1482,13 +1520,20 @@ function lendFailFastCreates(evm: EVM): void {
       // the opcode still has to pay (`rest`) is checked against what the call has.
       const lent = frame.stateGasSpilled - spilled;
       frame.gasLeft -= LOAN - lent;
+      // (What the library charged besides, past its check, the call has to have had: else it has run out.)
+      if (frame.gasLeft < 0n) { frame.gasLeft = 0n; throw outOfGas(); }
       frame[LENT] = lent;
       return rest;
     };
+    // The library gives the charge back where one of its checks stops the creation, and the loan with it. Where it
+    // keeps the charge (initcode it won't deploy, 0xEF00…: it returns 0 before those checks), the call pays it, and
+    // one that can't has run out of gas, as it does unlent: taking the loan back left it with less than nothing
+    // and nothing to say so (a creation that ended its code "succeeded" on 210,623 gas of a 60,000 limit).
     entry.opHandler = async (frame, common) => {
-      try { return await run(frame, common); } finally {
-        if (frame[LENT] !== undefined) { frame.gasLeft -= frame[LENT]; frame[LENT] = undefined; }
-      }
+      let out: unknown;
+      try { out = await run(frame, common); } catch (e) { settle(frame); throw e; }
+      if (settle(frame)) throw outOfGas();
+      return out;
     };
   }
 }

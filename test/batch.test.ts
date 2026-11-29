@@ -220,6 +220,10 @@ test('A failure of the transactions run before a batch isn’t read as the node 
   assert.equal(batchRefusal("the chain's node won't run the 190 transactions before this one in its block: it adds up their gas limits, which pass the block's, where the chain counts the gas they used (Block gas limit exceeded by the block's transactions); a node that counts as the chain does can", reqs), null);
   // (The node's own refusals are still read.)
   assert.deepEqual(batchRefusal('eth_simulateV1 failed: intrinsic gas too low', reqs), { first: 'out of gas: the gas limit is below the minimum any transaction with this calldata needs', overBlock: false });
+  // A refusal that names another account than the batch is sent from is an earlier transaction's (the node says
+  // whose funds fall short): no call's refusal. Naming the batch's own sender, it is a call's.
+  assert.equal(batchRefusal('eth_simulateV1 failed: err: insufficient funds for gas * price + value: address 0x00000000000000000000000000000000000cA401 have 0 want 21000000000005 (supplied gas 21000)', reqs), null);
+  assert.deepEqual(batchRefusal(`eth_simulateV1 failed: err: insufficient funds for gas * price + value: address ${reqs[0].from.toUpperCase().replace('0X', '0x')} have 0 want 5`, reqs), { first: "insufficient funds: the account can't cover the value it sends", overBlock: false });
   let asked = 0;
   const simulator: Simulator = { simulate: async () => { asked++; throw new Error(earlier); }, simulateBatch: async () => { asked++; throw new Error(earlier); } };
   const p = await previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x1', from: ALICE, atomicRequired: true, calls: [send, send] }] }, { now: NOW }, { tokens: new StaticTokenRegistry(), simulator });
@@ -381,6 +385,13 @@ test('From Amsterdam on, a call on a gas limit over the cap is run by the local 
   assert.deepEqual([before.status, ran, asked.includes('eth_getBlockByNumber')], ['reverted', [], true]);
   const none = await run(create(36_147_392n), true, false);
   assert.deepEqual([none.status, ran], ['reverted', []]);
+  // A limit the previewer made up (room for a priced run, a share of the node's allowance, room for an earlier
+  // transaction) asks for no reservoir: the node's run stands. A transaction naming no limit that used over
+  // 8,388,608 gas was handed over on twice that, under a source saying it named a limit over the cap.
+  for (const made of [{ gasRoom: true }, { roomy: true }]) {
+    const room = await run({ ...create(18_000_000n), ...made });
+    assert.deepEqual([room.status, room.source, ran], ['reverted', 'eth_simulateV1 @ chain 11155111', []], JSON.stringify(made));
+  }
 });
 
 test('A batch with a call naming a gas limit no block holds says which call; limits that only together pass a block’s are no call’s fault', async () => {

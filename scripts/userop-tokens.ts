@@ -35,6 +35,24 @@ export function firstDifference(receipt: readonly Log[], run: readonly Log[], sk
 /** A compared token: the account's (`account` only for another than the operation's), what moved, what the preview has. */
 export type Compared = { token: string; actual: string; simulated: string; account?: string };
 
+/**
+ * Whose the difference is, where a preview's token amounts differ from the receipt's and the mined operation, run
+ * with the preview's stand-ins in the block, has the preview's amounts (`under`), and without them the receipt's
+ * (`own`): null where it hasn't. The stand-ins are the whole simulated block's, so either the block's earlier
+ * transactions ran otherwise under them and left the operation another state ('earlier': a replay's artefact, which
+ * a wallet's preview, with nothing before it, hasn't), or they change what the operation itself moves ('own': the
+ * preview's error, which a wallet's would have too). The mined operation alone, with none of the block's earlier
+ * transactions, tells them apart: the same amounts with the stand-ins as without ('earlier'), or not ('own').
+ * Where it doesn't run alone (it needs what the earlier transactions did), 'untold'.
+ */
+export function standInsEffect(diffs: readonly Compared[], own: ReadonlyMap<string, bigint> | undefined, under: ReadonlyMap<string, bigint> | undefined,
+  alone?: { plain?: ReadonlyMap<string, bigint>; under?: ReadonlyMap<string, bigint> }): 'earlier' | 'own' | 'untold' | null {
+  const of = (moved: ReadonlyMap<string, bigint>, t: Compared) => moved.get(t.token.toLowerCase()) ?? 0n;
+  if (!own || !under || !diffs.length || !diffs.every(t => of(under, t) === BigInt(t.simulated) && of(own, t) === BigInt(t.actual))) return null;
+  if (!alone?.plain || !alone.under) return 'untold';
+  return diffs.every(t => of(alone.plain!, t) === of(alone.under!, t)) ? 'earlier' : 'own';
+}
+
 const topicAddress = (topic: string) => `0x${topic.slice(26)}`.toLowerCase();
 
 /**

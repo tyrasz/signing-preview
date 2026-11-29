@@ -445,7 +445,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     try {
       const price = opts.paid ? { ...opts.paid, tip: opts.paid.gasPrice > opts.paid.baseFee ? opts.paid.gasPrice - opts.paid.baseFee : 0n, paid: true as const }
         : await expectedGasPrice({ chainId, from: exec.from, to: exec.to, data: exec.data as Hex, value: exec.value }, deps, opts.at?.required ? opts.at.header.baseFeePerGas : undefined);
-      const pricedRequests = batch({ ...exec, gas: exec.gas ?? roomFor(results[0].gasUsed), gasPrice: price?.gasPrice, baseFee: price?.baseFee,
+      const pricedRequests = batch({ ...exec, gas: exec.gas ?? roomFor(results[0].gasUsed), ...(exec.gas === undefined && { gasRoom: true }), gasPrice: price?.gasPrice, baseFee: price?.baseFee,
         ...(!opts.request && !funded && { stateOverrides: { ...exec.stateOverrides, [exec.from]: { ...exec.stateOverrides?.[exec.from], balance: SUBMITTER_BALANCE } } }) });
       const again = price && await sim.simulateBatch(pricedRequests);
       // (Not a priced run whose balances couldn't be read, where the first run's were: what differs may be only that.)

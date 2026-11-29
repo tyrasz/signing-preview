@@ -1520,7 +1520,8 @@ test('An account whose validator, not its own code, takes only its bundler: the 
   const typedOp = operation({ sender: typed });
   const asked = (o: typeof typedOp & { signature?: string }) => previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(o, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: o } }, { ...deps, rpc });
   const bare = await asked(typedOp);
-  assert.ok(bare.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, a bundler that recently sent this account's operations: sent by anyone else (the transaction's origin), the account's validation reverts (AA23 reverted: called by illegal bundler)`)), bare.decoding.notes.join(' | '));
+  assert.ok(bare.decoding.notes.some(n => n === `Sent by ${ALLOWED}, a bundler that recently sent this account's operations, the account's validation gets past what stops it for anyone else (sent by another address, the transaction's origin, it reverts: AA23 reverted: called by illegal bundler), so only bundlers it accepts can include this operation. The calls below are simulated on their own, not as that bundler's transaction.`), bare.decoding.notes.join(' | '));
+  assert.ok(!bare.decoding.notes.some(n => n.startsWith('Simulated as sent by')));
   const form = bare.decoding.notes.find(n => /validation reverts on a stand-in for the signature/.test(n));
   assert.ok(form && !/illegal bundler/.test(form) && /only its calls were simulated/.test(form), bare.decoding.notes.join(' | '));
   // With the wallet's own stub in that form, the whole operation, as its bundler.

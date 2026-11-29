@@ -1530,6 +1530,22 @@ test('Amsterdam (Glamsterdam) blocks run Amsterdam’s rules: what Sepolia’s n
   const maker = `0x${'00'.repeat(16)}${(at++).toString(16)}`;
   const tooLittle = await run({ to: maker, gas: 60_000n, at: { block: '0x10', header: amsterdam, state: { [maker]: { code: creating(0, false), balance: '0xa' } } } });
   assert.deepEqual([tooLittle.status, tooLittle.gasUsed], ['reverted', 60_000n]);
+  // What such a creation costs otherwise, it has to have before anything is lent: one byte of initcode 1 GiB into
+  // memory, sent with more than its creator holds, runs out of gas at once on 100,000, without the memory being
+  // read (lent first, the library's check passed and it allocated 1.5 GiB before running out).
+  const far = `0x${'00'.repeat(16)}${(at++).toString(16)}`;
+  const before = process.resourceUsage().maxRSS;
+  const reaching = await run({ to: far, gas: 100_000n, at: { block: '0x10', header: amsterdam, state: { [far]: { code: '0x60016400400000006103e8f0505a60005260206000f3', balance: '0xa' } } } });
+  assert.deepEqual([reaching.status, reaching.gasUsed], ['reverted', 100_000n]);
+  assert.ok(process.resourceUsage().maxRSS - before < 512 * 1024, `the peak memory grew by ${Math.round((process.resourceUsage().maxRSS - before) / 1024)} MiB`);
+  // Initcode the library won't deploy (0xEF00…) is turned away before those checks, the charge kept: a call that
+  // hasn't it runs out of gas, though the creation is its last instruction (it "succeeded" on 210,623 gas of 60,000).
+  const eof = `0x${'00'.repeat(16)}${(at++).toString(16)}`, code = '0x60ef600053600260006103e8f0';
+  const kept = await run({ to: eof, gas: 60_000n, at: { block: '0x10', header: amsterdam, state: { [eof]: { code, balance: '0xa' } } } });
+  assert.deepEqual([kept.status, kept.gasUsed], ['reverted', 60_000n]);
+  const paid = await run({ to: eof, gas: 400_000n, at: { block: '0x10', header: amsterdam, state: { [eof]: { code, balance: '0xa' } } } });
+  assert.equal(paid.status, 'success');
+  assert.ok(paid.gasUsed! > 183_600n && paid.gasUsed! < 400_000n, String(paid.gasUsed));
 });
 
 test('A traced preview, sent through the HTTP server, matches the API’s schema', async () => {

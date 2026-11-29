@@ -536,6 +536,19 @@ test('What chains do their own way: blob transactions, Arbitrum’s header, Poly
     { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async () => ran({ ...failing, gasUsed: 16_777_216n, source: "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)" }), trace: async () => { traced++; return null; } } });
   assert.deepEqual([handed.simulation!.status, handed.simulation!.gasUsed, traced], ['reverted', '16777216', 0]);
   assert.match(handed.decoding.notes.join(' '), /The gas limit \(70,000,000\) is over what a transaction has to run on here \(16,777,216\): the rest only pays for new state\. The chain's node doesn't simulate that \(it gives the whole limit as ordinary gas\), so the run shown is the local EVM's\./);
+  // Where the local EVM stops such a run at the cap, the cap is why, not the limit: the node asked with no limit
+  // runs the code on its whole allowance, and set beside the capped run it read "the gas limit (70,000,000) is
+  // below the 20,000,000 gas this call needs". It isn't asked; the note doesn't say the RPC has no eth_simulateV1.
+  let unlimited = 0;
+  const stopped = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: transfer, gas: hex(70_000_000n), chainId: '0xaa36a7' }] }, { now: NOW },
+    { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async (q: SimulationRequest) => {
+      if (q.gas === undefined) { unlimited++; return ran({ gasUsed: 20_000_000n }); }
+      return ran({ ...failing, gasUsed: 16_777_216n, revertReason: 'out of gas', basis: 'fork' as const, source: "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)" });
+    } } });
+  assert.deepEqual([stopped.simulation!.revertReason, unlimited], ["out of gas: of its gas limit (70,000,000) the code has 16,777,216 to run on here (the rest only pays for new state), and it needs more: a higher limit doesn't help", 0]);
+  const succeeded = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: transfer, gas: hex(70_000_000n), chainId: '0xaa36a7' }] }, { now: NOW },
+    { tokens: new StaticTokenRegistry(), rpc: amsterdam, simulator: { simulate: async () => ran({ gasUsed: 35_000_000n, basis: 'fork' as const, source: "local EVM over chain 11155111 state (a gas limit over 16,777,216, which the chain's node simulates otherwise)" }) } });
+  assert.ok(succeeded.decoding.notes.some(n => n.startsWith("Simulated in a local EVM over this chain's latest state, in the next block.")), succeeded.decoding.notes.join(' | '));
   // Under the cap, or on a chain that isn't Ethereum's, the node's run stands.
   assert.deepEqual([(await over(500_000n)).simulation!.gasUsed, (await over(70_000_000n, '0x2105')).simulation!.gasUsed], ['50000000', '50000000']);
   // If the local EVM's run isn't what happened either, the node's stays, with what differs.

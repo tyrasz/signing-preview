@@ -421,6 +421,11 @@ export interface SimulationRequest {
   /** Set by a simulator on an earlier call it gave more gas than its own limit (roomForStandIns), so that it does once. */
   roomy?: boolean;
   /**
+   * `gas` is room the previewer gives the call (twice what a first run used, a share of the node's allowance), not a
+   * limit the request names: nothing that turns on the limit asked for (Amsterdam's reservoir over the cap) reads it so.
+   */
+  gasRoom?: boolean;
+  /**
    * Arbitrum: the gas the chain took out of `gas` for the transaction's L1 data before running it (a replay's, from
    * its receipt's gasUsedForL1). The chain's node works it out itself; the local EVM runs on the rest.
    */

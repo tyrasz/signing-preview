@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAtTime, compareTokens, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, stateGone, movedAlike, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { balanceAtTime, compareTokens, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, stateGone, movedAlike, standInsEffect, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -239,4 +239,25 @@ test("Where a run's events first part from a receipt's: the event, whose it is, 
   assert.equal(firstDifference(receipt, [transfer(USDT, ACCOUNT, SAFE, 400n)], ENTRY_POINT), `event 1 (${USDT} 0xddf252ad): its indexed values differ`);
   // A word too large for an amount is shown in hex.
   assert.match(firstDifference([{ address: POOL, topics: [SWAP], data: `0x${'ff'.repeat(32)}` }], [{ address: POOL, topics: [SWAP], data: amount(1n) }], ENTRY_POINT) ?? '', /word 1 is 0xf{64} in the receipt and 1 in the run$/);
+});
+
+test('A preview that differs as the mined operation does under its stand-ins: the earlier transactions’ doing, or the operation’s own', () => {
+  const TOKEN = '0x55d398326f99059ff775485246999027b3197955';
+  const diffs: Compared[] = [{ token: TOKEN, actual: '-1000', simulated: '-1003' }];
+  const moved = (amount: bigint) => new Map([[TOKEN, amount]]);
+  // The pattern: with the stand-ins in the block the preview's amount, without them the receipt's. Anything else isn't it.
+  assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1003n)), 'untold');
+  assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1001n)), null);
+  assert.equal(standInsEffect(diffs, moved(-999n), moved(-1003n)), null);
+  assert.equal(standInsEffect(diffs, undefined, moved(-1003n)), null);
+  assert.equal(standInsEffect([], moved(-1000n), moved(-1003n)), null);
+  // Alone, with none of the block's earlier transactions, the stand-ins change nothing it moves: they changed what
+  // came before it (the replay's artefact).
+  assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1003n), { plain: moved(-990n), under: moved(-990n) }), 'earlier');
+  // Alone too, it moves otherwise with them: the stand-ins change the operation itself, which a wallet's preview has.
+  assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1003n), { plain: moved(-990n), under: moved(-993n) }), 'own');
+  // It doesn't run alone (one of the two runs has nothing to show): untold.
+  assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1003n), { plain: moved(-990n) }), 'untold');
+  // A token it doesn't move at all in a run counts as none.
+  assert.equal(standInsEffect([{ token: TOKEN, actual: '0', simulated: '5' }], new Map(), moved(5n), { plain: new Map(), under: new Map() }), 'earlier');
 });
