@@ -35,6 +35,7 @@ import type { RpcClient } from '../src/rpc.ts';
 import { abiAdapter } from '../src/evm/abi-adapter.ts';
 import { parseLogs, RpcSimulator } from '../src/simulation.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
+import { ecrecoverStandIn, ecrecoverStandInMany, stubSignature } from '../src/erc4337-sim.ts';
 import { UNIVERSAL_ROUTERS } from '../src/evm/universal-router.ts';
 import { KINETIQ } from '../src/evm/kinetiq.ts';
 import { HYPERLEND } from '../src/evm/hyperlend.ts';
@@ -739,6 +740,40 @@ for (const [id, least] of Object.entries(LEAST_TIP)) {
   // (Polygon's validators include a few with a little less than its nodes take: 24.43 gwei the lowest of 10,856.
   // A tenth under is allowed for that; a least that was lowered shows well under it.)
   check(lowest !== undefined && lowest * 10n >= least * 9n, `Least fee, ${CHAINS[Number(id)].name}`.padEnd(34), `the lowest of ${priced} priced transactions paid ${lowest === undefined ? 'nothing read' : formatUnits(lowest, 9)} gwei over the base fee; held to ${formatUnits(least, 9)}`);
+}
+
+// A signature that isn't the stand-in's passes through ecrecover's stand-in to the moved precompile, which a node
+// prices in full: what that costs over calling the precompile is what the local EVM takes off the moved precompile's
+// price (Recover's forwardingGas, src/erc4337-sim.ts), so that a check of someone else's signature costs there what
+// it will, and an operation on gas limits with nothing to spare isn't taken to fail. The figure is counted from the
+// stand-in's code; here it is measured on each chain's node, as the gas around one STATICCALL to 0x01 with a real
+// signature, with the stand-in in place and without. (A chain repricing what the stand-in runs would move it.)
+console.log("\n# A signature passed on through ecrecover's stand-in: what each chain's node charges for it over the precompile");
+{
+  const CALLER = '0x00000000000000000000000000000000000ca11e', MOVED = '0x0000000000000000000000000000000000ec0001', ONE = '0x0000000000000000000000000000000000000001';
+  // calldatacopy(0, 0, calldatasize); g = gas; staticcall(gas, 1, 0, 128, 128, 32); return (its answer, g - gas)
+  const code = '0x3660006000375a602060806080600060015afa505a900360a05260406080f3';
+  const key = privateKeyToAccount(`0x${'5a'.repeat(32)}`), digest = keccak256('0x1234'), other = keccak256('0x99'), SIGNER = '0x1111111111111111111111111111111111111111';
+  const signature = await key.sign({ hash: digest });
+  const data = `0x${digest.slice(2)}${'00'.repeat(31)}${signature.slice(130)}${signature.slice(2, 130)}`;
+  const standIns = [ecrecoverStandIn(SIGNER), ecrecoverStandIn(SIGNER, other), ecrecoverStandInMany([{ signature: stubSignature(0), signer: SIGNER }, { signature: stubSignature(1), signer: SIGNER, digest: other }, { signature: stubSignature(2), signer: SIGNER }])];
+  for (const [id, rpc] of Object.entries(EVM_RPCS)) {
+    const url = process.env[rpc.env] || rpc.public, label = `Passed on, ${CHAINS[Number(id)].name}`.padEnd(34);
+    const around = async (standIn?: { code: string }): Promise<bigint | string> => {
+      const res = await jsonRpc(url, { jsonrpc: '2.0', id: 1, method: 'eth_simulateV1', params: [{ blockStateCalls: [{ stateOverrides: { [CALLER]: { code }, ...(standIn && { [ONE]: { code: standIn.code, movePrecompileToAddress: MOVED } }) },
+        calls: [{ from: '0x00000000000000000000000000000000000000aa', to: CALLER, data, gas: '0x100000', accessList: [{ address: ONE, storageKeys: [] }, { address: MOVED, storageKeys: [] }] }] }] }, 'latest'] });
+      const c = res?.result?.[0]?.calls?.[0] as { status?: string; returnData?: string } | undefined;
+      if (c?.status !== '0x1' || !c.returnData || c.returnData.length < 130) return String(res?.error?.message ?? JSON.stringify(c ?? res)).slice(0, 100);
+      return `0x${c.returnData.slice(26, 66)}` === key.address.toLowerCase() ? BigInt(`0x${c.returnData.slice(66, 130)}`) : `recovered 0x${c.returnData.slice(26, 66)}`;
+    };
+    const own = await around();
+    // (A chain whose node has no eth_simulateV1 runs whole operations in the local EVM alone: nothing to compare.)
+    if (typeof own === 'string' && /method not found|not supported|does not exist|unsupported/i.test(own)) { console.log(`     ${label}  not measured (${own})`); continue; }
+    if (typeof own === 'string') { check(false, label, own); continue; }
+    const over: (bigint | string)[] = [];
+    for (const s of standIns) { const with_ = await around(s); over.push(typeof with_ === 'string' ? with_ : with_ - own); }
+    check(over.every((o, i) => o === BigInt(standIns[i].forwardingGas)), label, `over the precompile's ${own}: ${over.join(', ')} gas (counted ${standIns.map(s => s.forwardingGas).join(', ')})`);
+  }
 }
 
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed');

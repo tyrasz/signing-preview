@@ -243,6 +243,19 @@ contract TokenPaymaster {
     }
 }
 /// An account that is its own paymaster: the gas comes out of its own EntryPoint deposit, as a paymaster's does.
+/// A verifying paymaster: it pays for the operations its signer signed (here over the sender and nonce alone), the
+/// signature in its data. Its check is ecrecover over a signature that isn't the account's.
+contract SigningPaymaster {
+    address public entryPoint;
+    address public signer;
+    constructor(address ep, address s) { entryPoint = ep; signer = s; }
+    function validatePaymasterUserOp(PackedUserOperation calldata op, bytes32, uint256) external view returns (bytes memory, uint256) {
+        require(msg.sender == entryPoint, "entrypoint");
+        bytes calldata sig = op.paymasterAndData[52:];
+        bytes32 h = keccak256(abi.encode(op.sender, op.nonce));
+        return ("", ecrecover(h, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])) == signer ? 0 : 1);
+    }
+}
 contract SelfPaymasterAccount is Account4337 {
     constructor(address o, address ep) Account4337(o, ep) {}
     function validatePaymasterUserOp(PackedUserOperation calldata, bytes32, uint256) external view returns (bytes memory, uint256) {

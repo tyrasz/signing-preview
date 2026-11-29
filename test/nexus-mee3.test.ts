@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { encodeFunctionData, encodePacked, hashTypedData, keccak256, parseAbi, stringToHex, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { previewRequest } from '../src/preview.ts';
-import { StaticTokenRegistry, ecrecoverPrice } from '../src/chains.ts';
+import { StaticTokenRegistry } from '../src/chains.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
@@ -57,7 +57,6 @@ const wholeNote = (p: Preview, i?: number) => p.decoding.notes.find(n => (i === 
 const gasUsed = (p: Preview, i?: number) => BigInt(String(p.details.find(d => d.label === `${i === undefined ? '' : `Operation ${i} (HyperEVM): `}Gas used (simulated)`)?.raw));
 const codes = (p: Preview) => p.warnings.map(w => w.code);
 /** What each real ecrecover call the replaced one forwards costs over the stand-in's: HyperEVM's price (15,000), which this test's EVM charges 3,000 for. */
-const priced = (calls: number) => BigInt(calls * (ecrecoverPrice(999) - 3000));
 const mee = (h: Hex) => keccak256(`0x${keccak256(stringToHex('MeeUserOp(bytes32 userOpHash,uint256 lowerBoundTimestamp,uint256 upperBoundTimestamp)')).slice(2)}${h.slice(2)}${BOUNDS.lowerBoundTimestamp.toString(16).padStart(64, '0')}${BOUNDS.upperBoundTimestamp.toString(16).padStart(64, '0')}`);
 
 /** An EIP-7702 account delegating to Nexus 1.3.1, no owner set (its own key signs), with 100 USDC and 1 ETH. */
@@ -84,13 +83,12 @@ test('MEE 3: the account’s key signs a supertransaction as typed data; its ope
   assert.ok(p.decoding.notes.some(n => /^Operation 1 \(HyperEVM\): The account's owner signs the supertransaction as EIP-712 typed data/.test(n)), p.decoding.notes.join(' | '));
   assert.equal(p.details.find(d => d.label === 'EIP-712 digest')?.value, hashTypedData({ ...typed, message: { meeUserOps: [{ userOpHash: hashOf(op), ...BOUNDS }] } } as never));
   // The real signature in that layout: the key's over the typed data, through the replaced ecrecover once (the
-  // validator recovers over the digest as it is first).
+  // validator recovers over the digest as it is first), for the stand-in's gas.
   const signature = await key.signTypedData({ ...typed, message: { meeUserOps: [{ userOpHash: hashOf(op), ...BOUNDS }] } } as never);
   const real = await preview({ ...op, signature: k1meeOwnTyped(signature, { root: '0x', proof: [], bounds: BOUNDS, typed: { outerTypeHash: SUPER_TX_ARRAY_TYPEHASH, itemHashes: [mee(hashOf(op))], itemIndex: 0 } }) }, address);
   assert.match(wholeNote(real), /with the wallet's stand-in signature\)/);
   assert.doesNotMatch(wholeNote(real), /doesn't accept/);
-  const forwarding = gasUsed(real) + priced(1) - gasUsed(p, 1);
-  assert.ok(forwarding >= 150n && forwarding <= 260n, `${gasUsed(real)} ${gasUsed(p, 1)}`);
+  assert.equal(gasUsed(real), gasUsed(p, 1));
   // What simple mode costs over the plain form (the key's signature over the operation's hash as it is), the real
   // signatures of both on Nexus's and the validator's own code: one item, and each further one.
   const plain = gasUsed(await preview({ ...op, signature: await key.sign({ hash: hashOf(op) }) }, address));

@@ -2429,23 +2429,38 @@ export class ForkSimulator implements Simulator {
     // (Nor another precompile moved onto theirs: Base's node then runs the one moved there.)
     const aaOnto = reqs.flatMap(r => Object.values(r.stateOverrides ?? {})).find(o => o.movePrecompileToAddress && aa.includes(hexOf(o.movePrecompileToAddress)));
     if (aaOnto) throw new ForkUnsupported(`${hexOf(aaOnto.movePrecompileToAddress!)} is Base's ${BASE_AA_PRECOMPILES[hexOf(aaOnto.movePrecompileToAddress!)]}: a precompile moved onto it isn't run by the local EVM`);
-    const moved = reqs.flatMap(r => Object.entries(r.stateOverrides ?? {})).flatMap(([a, o]) => {
-      const fn = o.movePrecompileToAddress ? active.get(hexOf(a).slice(2)) : undefined;
-      return fn ? [{ address: hexOf(a) as Hex }, { address: hexOf(o.movePrecompileToAddress!) as Hex, function: fn }] : [];
-    });
-    // A chain without the point-evaluation precompile has an ordinary empty account at 0x0a.
-    const absent = profile.noPointEvaluation && active.has(POINT_EVALUATION.slice(2)) ? [{ address: POINT_EVALUATION as Hex }] : [];
     // Precompiles the chain charges a multiple of Ethereum's price for (ChainProfile.precompileScale): the EVM's own,
     // its gas multiplied, and out of gas where the multiple is more than the call was given.
-    const scaled = Object.entries(profile.precompileScale ?? {}).flatMap(([a, by]) => {
+    type Precompile = NonNullable<ReturnType<typeof active.get>>;
+    const outOfGas = (input: Parameters<Precompile>[0]) => ({ executionGasUsed: input.gasLimit, returnValue: new Uint8Array(0), exceptionError: new EVMError(EVMError.errorMessages.OUT_OF_GAS) });
+    const priced = new Map(Object.entries(profile.precompileScale ?? {}).flatMap(([a, by]): [string, Precompile][] => {
       const key = a.padStart(40, '0'), fn = active.get(key);
-      return fn ? [{ address: `0x${key}` as Hex, function: async (input: Parameters<typeof fn>[0]) => {
+      return fn ? [[key, async input => {
         const r = await fn(input);
         if (r.exceptionError) return r;
         const gas = r.executionGasUsed * by;
-        return gas <= input.gasLimit ? { ...r, executionGasUsed: gas } : { executionGasUsed: input.gasLimit, returnValue: new Uint8Array(0), exceptionError: new EVMError(EVMError.errorMessages.OUT_OF_GAS) };
-      } }] : [];
+        return gas <= input.gasLimit ? { ...r, executionGasUsed: gas } : outOfGas(input);
+      }]] : [];
+    }));
+    const scaled = [...priced].map(([key, fn]) => ({ address: `0x${key}` as Hex, function: fn }));
+    // A moved precompile is the chain's own at its new address, at the chain's price for it (HyperEVM's ecrecover moved
+    // for a signature's stand-in ran at Ethereum's 3,000 where the chain charges 15,000: a call checking someone
+    // else's signature, which the stand-in passes on, was taken to succeed on 12,000 gas less than it needs). Where
+    // the code in its place says what passing an input on costs it (forwardingGas), that comes off the price, and off
+    // the gas the precompile needs to be given: the caller pays for an input passed on what the precompile costs.
+    const moved = reqs.flatMap(r => Object.entries(r.stateOverrides ?? {})).flatMap(([a, o]) => {
+      const key = hexOf(a).slice(2), fn = o.movePrecompileToAddress ? priced.get(key) ?? active.get(key) : undefined;
+      if (!fn) return [];
+      const less = BigInt(Math.max(0, Math.floor(o.forwardingGas ?? 0)));
+      const at: Precompile = !less ? fn : async input => {
+        const r = await fn({ ...input, gasLimit: input.gasLimit + less });
+        if (r.exceptionError) return r.executionGasUsed > input.gasLimit ? { ...r, executionGasUsed: input.gasLimit } : r;
+        return { ...r, executionGasUsed: r.executionGasUsed > less ? r.executionGasUsed - less : 0n };
+      };
+      return [{ address: hexOf(a) as Hex }, { address: hexOf(o.movePrecompileToAddress!) as Hex, function: at }];
     });
+    // A chain without the point-evaluation precompile has an ordinary empty account at 0x0a.
+    const absent = profile.noPointEvaluation && active.has(POINT_EVALUATION.slice(2)) ? [{ address: POINT_EVALUATION as Hex }] : [];
     // The chain's own precompiles a fork added, as of the block's time (ChainProfile.timedPrecompiles).
     const timed = timedPrecompilesAt(profile, block.header.timestamp).map(p => ({ address: p.address as Hex, function: async (input: { gasLimit: bigint }) =>
       p.gas > input.gasLimit ? { executionGasUsed: input.gasLimit, returnValue: new Uint8Array(0), exceptionError: new EVMError(EVMError.errorMessages.OUT_OF_GAS) }

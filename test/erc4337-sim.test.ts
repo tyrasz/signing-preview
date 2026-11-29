@@ -844,7 +844,6 @@ test('An EIP-7702 delegate in Biconomy Smart Account v2’s form with a cosigner
   // The delegate's and its registry's code as deployed (unpublished), and an account delegating to it whose key signs.
   const { readFileSync } = await import('node:fs');
   const { COSIGNED_7702_COSIGNER, STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
-  const { ecrecoverPrice } = await import('../src/chains.ts');
   const { keccak256, encodeAbiParameters, encodePacked, parseAbiParameters, decodeAbiParameters } = await import('viem');
   const { createAddressFromString: at, hexToBytes: toBytes } = await import('@ethereumjs/util');
   const fx = JSON.parse(readFileSync(new URL('./fixtures/cosigned-7702.json', import.meta.url), 'utf8')) as Record<'delegate' | 'registry', { address: string; code: Hex }> & { operation: Record<string, Hex> & { userOpHash: Hex; sender: string } };
@@ -890,11 +889,10 @@ test('An EIP-7702 delegate in Biconomy Smart Account v2’s form with a cosigner
   p = await preview(signed, user, '0.6');
   assert.ok(whole(p) && !/doesn't accept/.test(whole(p)!), notes(p));
   assert.deepEqual(usdcChange(p), ['out 50']);
-  // Its two signatures pass through the replaced ecrecover to the real precompile, about 200 gas more each than calling
-  // it, where the stand-in's cost exactly the chain's price for it (HyperEVM's 15,000 here, which this test's EVM
-  // charges 3,000): otherwise the stand-in uses the gas the signed operation does.
-  const real = gasUsed(p), priced = 2n * BigInt(ecrecoverPrice(999) - 3000);
-  assert.ok(real + priced - standIn >= 350n && real + priced - standIn <= 450n, `${real} ${standIn}`);
+  // Its two signatures pass through the replaced ecrecover to the real precompile, which the local EVM prices as the
+  // chain does (HyperEVM's 15,000, as the stand-in's own) less what the stand-in spent passing them on: the signed
+  // operation uses exactly the stand-in's gas. (A node charges the passing on on top, about 200 gas each.)
+  assert.equal(gasUsed(p), standIn);
   // A cosignature over another hash: the supplied signature refused, and the preview says so; the stand-ins of the
   // account's own form (the signer's and its cosigner's) run instead, as they would with no signature supplied.
   const miscosigned = { ...op, signature: encodeAbiParameters(parseAbiParameters('bytes, address'), [encodeAbiParameters(parseAbiParameters('bytes, bytes'), [await cosigner.signMessage({ message: { raw: keccak256(hash) } }), owner]), '0xd88b687ba4237e6b9893020285103f45d8949ea3']) };
@@ -935,7 +933,6 @@ test('The cosigned EIP-7702 delegate’s second deployment: its registry’s sig
   // The delegate's and its registry's code as deployed (unpublished), and an account delegating to it whose key signs.
   const { readFileSync } = await import('node:fs');
   const { STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
-  const { ecrecoverPrice } = await import('../src/chains.ts');
   const { keccak256, encodeAbiParameters, encodePacked, parseAbiParameters, decodeAbiParameters, pad } = await import('viem');
   const { createAddressFromString: at, hexToBytes: toBytes } = await import('@ethereumjs/util');
   const fx = JSON.parse(readFileSync(new URL('./fixtures/cosigned-7702-v2.json', import.meta.url), 'utf8')) as { delegate: { address: string; code: Hex }; registry: { address: string; code: Hex; signer: string }; operation: Record<string, Hex> & { userOpHash: Hex; sender: string } };
@@ -971,10 +968,9 @@ test('The cosigned EIP-7702 delegate’s second deployment: its registry’s sig
   const signed = { ...op, signature: encodeAbiParameters(parseAbiParameters('bytes, address'), [encodeAbiParameters(parseAbiParameters('bytes, bytes'), [await cosigner.signMessage({ message: { raw: hash } }), owner]), '0xba418fa699622de824b258c61eb150ed7a13967b']) };
   p = await preview(signed, user, '0.6');
   assert.ok(whole(p) && !/doesn't accept/.test(whole(p)!), notes(p));
-  // The same gas but for the two signatures passing through the replaced ecrecover (about 200 gas each more than
-  // calling the precompile, where the stand-in's cost exactly the chain's price for it) and the window's bytes.
-  const real = gasUsed(p), priced = 2n * BigInt(ecrecoverPrice(999) - 3000);
-  assert.ok(real + priced - standIn >= 350n && real + priced - standIn <= 450n, `${real} ${standIn}`);
+  // The same gas (the two signatures passing through the replaced ecrecover cost what the precompile does, in the
+  // local EVM) but for the window it names, which the stand-in's leaves open: 15 gas.
+  assert.equal(gasUsed(p) - standIn, 15n);
 
   // The registry's signer changes: the stand-in's cosignature follows it, read from the registry, and the operation
   // the old signer cosigned is refused, as it will be.
@@ -1025,7 +1021,6 @@ test('Modular Account v2 validating through Aave Labs’ 2-of-2 multisig module:
   // Alchemy's implementation, Aave Labs' module and an account's proxy as deployed (Arbitrum One), set up as the
   // chain has them: the account's validation for entity ID 1 (its storage word) and the module's two signers for it.
   const { readFileSync } = await import('node:fs');
-  const { ecrecoverPrice } = await import('../src/chains.ts');
   const { keccak256, encodeAbiParameters, parseAbiParameters, pad, concatHex: cat } = await import('viem');
   const { createAddressFromString: at, hexToBytes: toBytes } = await import('@ethereumjs/util');
   const fx = JSON.parse(readFileSync(new URL('./fixtures/mav2-multisig.json', import.meta.url), 'utf8')) as Record<'account' | 'implementation' | 'module', { address: string; code: Hex }> & { validation: { slot: Hex; word: Hex }; signers: string[]; operation: Record<string, Hex> & { userOpHash: Hex; sender: string } };
@@ -1067,17 +1062,17 @@ test('Modular Account v2 validating through Aave Labs’ 2-of-2 multisig module:
   assert.match(whole(p) ?? '', new RegExp(`doesn't accept it as theirs \\(it validates through Aave Labs' MultiSigValidationModule .*${user.address.toLowerCase()} and ${app.address.toLowerCase()}, and the signer asked isn't one of them\\)`));
 
   // Both keys' real signatures of the operation's hash as a message, in the module's order (getSigners'): validated,
-  // for the stand-in's gas but the two passing through the replaced ecrecover (about 200 gas each more than calling
-  // the precompile). In the other order too, for about 170 more (each recovered key compared with the other slot first).
+  // for exactly the stand-in's gas (the two pass through the replaced ecrecover for the precompile's price, in the
+  // local EVM). In the other order too, for about 170 more (each recovered key compared with the other slot first).
   const hash = userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7');
   const [a, b] = [await user.signMessage({ message: { raw: hash } }), await app.signMessage({ message: { raw: hash } })];
-  const priced = 2n * BigInt(ecrecoverPrice(999) - 3000), gas: bigint[] = [];
+  const gas: bigint[] = [];
   for (const signature of [cat(['0xff', a, b]), cat(['0xff', b, a])]) {
     p = await preview({ ...op, signature }, user.address.toLowerCase());
     assert.ok(whole(p) && !/doesn't accept/.test(whole(p)!), notes(p));
     gas.push(gasUsed(p));
   }
-  assert.ok(gas[0] + priced - standIn >= 350n && gas[0] + priced - standIn <= 450n, `${gas[0]} ${standIn}`);
+  assert.equal(gas[0], standIn);
   assert.ok(gas[1] - gas[0] >= 100n && gas[1] - gas[0] <= 250n, `${gas}`);
   // Modular Account v2's own form, which the account got before: supplied as the wallet's stub the module reverts on
   // its length (AA23), and the stand-in of the account's own form (the multisig's, above) is taken instead.
@@ -1530,4 +1525,101 @@ test('An account whose validator, not its own code, takes only its bundler: the 
   assert.ok(stubbed.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, `)), stubbed.decoding.notes.join(' | '));
   assert.ok(stubbed.decoding.notes.some(n => /whole operation was simulated as EntryPoint v0\.7 runs it/.test(n)), stubbed.decoding.notes.join(' | '));
   assert.deepEqual(usdcChange(stubbed), ['out 50']);
+});
+
+
+const USER_OPERATION_EVENT = '0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f', ECRECOVER = '0x0000000000000000000000000000000000000001';
+/** The least gas of a limit `ok` holds on, between two bounds. */
+const least = async (ok: (g: bigint) => Promise<boolean>, lo: bigint, hi: bigint) => { while (hi - lo > 1n) { const mid = (lo + hi) / 2n; if (await ok(mid)) hi = mid; else lo = mid; } return hi; };
+/**
+ * A node beside the local EVM, as a preview has them. A node prices the moved ecrecover in full, on top of what the
+ * stand-in's code spent passing a signature on to it: here the local EVM, without its allowance for that (the same
+ * request, as eth_simulateV1 takes it) and not saying the run was its own. `local`: with the local EVM to run it again.
+ */
+function nodeBeside(fork: ForkSimulator, local: boolean): Dependencies {
+  const full = (q: SimulationRequest): SimulationRequest => ({ ...q, stateOverrides: Object.fromEntries(Object.entries(q.stateOverrides ?? {}).map(([a, { forwardingGas: _, ...o }]) => [a, o])) });
+  const simulate = async (q: SimulationRequest) => { const r = await fork.simulate(full(q)); if (!r) return r; const { basis: _, ...rest } = r; return rest as SimulationResult; };
+  return { ...deps, simulator: { simulate, ...(local && { trace: (qs: SimulationRequest[]) => fork.trace(qs) }) } };
+}
+
+test('A signature of someone else’s that the calls check costs what the precompile does; a node’s run that fails for the 200 gas more is run again in the local EVM', async () => {
+  const { keccak256, encodeAbiParameters, parseAbiParameters } = await import('viem');
+  const ownerKey = privateKeyToAccount('0x7777777777777777777777777777777777777777777777777777777777777777'), third = privateKeyToAccount(`0x${'5a'.repeat(32)}`);
+  const permit2 = await chain.deploy('Permit2Like');
+  // The account's one call hands Permit2 an allowance its owner signed: someone else, whose signature ecrecover checks.
+  const digest = keccak256(encodeAbiParameters(parseAbiParameters('address, address, address, uint160, uint48'), [third.address, usdc as Hex, account as Hex, 5n, 99]));
+  const permit = encodeFunctionData({ abi: parseAbi(['function permit(address owner, address token, address spender, uint160 amount, uint48 expiration, bytes sig)']), functionName: 'permit', args: [third.address, usdc as Hex, account as Hex, 5n, 99, await third.sign({ hash: digest })] });
+  const callData = call('execute', [permit2, 0n, permit]);
+  const fork = new ForkSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl });
+  const input = (callGasLimit: bigint, m: Record<string, unknown> = {}) => ({ chainId: 999, entryPoint: EP, sender: account, nonce: 0n, initCode: '0x' as Hex, callData, callGasLimit, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x' as Hex, signer: OWNER, ...m });
+  const ran = async (g: bigint, d = deps) => { const r = await simulateOperation(input(g), d); assert.ok(r && !r.rejected, r?.rejected); return r; };
+
+  // The least call gas the preview's run takes the calls to succeed on (the local EVM's, on this chain)...
+  const enough = await least(async g => (await ran(g)).executed, 20_000n, 200_000n);
+  // ...is the least they succeed on with no stand-in at all: the owner's real signature, and ecrecover as the chain
+  // has it. (Here at HyperEVM's price for it, 15,000: the moved precompile ran at Ethereum's 3,000, and the preview
+  // took these calls to succeed on 37,609 gas, where they need 49,599.)
+  const bare = async (g: bigint) => {
+    const op = operation({ callData, callGasLimit: numberToHex(g) });
+    const signature = await ownerKey.signMessage({ message: { raw: userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7') } });
+    const [req] = (await simulateOperation(input(g, { signature }), deps))!.requests!;
+    const { [ECRECOVER]: _, ...rest } = req.stateOverrides!;
+    const event = (await fork.simulate({ ...req, stateOverrides: rest }))?.logs?.find(l => l.topics[0] === USER_OPERATION_EVENT);
+    return !!event && BigInt(`0x${event.data.slice(66, 130)}`) === 1n;
+  };
+  assert.equal(await least(bare, 20_000n, 200_000n), enough);
+
+  // A node's run needs about 200 gas more: on a limit with less to spare it fails calls that will go through.
+  const onNode = await least(async g => (await ran(g, nodeBeside(fork, false))).executed, 20_000n, 200_000n);
+  assert.ok(onNode - enough >= 150n && onNode - enough <= 260n, `${onNode} ${enough}`);
+  assert.equal((await ran(enough, nodeBeside(fork, false))).executed, false);
+  // With the local EVM beside it, that failing run is run again there, and the run that goes through is the one shown.
+  const both = nodeBeside(fork, true);
+  const tight = await ran(enough, both);
+  assert.ok(tight.executed && tight.revertReason === undefined && tight.result.basis === 'fork');
+  assert.deepEqual(tight.tight, { failed: 'no reason given' });
+  // One gas less, and neither goes through: the node's failing run stands. With room, nothing is run again.
+  const short = await ran(enough - 1n, both);
+  assert.ok(!short.executed && !short.tight && short.result.basis !== 'fork');
+  assert.equal((await ran(onNode, both)).tight, undefined);
+
+  // The preview shows the calls going through, and says how little there is to spare.
+  const op = operation({ callData, callGasLimit: numberToHex(enough) });
+  const p = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, both);
+  assert.ok(!codes(p).includes('userop_execution_reverts') && !codes(p).includes('userop_rejected'), codes(p).join());
+  assert.match(p.warnings.find(w => w.code === 'userop_gas_tight')?.message ?? '', /^The operation's calls have almost no gas to spare\. In the chain's node's simulation they fail, with no revert reason, as running out of gas does: it charges about 200 gas more than the chain will for each signature of someone else's the calls check .* What is shown is the local EVM's run, .* the account still pays for the gas\.$/);
+  // With room to spare, nothing of the kind.
+  const roomy = operation({ callData });
+  const q = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(roomy, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: roomy } }, both);
+  assert.ok(!codes(q).includes('userop_gas_tight') && !codes(q).includes('userop_execution_reverts'), codes(q).join());
+});
+
+test('A paymaster’s signature on a verification gas limit with nothing to spare: the node’s refusal is run again at the precompile’s price', async () => {
+  const { keccak256, encodeAbiParameters, parseAbiParameters } = await import('viem');
+  const signer = privateKeyToAccount(`0x${'6b'.repeat(32)}`);
+  const verifying = await chain.deploy('SigningPaymaster', 'address,address', [EP, signer.address]);
+  await chain.setBalance('0xde9100000000000000000000000000000000d001', 10n * E);
+  await chain.exec(EP, call('depositTo', [verifying]), '0xde9100000000000000000000000000000000d001', E);
+  const signature = await signer.sign({ hash: keccak256(encodeAbiParameters(parseAbiParameters('address, uint256'), [account as Hex, 0n])) });
+  const fork = new ForkSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl });
+  const input = (gas: bigint) => ({ chainId: 999, entryPoint: EP, sender: account, nonce: 0n, initCode: '0x' as Hex, callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: concatHex([verifying as Hex, word(gas), word(0n), signature]), signer: OWNER });
+  const accepted = async (g: bigint, d: Dependencies) => { const r = await simulateOperation(input(g), d); return !!r && !r.rejected && r.executed && !r.paymaster?.signatureFailed; };
+  // The least gas the paymaster's validation is accepted on in the local EVM, and on a node: about 200 more there.
+  const enough = await least(g => accepted(g, deps), 5_000n, 100_000n), onNode = await least(g => accepted(g, nodeBeside(fork, false)), 5_000n, 100_000n);
+  assert.ok(onNode - enough >= 150n && onNode - enough <= 260n, `${onNode} ${enough}`);
+  // On the least it needs, the node refuses it as running out, and the local EVM's run is the one shown.
+  assert.match((await simulateOperation(input(enough), nodeBeside(fork, false)))?.rejected ?? '', /^AA3[36]/);
+  const both = nodeBeside(fork, true);
+  const tight = await simulateOperation(input(enough), both);
+  assert.ok(tight && !tight.rejected && tight.executed && tight.result.basis === 'fork');
+  assert.match(tight.tight?.failed ?? '', /^AA33 reverted$|^AA36 over paymasterVerificationGasLimit$/);
+  // One gas less: refused there too, and the node's refusal stands.
+  const short = await simulateOperation(input(enough - 1n), both);
+  assert.ok(short?.rejected && !short.tight);
+
+  const op = operation({ paymaster: verifying, paymasterVerificationGasLimit: numberToHex(enough), paymasterPostOpGasLimit: '0x0', paymasterData: signature });
+  const p = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, both);
+  assert.ok(!codes(p).includes('userop_rejected'), codes(p).join());
+  assert.match(p.warnings.find(w => w.code === 'userop_gas_tight')?.message ?? '', /^The operation's verification gas limits have almost nothing to spare\. The chain's node refuses it \(AA3[36] [^)]*\): .* there the operation is accepted\. A bundler whose own simulation counts a little more refuses it\.$/);
+  assert.deepEqual(usdcChange(p), ['out 50']);
 });

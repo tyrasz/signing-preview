@@ -11,7 +11,7 @@ import { concatHex, decodeAbiParameters, encodeAbiParameters, encodeFunctionData
 import { privateKeyToAccount } from 'viem/accounts';
 import { createAddressFromString as at, hexToBytes } from '@ethereumjs/util';
 import { previewRequest } from '../src/preview.ts';
-import { StaticTokenRegistry, ecrecoverPrice } from '../src/chains.ts';
+import { StaticTokenRegistry } from '../src/chains.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
@@ -83,7 +83,6 @@ const permission = (id: number) => `0x${id.toString(16).padStart(64, '0')}` as H
 /** OpenZeppelin's MerkleProof: each pair hashed in order. */
 const pair = (a: Hex, b: Hex) => keccak256(BigInt(a) < BigInt(b) ? concatHex([a, b]) : concatHex([b, a]));
 /** What each real ecrecover call the replaced one forwards costs over the stand-in's: HyperEVM's price (15,000), which this test's EVM charges 3,000 for. */
-const priced = (calls: number) => BigInt(calls * (ecrecoverPrice(999) - 3000));
 
 test('A K1MeeValidator session’s stand-in: in simple mode, the layout of a real operation’s, word by word; the plain form, the signature alone', async () => {
   const real = fx.operation.signature, hash = fx.operation.userOpHash;
@@ -129,11 +128,10 @@ test('The operation’s hash signed by a K1MeeValidator session’s key: the pla
   const standIn = gasUsed(p);
   // The real signature in the plain form: the key's over the operation's hash as a message. The validator recovers it
   // over the bare hash first (someone else), then over its message form, each time through the replaced ecrecover to
-  // the real precompile, about 190 gas more each than calling it; the stand-in's each cost exactly the chain's price.
+  // the real precompile, for the chain's price for it in the local EVM, as the stand-in's each cost: the same gas.
   const hash = hashOf(op);
   const plain = gasUsed(await preview({ ...op, signature: concatHex(['0x00', ID, await key.signMessage({ message: { raw: hash } })]) }, KEY));
-  const forwarding = plain + priced(2) - standIn;
-  assert.ok(forwarding >= 350n && forwarding <= 420n, `${plain} ${standIn}`);
+  assert.equal(plain, standIn);
   // The same operation in the layout Biconomy's MEE node sends (simple mode: a supertransaction of its hash and
   // another leaf, the key's signature over the root as a message): 2,117 gas more in these mock accounts, which copy
   // the signature more than real ones (on chain about 1,300, as the note says: README).
@@ -145,8 +143,7 @@ test('The operation’s hash signed by a K1MeeValidator session’s key: the pla
   const e = await preview(op, KEY, 'eth_sign');
   assert.doesNotMatch(wholeNote(e), /doesn't accept/);
   const bare = gasUsed(await preview({ ...op, signature: concatHex(['0x00', ID, await key.sign({ hash })]) }, KEY, 'eth_sign'));
-  const once = bare + priced(1) - gasUsed(e);
-  assert.ok(once >= 150n && once <= 220n, `${bare} ${gasUsed(e)}`);
+  assert.equal(bare, gasUsed(e));
   // The key's signature over another hash, supplied with the operation: refused as it is, so the preview stands in in
   // its form for what the key signs when asked (the operation's hash), which the session takes.
   assert.match(wholeNote(await preview({ ...op, signature: concatHex(['0x00', ID, await key.signMessage({ message: { raw: keccak256(hash) } })]) }, KEY)), /in the form of the wallet's own/);
@@ -230,10 +227,10 @@ test('A supertransaction’s hash signed by a session’s key, its operations su
   assert.deepEqual(usdcChange(p), ['out 50', 'out 50']);
   assert.ok(!p.decoding.notes.some(n => /plain form/.test(n)));
   // The first operation with the real signature in that layout: the key's over the root as a message, the other
-  // operation's hash its proof. Through the replaced ecrecover twice (the root as it is, then as a message).
+  // operation's hash its proof. Through the replaced ecrecover twice (the root as it is, then as a message), for
+  // the stand-in's gas.
   const real = gasUsed(await preview({ ...one.op, signature: concatHex(['0x00', permission(0x61), k1meeSessionPart(await key.signMessage({ message: { raw: root } }), { root, proof: [z] })]) }, KEY));
-  const forwarding = real + priced(2) - gasUsed(p, 1);
-  assert.ok(forwarding >= 350n && forwarding <= 420n, `${real} ${gasUsed(p, 1)}`);
+  assert.equal(real, gasUsed(p, 1));
   // eth_sign of the root: the validator's first form, validated too.
   const e = await signRoot(root, KEY, [{ operation: one.op }, { operation: two.op }], 'eth_sign');
   assert.ok(codes(e).includes('mee_supertransaction_verified') && codes(e).includes('eth_sign_supertransaction'), codes(e).join());

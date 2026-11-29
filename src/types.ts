@@ -449,6 +449,12 @@ export interface SimulationRequest {
     stateDiff?: Record<string, string>;
     /** For a precompile given code: the address its original moves to (eth_simulateV1's movePrecompileToAddress). */
     movePrecompileToAddress?: string;
+    /**
+     * With movePrecompileToAddress: the gas the code spends to pass an input on to the moved precompile, beyond the
+     * precompile's own price. The local EVM takes it off the moved precompile's price, so an input passed on costs its
+     * caller what the precompile does; a node charges it on top (it prices the moved precompile itself).
+     */
+    forwardingGas?: number;
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,

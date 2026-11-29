@@ -11,7 +11,7 @@ import { concatHex, decodeAbiParameters, decodeFunctionData, encodeAbiParameters
 import { privateKeyToAccount } from 'viem/accounts';
 import { createAddressFromString as at, hexToBytes } from '@ethereumjs/util';
 import { previewRequest } from '../src/preview.ts';
-import { StaticTokenRegistry, ecrecoverPrice } from '../src/chains.ts';
+import { StaticTokenRegistry } from '../src/chains.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
@@ -85,7 +85,6 @@ const codes = (p: Preview) => p.warnings.map(w => w.code);
 /** OpenZeppelin's MerkleProof: each pair hashed in order. */
 const pair = (a: Hex, b: Hex) => keccak256(BigInt(a) < BigInt(b) ? concatHex([a, b]) : concatHex([b, a]));
 /** What each real ecrecover call the replaced one forwards costs over the stand-in's: HyperEVM's price (15,000), which this test's EVM charges 3,000 for. */
-const priced = (calls: number) => BigInt(calls * (ecrecoverPrice(999) - 3000));
 const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 /** Time bounds as MEE gives an operation: from before NOW to after it. */
 const BOUNDS = { lowerBoundTimestamp: 1_790_000_000, upperBoundTimestamp: 1_800_000_000 };
@@ -154,11 +153,11 @@ test('A Nexus account’s owner signs a supertransaction’s hash: each operatio
   assert.deepEqual(usdcChange(p), ['out 50', 'out 50']);
   assert.ok(codes(p).includes('userop_owner_signature'));
   // The first operation with the real signature in that layout: the owner's over the root as a message, the other
-  // operation's leaf its proof. Through the replaced ecrecover twice (the root as it is, then as a message).
+  // operation's leaf its proof. Through the replaced ecrecover twice (the root as it is, then as a message), for
+  // the stand-in's gas.
   const tree = { root, proof: [timed(two.op)], bounds: { lowerBoundTimestamp: BigInt(BOUNDS.lowerBoundTimestamp), upperBoundTimestamp: BigInt(BOUNDS.upperBoundTimestamp) } };
   const real = gasUsed(await preview({ ...one.op, signature: k1meeOwnSimple(await key.signMessage({ message: { raw: root } }), tree) }, KEY));
-  const forwarding = real + priced(2) - gasUsed(p, 1);
-  assert.ok(forwarding >= 350n && forwarding <= 420n, `${real} ${gasUsed(p, 1)}`);
+  assert.equal(real, gasUsed(p, 1));
   // Asked by someone else: the validator refuses the stand-in, and the note names the owner.
   const b = await signRoot(root, BOB, ops);
   for (const i of [1, 2]) assert.match(wholeNote(b, i), new RegExp(`doesn't accept it as theirs \\(it validates through its default validator, Biconomy's K1MeeValidator, which takes its owner's signature \\(${short(KEY)}\\), and the signer asked isn't its owner\\)`));
@@ -214,11 +213,10 @@ test('A Nexus owner signs the operation’s own hash: the plain form, for the ga
   assert.doesNotMatch(wholeNote(p), /doesn't accept/);
   assert.deepEqual(usdcChange(p), ['out 50']);
   assert.ok(p.decoding.notes.some(n => /^The account's owner signs the operation's hash itself, which its validator \(Nexus's default, Biconomy's K1MeeValidator\) takes as it is \(its plain form\)\. Sent through Biconomy's MEE node, .*simple mode\): its validation costs about [\d,]+ gas more than simulated here with one proof element/.test(n)), p.decoding.notes.join(' | '));
-  // The real signature: the owner's over the hash as a message, through the replaced ecrecover twice.
+  // The real signature: the owner's over the hash as a message, through the replaced ecrecover twice, for the stand-in's gas.
   const hash = hashOf(op);
   const plain = gasUsed(await preview({ ...op, signature: await key.signMessage({ message: { raw: hash } }) }, KEY));
-  const forwarding = plain + priced(2) - gasUsed(p);
-  assert.ok(forwarding >= 350n && forwarding <= 420n, `${plain} ${gasUsed(p)}`);
+  assert.equal(plain, gasUsed(p));
   // What MEE's simple mode costs over it, the real signatures of both, on Nexus's and the validator's own code: one
   // proof element, and each further one.
   const simple = async (proof: Hex[]) => {

@@ -317,6 +317,15 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
     // (OperationRun's stateGasShort). Whether it does is its bundler's choice, so the failing run is the one shown.
     if (run.stateGasShort) b.warn('caution', 'userop_needs_state_gas', `The operation's calls run out of gas for the new state they write. They go through only in a bundle whose transaction carries gas beyond the ${ORDINARY_GAS_CAP.toLocaleString('en-US')} a transaction's code runs on: from Amsterdam on such gas pays for new state only, and whether a bundle carries it is its bundler's choice (on Sepolia some do and some don't). What is shown is the operation in a bundle that carries none.`);
   }
+  // The chain's node failed it where gas decides, and the local EVM's run, shown here, goes through (OperationRun's
+  // `tight`): the node's simulation charges about 200 gas more than the chain will for each signature that isn't the
+  // stand-in's, and the operation's limits have no room for that. So they have next to none for anything else.
+  if (run.tight) {
+    const refused = /^AA\d\d/.test(run.tight.failed);
+    b.warn('caution', 'userop_gas_tight', refused
+      ? `The operation's verification gas limits have almost nothing to spare. The chain's node refuses it (${run.tight.failed}): its simulation charges about 200 gas more than the chain will for each signature of someone else's that validation checks (a paymaster's, a cosigner's). What is shown is the local EVM's run, which charges for them what the chain does, and there the operation is accepted. A bundler whose own simulation counts a little more refuses it.`
+      : `The operation's calls have almost no gas to spare. In the chain's node's simulation they fail${run.tight.failed === 'no reason given' ? ', with no revert reason, as running out of gas does' : ` (${run.tight.failed})`}: it charges about 200 gas more than the chain will for each signature of someone else's the calls check (a signed quote, a permit). What is shown is the local EVM's run, which charges for them what the chain does, and there the calls go through. If they cost a little more by the time the operation is included, they fail, and ${pm ? 'the paymaster' : 'the account'} still pays for the gas.`);
+  }
   const basis = sim.basis === 'fork' || sim.balancesRead ? 'simulated_state' as const : 'simulated_events' as const;
   const changes = await netChanges(sim.transfers, { chainId, from: sender }, env.deps, b, basis);
   // Where the stand-in's refusal doesn't show the signer can't sign (not all of the account's sessions were read),

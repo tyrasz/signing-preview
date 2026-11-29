@@ -3050,6 +3050,30 @@ function standIn(moved: string, r: Hex, s: Hex, rAt: number, answer: string): He
     + `5b${answer}60005260206000f3` as Hex;
 }
 /**
+ * What passing 128 bytes (ecrecover's input) on to the moved precompile costs the stand-in's code, beyond the
+ * precompile's price and its own checks before: copying the input into memory (35 gas: CALLDATASIZE, two pushes, and
+ * CALLDATACOPY of four words into memory it pays for), the call (16 for its arguments and GAS, 100 for the address,
+ * warm), and POP and the return (7).
+ */
+const FORWARD_GAS = 158;
+/**
+ * ecrecover's stand-in for 0x01: its code, and what passing any other signature on costs it beyond the precompile's
+ * price (SimulationRequest's forwardingGas: FORWARD_GAS and the checks before it, 40 gas for each stand-in
+ * signature's r, s and jump, and 15 for ecrecoverAs's digest). A node charges that on top of the precompile, which
+ * can't be given back there; the local EVM takes it off, so a signature of someone else's that the calls check (a
+ * signed quote, a permit, a paymaster's) costs there what it will. On a call gas limit with nothing to spare that
+ * decides whether the calls go through: see simulateOperation.
+ */
+export type Recover = { code: Hex; forwardingGas: number };
+/** ecrecoverAs, as a Recover. */
+export function ecrecoverStandIn(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000): Recover {
+  return { code: ecrecoverAs(signer, digest, cosigners, price), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40) };
+}
+/** ecrecoverAsMany, as a Recover. */
+export function ecrecoverStandInMany(pairs: Cosigner[], price = 3000): Recover {
+  return { code: ecrecoverAsMany(pairs, price), forwardingGas: FORWARD_GAS + 40 * pairs.length };
+}
+/**
  * ecrecover (0x01) recovering STUB_SIGNATURE as `signer`: the account's validation runs as it will once signed.
  * With `digest`, only over that digest (what the signer's wallet will sign: an account that tries other forms of
  * the hash first, as Kernel's ECDSA validator does, fails on those as it will). The stand-in is checked first and
@@ -3131,7 +3155,7 @@ export function ecrecoverAsMany(pairs: Cosigner[], price = 3000): Hex {
  */
 export function ecdsaStandIn(signer: string, digest?: Hex, chainId?: number, cosigners: Cosigner[] = []): Pick<SimulationRequest, 'stateOverrides' | 'accessList'> {
   return {
-    stateOverrides: { '0x0000000000000000000000000000000000000001': { code: ecrecoverAs(signer, digest, cosigners, chainId === undefined ? 3000 : ecrecoverPrice(chainId)), movePrecompileToAddress: ECRECOVER_MOVED } },
+    stateOverrides: { '0x0000000000000000000000000000000000000001': { ...ecrecoverStandIn(signer, digest, cosigners, chainId === undefined ? 3000 : ecrecoverPrice(chainId)), movePrecompileToAddress: ECRECOVER_MOVED } },
     accessList: [{ address: '0x0000000000000000000000000000000000000001', storageKeys: [] }, { address: ECRECOVER_MOVED, storageKeys: [] }],
   };
 }
@@ -3296,6 +3320,13 @@ export interface OperationRun {
   stateGasShort?: boolean;
   /** Run in the local EVM after an earlier operation that needed that reservoir (see runOperation). */
   afterReservoir?: boolean;
+  /**
+   * The chain's node failed the operation where gas decides (`failed`: its calls, as it said, or the EntryPoint's
+   * refusal over a verification gas limit), and the local EVM's run goes through: there a signature the stand-in
+   * passes on to ecrecover costs what the precompile does, where a node charges about 200 gas more for each
+   * (atPrecompilePrice). This run is the local EVM's.
+   */
+  tight?: { failed: string };
   /** The `after` calls' results. */
   after?: SimulationResult[];
   /** What was simulated for `result` (and the `after` calls): for tracing it. */
@@ -3380,7 +3411,9 @@ async function suggestedTip(deps: Dependencies, chainId: number): Promise<bigint
  * failure that isn't the EntryPoint's own.
  */
 export async function simulateOperation(op: OperationInput, deps: Dependencies): Promise<OperationRun | null> {
-  const run = await simulateOperationOnce(op, deps);
+  const first = await simulateOperationOnce(op, deps);
+  // A node's run that failed where gas decides, at what the precompile costs: the local EVM's, where it goes through.
+  const run = first && (await atPrecompilePrice(op, deps, first) ?? first);
   // Calls that failed with no revert data (as running out of gas does), from Amsterdam on: whether they run with the
   // gas for new state a bundle can carry (withStateReservoir), once, with the stand-in finally chosen.
   if (!run || run.rejected || run.executed || run.postOpReverted || run.revertReason) return run;
@@ -3542,7 +3575,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     : encodeFunctionData({ abi: HANDLE, functionName: 'simulateHandleOp', args: [fields(stub.signature) as never, `0x${'00'.repeat(20)}`, '0x'] }); // v0.7 to v0.9: packed
   // (The EntryPoint is watched too: its balanceOf is the account's deposit, which is read around the run with the
   // account's balance, for the coin its calls move: withoutGas.)
-  const run = (bundler: string, recover: Hex) => patiently(() => runOperation(op, sim!, { chainId: op.chainId, from: bundler, account: sender, to: entryPoint, data, value: 0n, ...(fee !== undefined && { baseFee: fee }), ...(price !== undefined && price > 0n && { gasPrice: price }), watch: [entryPoint, ...(op.watch ?? []).filter(t => t.toLowerCase() !== entryPoint)],
+  const run = (bundler: string, recover: Recover) => patiently(() => runOperation(op, sim!, { chainId: op.chainId, from: bundler, account: sender, to: entryPoint, data, value: 0n, ...(fee !== undefined && { baseFee: fee }), ...(price !== undefined && price > 0n && { gasPrice: price }), watch: [entryPoint, ...(op.watch ?? []).filter(t => t.toLowerCase() !== entryPoint)],
     gasFloor: entryPointGasFloor(op, ep!.version),
     // The moved precompile is warm, as precompiles are (EIP-2929), so validation costs what it will.
     // An account the bundle delegates (EIP-7702) is warm from its authorization on, as the chain has it.
@@ -3557,7 +3590,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     // runs its simulation code (with the storage it keeps for itself) over the caller's deposits and nonces; ecrecover,
     // P256VERIFY and a P-256 verifier answer the stand-in signature, and any other the chain's own way; the account
     // has the delegation the operation is signed for, and a stand-in key's storage.
-    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n && { [bundler]: { balance: BUNDLER_BALANCE } }), [entryPoint]: entryPointOverride(entryPoint, op.chainId)!, '0x0000000000000000000000000000000000000001': { code: recover, movePrecompileToAddress: ECRECOVER_MOVED },
+    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n && { [bundler]: { balance: BUNDLER_BALANCE } }), [entryPoint]: entryPointOverride(entryPoint, op.chainId)!, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
       ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }),
       ...(verifier && { [verifierAt!]: { code: verifierAccepting() }, [VERIFIER_MOVED]: { code: verifier } }),
       ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code }])),
@@ -3567,7 +3600,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   // (the preview then says the node failed it, not that bundlers would reject it). A failure that can pass (the
   // node's rate, a timeout: run already asked twice) ends the runs, as the next would meet it too.
   let failed: NodeFailure | undefined;
-  const another = async (bundler: string, recover: Hex) => {
+  const another = async (bundler: string, recover: Recover) => {
     try { return await run(bundler, recover); } catch (e) {
       if (!(e instanceof NodeFailure)) throw e;
       failed = e;
@@ -3578,7 +3611,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   const nodeFailed = (e: NodeFailure, who: string, first: OperationRun) =>
     new NodeFailure(`${who} refused the simulation's own bundler (${first.rejected?.slice(0, 4) ?? 'postOp reverting'}), and the run as a bundler it took lately failed: ${e.message}`, e.passing);
   const standIn = stub.wallet ? 'wallet' as const : stub.enable ? 'enable' as const : stub.p256 || stub.madeUp ? 'passkey' as const : 'ecdsa' as const;
-  const attempt = async (recover: Hex) => {
+  const attempt = async (recover: Recover) => {
     let ran = await run(origin?.bundler ?? known ?? first, recover);
     // The lookup lost the race, and the paymaster took the simulation's own bundler: it may still work otherwise
     // for a bundler it knows (the one above charged 4% more gas), and nothing then said so. (A preview on Arbitrum
@@ -3670,7 +3703,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   // signature, a session's or a Nexus account's own).
   const recoverGas = ecrecoverPrice(op.chainId);
   // (An enable-mode stand-in's signatures are all its own, none STUB_SIGNATURE: ecrecover stands in for those alone.)
-  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex) => stub.enable && cosigners?.length ? ecrecoverAsMany(cosigners, recoverGas) : ecrecoverAs(signer, digest, cosigners, recoverGas);
+  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex) => stub.enable && cosigners?.length ? ecrecoverStandInMany(cosigners, recoverGas) : ecrecoverStandIn(signer, digest, cosigners, recoverGas);
   const own = stub.cosigners?.some(c => c.digest);
   let result = (op.digest && standIn === 'ecdsa') || own ? await attempt(recover(stub.cosigners, standIn === 'ecdsa' ? op.digest : undefined)) : null;
   if (!op.supertransaction && (!result || result.account?.signatureFailed || result.rejected?.startsWith('AA23'))) result = await attempt(recover(stub.cosigners?.map(({ digest: _, ...c }) => c)));
@@ -3771,6 +3804,44 @@ async function withStateReservoir(op: OperationInput, deps: Dependencies, run: O
   if (!at?.header.amsterdam) return null;
   const again = await runOperation({ ...op, at }, localSimulator(sim), { ...req, gas }, version).catch(() => null);
   return again && !again.rejected && again.executed && !again.postOpReverted ? again : null;
+}
+
+/**
+ * The EntryPoint's refusals that a paymaster's validation running short of its gas limit gives: over a verification
+ * gas limit by its own count, or the paymaster's validation reverting with no reason (as running out of the gas it
+ * is called with does; v0.6 says "(or OOG)" of any revert that isn't a string's).
+ */
+const OVER_GAS_LIMIT = /^AA(26|36|40|41)\b|^AA33 reverted( \(or OOG\))?$/;
+/**
+ * A signature that isn't the stand-in's (a signed quote or permit the calls check, a paymaster's, a cosigner's) goes
+ * through ecrecover's stand-in to the real precompile, which a node prices in full on top of what the stand-in spent
+ * getting there: about 200 gas more than the check will cost (Recover's forwardingGas). On gas limits with room that
+ * is a thousandth of the operation's gas. On a call gas limit with none it is the difference between calls that go
+ * through and calls that run out: bundlers estimate that limit by searching for the least the calls succeed on, and
+ * an operation signed with it as estimated has, at its deepest call, next to nothing left. An operation on Arbitrum
+ * One (2026-11-29: approving an NFT and filling a signed quote, on a call gas limit of 214,077) previewed as failing,
+ * for 1,927 gas more than it was charged, and was mined succeeding, as two before it had; their state was no longer
+ * served to run them again, so that this is why is inferred. On this repository's test chain a call checking one
+ * signature needs 49,599 gas, and run as a node runs it, 49,800 (test/erc4337-sim.test.ts).
+ *
+ * So a node's run whose calls failed, or that the EntryPoint refused for the gas of validation (OVER_GAS_LIMIT: a
+ * paymaster's signature is passed on the same way), is run once more in the local EVM, on the same stand-in: there the moved
+ * precompile's price is less by what the stand-in spent (ForkSimulator, forwardingGas), so the check costs its
+ * caller what it will. The run, where it goes through; null otherwise (the node's stands: the failure isn't the
+ * stand-in's), or where the first run was the local EVM's already. (As for withStateReservoir, the two runs can be
+ * a block apart.) Every failing run of a node's is run so, not only those that used up their gas: a call inside
+ * given a gas limit of its own (a Safe's safeTxGas, a hook's allowance) runs short the same way, on any call gas limit.
+ */
+async function atPrecompilePrice(op: OperationInput, deps: Dependencies, run: OperationRun): Promise<OperationRun | null> {
+  const sim = deps.simulator, [req] = run.requests ?? [], version = SIMULATIONS[op.entryPoint.toLowerCase()]?.version;
+  const failed = run.rejected !== undefined ? (OVER_GAS_LIMIT.test(run.rejected) ? run.rejected : undefined) : run.executed || run.postOpReverted ? undefined : run.revertReason ?? 'no reason given';
+  if (failed === undefined || !sim?.trace || !req || !version || run.result.basis === 'fork') return null;
+  if (!Object.values(req.stateOverrides ?? {}).some(o => o.forwardingGas)) return null;
+  const again = await runOperation(op, localSimulator(sim), req, version).catch(() => null);
+  // Refused by the node: any run the EntryPoint takes (its calls may still fail, as that run says). Calls that failed
+  // on the node: a run in which they, and the paymaster's charge after them, go through.
+  if (!again || again.rejected || (run.rejected === undefined && (!again.executed || again.postOpReverted))) return null;
+  return { ...run, ...again, rejected: undefined, revertReason: again.revertReason, postOpReverted: again.postOpReverted, tight: { failed } };
 }
 
 /** The local EVM as a simulator (Simulator.trace's runs, without their traces' use). */
