@@ -645,12 +645,21 @@ console.log('\n10. HyperEVM simulation: the fork simulator and the state-overrid
         `${name}: Kinetiq stake 10 HYPE`.padEnd(34), `${moved(p)}; Kinetiq quotes ${formatUnits(quote, 18)} kHYPE${by(p)}${p.simulation?.status === 'success' ? '' : ` [${hypeHolder}: ${p.simulation?.revertReason ?? p.simulation?.error ?? p.simulation?.status ?? 'not simulated'}; it holds ${formatUnits(await hypeOf(hypeHolder!), 18)} HYPE now]`}`);
     } else console.log('skip stake: no recent EOA sender holding 12 HYPE');
     if (await holdingUsdc()) {
-      const t = await patient(() => sendWith(usdcHolder!, H.usdc, encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), functionName: 'transfer', args: ['0x000000000000000000000000000000000000dEaD', 1_000_000n] })));
+      // The holder is an active account (a recent recipient), chosen a moment before a run that can take minutes where
+      // the RPC's limit makes it wait: the scheduled run of 2026-11-29 failed on "transfer amount exceeds balance; it
+      // holds 0 USDC now", the holder having moved its USDC on during a two-minute run. A run that fails for a holder
+      // that no longer has the 2 USDC says nothing of the simulation: it is made again for another, twice at most.
+      const forHolder = async <T extends { simulation?: { status?: string; source?: string } }>(run: () => Promise<T>): Promise<T> => {
+        let p = await patient(run);
+        for (let i = 0; i < 2 && p.simulation?.status !== 'success' && usdcHolder && await usdcOf(usdcHolder) < 2_000_000n && await holdingUsdc(); i++) p = await patient(run);
+        return p;
+      };
+      const t = await forHolder(() => sendWith(usdcHolder!, H.usdc, encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), functionName: 'transfer', args: ['0x000000000000000000000000000000000000dEaD', 1_000_000n] })));
       // On a failure, who it was run for, why it failed and what that account holds now.
       const why = async (p: Awaited<ReturnType<typeof send>>) => p.simulation?.status === 'success' ? '' : ` [${usdcHolder}: ${p.simulation?.revertReason ?? p.simulation?.status}; it holds ${formatUnits(await usdcOf(usdcHolder!), 6)} USDC now]`;
       check(!by(t) && t.simulation?.status === 'success' && moved(t) === 'out 1 USDC (simulated_state)', `${name}: USDC transfer of 1`.padEnd(34), moved(t) + by(t) + await why(t));
       await holdingUsdc();
-      const batch = await patient(() => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x3e7', from: usdcHolder, atomicRequired: true, calls: [
+      const batch = await forHolder(() => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x3e7', from: usdcHolder, atomicRequired: true, calls: [
         { to: H.usdc, data: encodeFunctionData({ abi: parseAbi(['function approve(address,uint256)']), functionName: 'approve', args: [m.pool as Address, 1_000_000n] }) },
         { to: m.pool, data: encodeFunctionData({ abi: parseAbi(['function supply(address,uint256,address,uint16)']), functionName: 'supply', args: [H.usdc, 1_000_000n, usdcHolder as Address, 0] }) },
       ] }] }, {}, d));

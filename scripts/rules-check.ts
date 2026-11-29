@@ -1040,7 +1040,9 @@ function combinationPrograms(chainId: number, amsterdam: boolean): Program[] {
         ['CREATE of more than its creator holds, after it wrote and cleared a slot, in a call given 300,000 gas', assemble(`01 2a SSTORE 00 2a SSTORE GAS 00 00 03e8 CREATE SWAP1 GAS SWAP1 SUB SWAP1 DUP1 EXTCODEHASH ${'40 MSTORE 20 MSTORE 00 MSTORE'} 60 00 RETURN`), undefined, '0493e0'],
       ] as const) {
         const creator = `0x${helper()}`;
-        add(label, `60 00 00 00 00 ${creator.slice(2)} ${gas} CALL 00 MSTORE RETURNDATASIZE 00 20 RETURNDATACOPY GAS 80 MSTORE a0 00 RETURN`, { state: { [creator]: { code, balance: '0xa', ...(nonce && { nonce }) } } });
+        // (What the call took, as a difference of two readings of GAS around it: one reading alone has Arbitrum's L1
+        // charge in it, which its node takes out of the gas a call is given, and differed there by that charge.)
+        add(label, `GAS 60 00 00 00 00 ${creator.slice(2)} ${gas} CALL SWAP1 GAS SWAP1 SUB 80 MSTORE 00 MSTORE RETURNDATASIZE 00 20 RETURNDATACOPY a0 00 RETURN`, { state: { [creator]: { code, balance: '0xa', ...(nonce && { nonce }) } } });
       }
     }
     const creator = `0x${helper()}`, failed = getContractAddress({ from: creator as Hex, nonce: 0n }).toLowerCase(), next = getContractAddress({ from: creator as Hex, nonce: 1n }).toLowerCase();
