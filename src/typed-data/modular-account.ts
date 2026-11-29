@@ -22,7 +22,7 @@ import { toFunctionSelector, type Hex } from 'viem';
 import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
 import { decodeTransaction, normalizeTransaction, previewTransaction } from '../evm/transaction.ts';
-import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, isModularAccountProxy, modularAccountAdmin, modularAccountAnswer, modularAccountQuery, type ValidationState } from '../evm/modular-account.ts';
+import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, directCallAddress, isModularAccountProxy, modularAccountAdmin, modularAccountAnswer, modularAccountQuery, type ValidationState } from '../evm/modular-account.ts';
 import type { ApprovalChange, AssetChange, Preview } from '../types.ts';
 import { FAILS, TX_DETAILS, TX_ONLY } from './delegation.ts';
 import { big, domainChainId, str, type TypedAdapter } from './common.ts';
@@ -75,7 +75,7 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
   // What the chain says: the account runs Modular Account v2, and who its owner key is.
   // (`known`: an account whose own code is a delegation to it, or the proxy its factory deploys, with it behind. Other
   // code that keeps its address in the ERC-1967 slot says it runs it, which is told and not taken as read.)
-  let known: string | undefined, runsNone = false, runs: string | null | undefined, existing: ValidationState | undefined;
+  let known: string | undefined, runsNone = false, runs: string | null | undefined, existing: ValidationState | undefined, directContract: boolean | undefined;
   const rpc = chainId !== null && env.deps.rpc?.has(chainId) ? env.deps.rpc : undefined;
   if (rpc && chainId !== null) {
     try {
@@ -102,6 +102,9 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
         if (query) existing = modularAccountAnswer(await rpc.call(chainId, 'eth_call', [{ to: account, data: query }, 'latest']).catch(() => undefined));
       }
     } catch { b.note("Whether the account runs Modular Account v2, and who its owner key is, wasn't read."); }
+    // A direct-call validation the call installs: whether the address it names has code.
+    const direct = directCallAddress(call);
+    if (direct) directContract = await rpc.call(chainId, 'eth_getCode', [direct, 'latest']).then(code => (typeof code === 'string' && /^0x[0-9a-fA-F]*$/.test(code) ? code.length > 2 : undefined), () => undefined);
   } else b.note("Whether the account runs Modular Account v2 wasn't checked (no RPC for this chain).");
 
   // ("Your account" only for one read to run Modular Account v2: beside a warning that it runs other code, or none,
@@ -119,7 +122,7 @@ export const deferredActionAdapter: TypedAdapter = async (data, env) => {
     status = 'opaque';
   } else if (MODULAR_ACCOUNT_ADMIN.has(selector)) {
     const read: { partial?: boolean } = {};
-    title = modularAccountAdmin(call, b, '', chainId ?? 0, { whose: who, now: env.now, account, runs: runs ?? undefined, existing, self: true, read });
+    title = modularAccountAdmin(call, b, '', chainId ?? 0, { whose: who, now: env.now, account, runs: runs ?? undefined, existing, self: true, read, directContract });
     // (Read whole only for an account known to run Modular Account v2, with nothing of the call left unread.)
     if (title) status = known && !read.partial ? 'full' : 'partial';
     else { asSigned(); status = 'opaque'; b.warn('danger', 'deferred_action_unread', `Its call is one of the account's own functions that change who controls it (${selector}), with arguments that couldn't be read: what it installs or changes can't be shown, and it may be full control of the account. Don't sign it unless you know what it does.`); }

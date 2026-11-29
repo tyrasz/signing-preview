@@ -13,9 +13,10 @@ import { decodeAbiParameters, decodeFunctionData, encodeAbiParameters, parseAbi,
 import { formatTimestamp, formatUnits, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { CHAINS } from '../chains.ts';
 import { decoded, readsAt, type Adapter, type Decoded } from './common.ts';
+import { namedBlock } from '../block.ts';
 import { decodeTransaction } from './transaction.ts';
 import { ownDelegateAfter } from './eip7702.ts';
-import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, MODULAR_ACCOUNT_MODULES, MODULAR_ACCOUNT_OWN, describeRuntimeWrapper, isModularAccountProxy, modularAccountAdmin, modularAccountAnswer, modularAccountQuery, moduleCall, runtimeWrapped, type ValidationState } from './modular-account.ts';
+import { MODULAR_ACCOUNTS_V2, MODULAR_ACCOUNT_ADMIN, MODULAR_ACCOUNT_MODULES, MODULAR_ACCOUNT_OWN, describeRuntimeWrapper, directCallAddress, isModularAccountProxy, modularAccountAdmin, modularAccountAfter, modularAccountAnswer, modularAccountQuery, moduleCall, runtimeWrapped, validationSlot, type ValidationState } from './modular-account.ts';
 
 const ABI = parseAbi([
   'function execute(bytes32 mode, bytes executionData)',
@@ -303,9 +304,26 @@ const codeDetail = (b: PreviewBuilder, code: { runs?: string; sure: boolean }): 
  * which is said.
  */
 async function modularState(env: Parameters<Adapter>[1], chainId: number, account: string, data: string): Promise<ValidationState | undefined> {
-  const query = modularAccountQuery(data);
-  if (!query || !env.deps.rpc?.has(chainId)) return undefined;
-  try { return modularAccountAnswer(await env.deps.rpc.call(chainId, 'eth_call', [{ to: account, data: query }, readsAt(env)])); } catch { return undefined; }
+  const query = modularAccountQuery(data), at = query && env.deps.rpc?.has(chainId) ? await stateBlock(env, chainId) : undefined;
+  if (!query || !at) return undefined;
+  try { return modularAccountAnswer(await env.deps.rpc!.call(chainId, 'eth_call', [{ to: account, data: query }, at])); } catch { return undefined; }
+}
+/**
+ * The block the account's state is read at for a preview: the block before a replayed transaction's own, a block the
+ * preview names, else the latest. Undefined where a named block can't be read (the state is then not read, rather
+ * than read as of another time).
+ */
+async function stateBlock(env: Parameters<Adapter>[1], chainId: number): Promise<string | undefined> {
+  if (env.context.replay) return readsAt(env);
+  const pinned = namedBlock(env.context, env.deps.rpc, chainId);
+  if (!pinned) return 'latest';
+  try { return (await pinned).at.block; } catch { return undefined; }
+}
+/** Whether the address a direct-call validation is installed for has code (a contract, or a delegated account), where read. */
+async function directContract(env: Parameters<Adapter>[1], chainId: number, data: string): Promise<boolean | undefined> {
+  const address = directCallAddress(data), at = address && env.deps.rpc?.has(chainId) ? await stateBlock(env, chainId) : undefined;
+  if (!address || !at) return undefined;
+  try { const code = await env.deps.rpc!.call(chainId, 'eth_getCode', [address, at]); return typeof code === 'string' && /^0x[0-9a-fA-F]*$/.test(code) ? code.length > 2 : undefined; } catch { return undefined; }
 }
 /**
  * A call an account sends straight to itself, to one of Modular Account v2's own functions: one that changes who
@@ -329,8 +347,9 @@ async function modularOwn(tx: Parameters<Adapter>[0], env: Parameters<Adapter>[1
   const b = new PreviewBuilder().detail('Account', `your account (${tx.from})`);
   if (read) codeDetail(b, { runs, sure });
   const part: { partial?: boolean } = {};
-  const existing = read ? await modularState(env, tx.chainId, tx.from, tx.data) : undefined;
-  const title = modularAccountAdmin(tx.data, b, '', tx.chainId, { whose: 'your account', now: env.context.now ?? Date.now(), account: tx.from, runs, existing, self: true, read: part });
+  // (An account that only says what it runs isn't asked what it has: its answer is its own code's.)
+  const existing = read && sure ? await modularState(env, tx.chainId, tx.from, tx.data) : undefined;
+  const title = modularAccountAdmin(tx.data, b, '', tx.chainId, { whose: 'your account', now: env.context.now ?? Date.now(), account: tx.from, runs, existing, self: true, read: part, directContract: await directContract(env, tx.chainId, tx.data) });
   const unread = "The account's code wasn't read (it isn't deployed yet, or no RPC answers for this chain): the call is read as ERC-6900's, as Modular Account v2 has it.";
   if (!title) {
     // executeWithRuntimeValidation around a call that isn't one of those: the call inside is the account's own, read
@@ -349,14 +368,42 @@ async function modularOwn(tx: Parameters<Adapter>[0], env: Parameters<Adapter>[1
   return decoded({ title, summary: admin ? 'Your account calls one of its own functions, which changes who can act for the account.' : 'Your account calls one of its own functions.', decoder: 'smart_account', status: read && sure && !part.partial ? 'full' : 'partial', b });
 }
 
+/**
+ * A user operation's callData that starts with executeUserOp's selector and isn't Calibur's encoding of its batch. A
+ * Modular Account v2 runs what follows the selector on itself (ModularAccountBase.executeUserOp), and an operation
+ * validated by a key with execution hooks must come this way: the rest is the account's own call, read as one is.
+ * For an account read to run Modular Account v2, or one whose code isn't read (which is said); not for other code.
+ */
+async function throughExecuteUserOp(tx: Parameters<Adapter>[0], env: Parameters<Adapter>[1]): Promise<Decoded | null> {
+  const rest = `0x${tx.data.slice(10)}` as Hex;
+  if (tx.data.slice(0, 10).toLowerCase() !== EXECUTE_USER_OP || rest.length < 10 || rest.slice(0, 10).toLowerCase() === EXECUTE_USER_OP) return null;
+  let runs: string | undefined, read = false;
+  const delegate = await ownDelegateAfter(tx);
+  if (delegate === null) return null;
+  if (delegate !== undefined) { runs = delegate; read = true; }
+  else if (!tx.codeInPlace && env.deps.rpc?.has(tx.chainId)) {
+    const code = await codeOf(env, tx.chainId, tx.from);
+    if (code?.none) return null;
+    if (code) { runs = code.runs; read = true; }
+  }
+  if (read && !MODULAR_ACCOUNTS_V2[runs ?? '']) return null;
+  const d = await smartAccountAdapter({ ...tx, data: rest }, env);
+  if (!d) return null;
+  d.b.note(`The call starts with executeUserOp's selector: as a user operation's call, a Modular Account v2 runs what follows it on itself, which is what is read here${read ? '' : " (what the account runs wasn't read)"}. Sent as a transaction instead, the account refuses it.`);
+  return read ? d : { ...d, status: d.status === 'full' ? 'partial' : d.status };
+}
+
 /** The ERC-1967 implementation slot of an account, read as an address. */
 async function codeOf(env: Parameters<Adapter>[1], chainId: number, account: string): Promise<Runs | undefined> {
   if (!env.deps.rpc?.has(chainId)) return undefined;
+  // (At the block the preview is of: a replayed transaction's, or one it names.)
+  const at = await stateBlock(env, chainId);
+  if (!at) return undefined;
   try {
-    const code = String(await env.deps.rpc.call(chainId, 'eth_getCode', [account, readsAt(env)])).toLowerCase();
+    const code = String(await env.deps.rpc.call(chainId, 'eth_getCode', [account, at])).toLowerCase();
     if (code === '0x') return { none: true, sure: true };
     if (/^0xef0100[0-9a-f]{40}$/.test(code)) return { runs: `0x${code.slice(8)}`, none: false, sure: true };
-    return { runs: `0x${String(await env.deps.rpc.call(chainId, 'eth_getStorageAt', [account, ERC1967_IMPLEMENTATION, readsAt(env)])).slice(-40)}`.toLowerCase(), none: false, sure: isModularAccountProxy(code) };
+    return { runs: `0x${String(await env.deps.rpc.call(chainId, 'eth_getStorageAt', [account, ERC1967_IMPLEMENTATION, at])).slice(-40)}`.toLowerCase(), none: false, sure: isModularAccountProxy(code) };
   } catch { return undefined; }
 }
 
@@ -376,8 +423,8 @@ export const modularAccountCallAdapter: Adapter = async (tx, env) => {
   const b = new PreviewBuilder().detail('Account', account);
   if (code) codeDetail(b, code);
   const part: { partial?: boolean } = {};
-  const existing = code ? await modularState(env, tx.chainId, account, tx.data) : undefined;
-  const title = modularAccountAdmin(tx.data, b, '', tx.chainId, { whose, now: env.context.now ?? Date.now(), account, runs: code?.runs, existing, self: false, read: part });
+  const existing = code?.sure ? await modularState(env, tx.chainId, account, tx.data) : undefined;
+  const title = modularAccountAdmin(tx.data, b, '', tx.chainId, { whose, now: env.context.now ?? Date.now(), account, runs: code?.runs, existing, self: false, read: part, directContract: await directContract(env, tx.chainId, tx.data) });
   const unread = "What the account runs wasn't read (no RPC answers for this chain): the call is read as ERC-6900's, as Modular Account v2 has it.";
   if (!title) {
     // executeWithRuntimeValidation around the account's execute or executeBatch: the calls are the account's, read as
@@ -403,18 +450,18 @@ export const modularAccountCallAdapter: Adapter = async (tx, env) => {
  */
 export const modularModuleAdapter: Adapter = async tx => {
   if (!tx.to) return null;
-  const w = moduleCall(tx.to, tx.data);
+  const w = moduleCall(tx.to, tx.data, tx.from);
   if (!w) return null;
   const b = new PreviewBuilder().detail('Module', `${MODULAR_ACCOUNT_MODULES[w.module]} (${w.module})`, w.module);
   b.detail('Changes', `it ${w.does}`);
-  b.warn(w.severity, w.what === 'key' ? 'modular_account_module_key' : 'modular_account_module_limit', `This call ${w.does}, for your account (the module keeps it for whichever account calls it, and it counts where that account runs Modular Account v2): ${w.means}.`);
+  b.warn(w.severity, w.refused ? 'modular_account_install_refused' : w.what === 'key' ? 'modular_account_module_key' : 'modular_account_module_limit', w.refused ? `This call ${w.does}: ${w.means}.` : `This call ${w.does}, for your account (the module keeps it for whichever account calls it, and it counts where that account runs Modular Account v2): ${w.means}.`);
   return decoded({ title: `${w.title} of your account`, summary: "A call to one of Modular Account v2's modules, which changes what it keeps for the account that calls it.", decoder: 'smart_account', status: 'full', b });
 };
 
 export const smartAccountAdapter: Adapter = async (tx, env) => {
   if (!tx.to || !sameAddress(tx.to, tx.from) || tx.data.length < 10) return null;
   const read = batchCalls(tx.data);
-  if (!read) return await caliburOwn(tx, env) ?? modularOwn(tx, env);
+  if (!read) return await caliburOwn(tx, env) ?? await modularOwn(tx, env) ?? throughExecuteUserOp(tx, env);
   if (!read.calls.length && !read.unread) return null;
   const b = new PreviewBuilder().detail('Account', `your account (${tx.from})`).detail('Format', read.standard);
   // Only code at the account runs the calls: a delegation set in this transaction, or one (or a contract) already there.
@@ -457,6 +504,22 @@ export const smartAccountAdapter: Adapter = async (tx, env) => {
   }
   const coin = (v: bigint) => `${formatUnits(v, CHAINS[tx.chainId]?.nativeDecimals ?? 18)} ${CHAINS[tx.chainId]?.nativeSymbol ?? 'native'}`;
   const listed = parsed.calls.slice(0, MAX_LISTED), many = parsed.calls.length > 1;
+  // What the account has under a validation's entity as the batch goes: an install or a removal earlier in the batch
+  // changes what a later one meets (a key installed by one call and replaced by the next; a validation installed and
+  // then removed with its hooks' data). Read from the account once per entity, then carried from call to call.
+  const meets = new Map<number, ValidationState | undefined>();
+  const carried = async (): Promise<void> => {
+    const own = listed.map((c, i) => ({ c, i, query: toSelf(c, tx.from, zeroIsSelf) ? modularAccountQuery(c.data) : null })).filter(x => x.query);
+    if (!own.length) return;
+    const code = await accountRuns(), asked = code.read && code.sure && !!MODULAR_ACCOUNTS_V2[code.runs ?? ''], now = new Map<string, ValidationState | undefined>();
+    for (const { c, i, query } of own) {
+      const slot = validationSlot(query!);
+      if (!now.has(slot)) now.set(slot, asked ? await modularState(env, tx.chainId, tx.from, c.data) : undefined);
+      meets.set(i, now.get(slot));
+      now.set(slot, modularAccountAfter(c.data, now.get(slot)));
+    }
+  };
+  await carried();
   // Every call is decoded, to the two hundredth, each with the reads of the chain its decoding makes (calls past the
   // twentieth weren't decoded at all: a batch read "fully decoded" on its first twenty, with nothing of what the
   // rest approve or send). Eight at a time, each into a builder of its own, told in the batch's order.
@@ -484,10 +547,8 @@ export const smartAccountAdapter: Adapter = async (tx, env) => {
     const mayBeModular = self && !back && !calibur && MODULAR_ACCOUNT_OWN.has(c.data.slice(0, 10).toLowerCase());
     const code = mayBeModular ? await accountRuns() : undefined;
     const isModular = mayBeModular && !(code?.read && !MODULAR_ACCOUNTS_V2[code.runs ?? '']) && modularOwnCall(c.data, code?.runs);
-    // (What the account has under the entity the call names is read as it stands before the batch: an earlier call of
-    // the same batch that changes it isn't counted.)
-    const existing = isModular && code?.read ? await modularState(env, tx.chainId, tx.from, c.data) : undefined;
-    const modular = isModular ? modularAccountAdmin(c.data as Hex, own, `Call ${i + 1}: `, tx.chainId, { whose: 'your account', now: env.context.now ?? Date.now(), account: tx.from, runs: code?.runs, existing, self: true, read: part }) : null;
+    // (What the account has under the entity the call names: as the calls before it in the batch leave it.)
+    const modular = isModular ? modularAccountAdmin(c.data as Hex, own, `Call ${i + 1}: `, tx.chainId, { whose: 'your account', now: env.context.now ?? Date.now(), account: tx.from, runs: code?.runs, existing: meets.get(i), self: true, read: part, directContract: await directContract(env, tx.chainId, c.data) }) : null;
     if (modular) {
       sub.warnings.push(...own.warnings);
       const told = new PreviewBuilder();
