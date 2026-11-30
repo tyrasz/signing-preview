@@ -256,6 +256,30 @@ contract SigningPaymaster {
         return ("", ecrecover(h, uint8(sig[64]), bytes32(sig[0:32]), bytes32(sig[32:64])) == signer ? 0 : 1);
     }
 }
+/// An account whose signature names the key that signs: abi.encode(the signer, that key's signature over the
+/// operation's hash as a message), the signer one of the keys the account lists; any other is refused by reverting.
+/// It pays no prefund itself (its operations run on a deposit made for it). Definitive's account, as it behaves
+/// on-chain: its code isn't published. Tests put this at its implementation's address, behind a beacon proxy.
+contract NamedSignerAccount {
+    error NotASigner();
+    address public entryPoint;
+    mapping(address => bool) public signers;
+    function init(address ep, address signer) external { require(entryPoint == address(0), "initialized"); entryPoint = ep; signers[signer] = true; }
+    function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256) external view returns (uint256) {
+        require(msg.sender == entryPoint, "entrypoint");
+        (address signer, bytes memory sig) = abi.decode(op.signature, (address, bytes));
+        if (!signers[signer]) revert NotASigner();
+        bytes32 r; bytes32 s; uint8 v;
+        assembly { r := mload(add(sig, 32)) s := mload(add(sig, 64)) v := byte(0, mload(add(sig, 96))) }
+        return ecrecover(keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", hash)), v, r, s) == signer ? 0 : 1;
+    }
+    function execute(address to, uint256 value, bytes calldata data) external {
+        require(msg.sender == entryPoint, "entrypoint");
+        (bool ok, bytes memory ret) = to.call{value: value}(data);
+        if (!ok) assembly { revert(add(ret, 32), mload(ret)) }
+    }
+    receive() external payable {}
+}
 contract SelfPaymasterAccount is Account4337 {
     constructor(address o, address ep) Account4337(o, ep) {}
     function validatePaymasterUserOp(PackedUserOperation calldata, bytes32, uint256) external view returns (bytes memory, uint256) {

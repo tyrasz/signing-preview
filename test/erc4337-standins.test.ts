@@ -587,3 +587,59 @@ test('Splits’ Smart Vault with two passkey signers: the first asserts over the
   assert.equal(challenge(sig.signatures[0].signatureData), Buffer.from(light.slice(2), 'hex').toString('base64url'));
   assert.equal(challenge(sig.signatures[1].signatureData), Buffer.from(HASH.slice(2), 'hex').toString('base64url'));
 });
+
+test('Gemini’s wallet (HorizonNexus, through ZeroDev’s WebAuthn validator): a passkey’s assertion in ZeroDev’s form, verified in Solidity unless something says otherwise', async () => {
+  const { DAIMO_P256_VERIFIER } = await import('../src/erc4337-sim.ts');
+  // HorizonNexus's address runs what its validation comes to (ZeroDev's validator's checks on the signature as it
+  // is: KernelPasskey's), behind an ERC-1967 proxy as its accounts are.
+  const HORIZON_NEXUS = '0x00000000029d9c8b864dd51d6bb0d99fb72d650b', WEBAUTHN = '7ab16ff354acb328452f1d445b3ddee9a91e9e69';
+  await chain.putCode(HORIZON_NEXUS, `0x${compiled('KernelPasskey').evm.deployedBytecode.object}`);
+  const wallet = await chain.deploy('Proxy1967', 'address', [HORIZON_NEXUS]);
+  await chain.exec(wallet, encodeFunctionData({ abi: parseAbi(['function init(address,uint256,uint256)']), functionName: 'init', args: [EP, 0x65a2fa44daad46eab0278703edb6c4dcf5e30b8a9aec09fdc71a56f52aa392e4n, 0x4a7a9e4604aa36898209997288e902ac544a555e4b5e0a9efef2b59233f3f437n] }));
+  await funded(wallet);
+  // (Daimo's verifier here accepts nothing: the stand-in runs it, then answers the stub.)
+  await chain.putCode(DAIMO_P256_VERIFIER, '0x600060005260206000f3' as Hex);
+  // Its nonce as its wallet builds it (Nexus's layout): three bytes of its own, the mode, the validator, the sequence.
+  const named = `0xd26b6300${WEBAUTHN}${'0'.repeat(16)}`;
+  for (const nonce of [named, '0x0']) {
+    const p = await preview(operation({ sender: wallet, nonce }), wallet);
+    assert.match(wholeNote(p), /a passkey's assertion over the operation's hash/, nonce);
+    assert.doesNotMatch(wholeNote(p), /doesn't accept/, nonce);
+    assert.deepEqual(usdcChange(p), ['out 50'], nonce);
+    // No earlier operation of the account's and no stub to say how its wallet verifies: Gemini's way, said as taken.
+    assert.match(p.decoding.notes.join(' | '), /It is taken to use a verifier contract \(P-256 in Solidity\), as Gemini's wallet did in all 17 of its operations on Arbitrum One over 28 hours \(2026-11-30\)\. If it uses the chain's P-256 precompile instead, the operation takes about 335,000 gas less than shown\./, nonce);
+  }
+  // Another validator named in its nonce isn't stood in for: the plain stand-in, which this account's validation reverts on.
+  const other = await preview(operation({ sender: wallet, nonce: `0xd26b6300${'ab'.repeat(20)}${'0'.repeat(16)}` }), wallet);
+  assert.match(other.decoding.notes.join(' | '), /validation reverts on a stand-in for the signature/);
+});
+
+test('Definitive’s account (a Solady beacon proxy): the signer’s address before its signature, and anyone it doesn’t list refused', async () => {
+  const { createAddressFromString: at, hexToBytes: toBytes } = await import('@ethereumjs/util');
+  const IMPLEMENTATION = '0x000000003e6b7c98504bea19cd1a5a064522499b', BEACON = '0x000000005ae5f42270cdf0e41960840e7fb1b2dc', ACCOUNT = '0x00000000000000000000000000000000def1acc0';
+  const signer = privateKeyToAccount(`0x${'d7'.repeat(32)}`);
+  await chain.putCode(IMPLEMENTATION, `0x${compiled('NamedSignerAccount').evm.deployedBytecode.object}`);
+  // The beacon answers implementation() (any call) with that address; the account is Solady's beacon proxy, its beacon in the ERC-1967 beacon slot.
+  await chain.putCode(BEACON, `0x73${IMPLEMENTATION.slice(2)}60005260206000f3`);
+  await chain.putCode(ACCOUNT, '0x363d3d373d3d363d602036600436635c60da1b60e01b36527fa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50545afa5036515af43d6000803e604d573d6000fd5b3d6000f3');
+  await chain.evm.stateManager.putStorage(at(ACCOUNT), toBytes('0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50'), toBytes(BEACON as Hex));
+  await chain.exec(ACCOUNT, encodeFunctionData({ abi: parseAbi(['function init(address,address)']), functionName: 'init', args: [EP, signer.address] }));
+  await funded(ACCOUNT);
+  // It pays no prefund from its balance: its operations run on its deposit at the EntryPoint.
+  await chain.setBalance('0xde9100000000000000000000000000000000d001', 10n * E);
+  await chain.exec(EP, encodeFunctionData({ abi: parseAbi(['function depositTo(address)']), functionName: 'depositTo', args: [ACCOUNT] }), '0xde9100000000000000000000000000000000d001', E);
+  const op = operation({ sender: ACCOUNT });
+  // Asked of a key it lists: the stand-in names it, the account takes it, and the calls run.
+  const p = await preview(op, signer.address.toLowerCase());
+  assert.match(wholeNote(p), /whole operation was simulated as EntryPoint v0\.7 runs it/);
+  assert.doesNotMatch(wholeNote(p), /doesn't accept/);
+  assert.deepEqual(usdcChange(p), ['out 50']);
+  // The form itself: abi.encode(the signer, the stand-in).
+  const run = await simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', signer: signer.address.toLowerCase() }, deps);
+  const [{ signature }] = (decodeFunctionData({ abi: parseAbi(['struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }', 'function simulateHandleOp(PackedUserOperation op, address target, bytes targetCallData)', 'function handleOps(PackedUserOperation[] ops, address beneficiary)']), data: run!.requests![0].data as Hex }).args as unknown as [{ signature: Hex }[] | { signature: Hex }]).flat() as { signature: Hex }[];
+  assert.equal(signature, encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [signer.address, STUB_SIGNATURE]));
+  // Asked of a key it doesn't list: its validation reverts (as the account's does on-chain), and only the calls are simulated.
+  const stranger = await preview(op, KEY);
+  assert.match(stranger.decoding.notes.join(' | '), /validation reverts on a stand-in for the signature \(AA23 reverted[^)]*\), so only its calls were simulated/);
+});
+

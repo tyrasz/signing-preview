@@ -1623,3 +1623,23 @@ test('A paymaster’s signature on a verification gas limit with nothing to spar
   assert.match(p.warnings.find(w => w.code === 'userop_gas_tight')?.message ?? '', /^The operation's verification gas limits have almost nothing to spare\. The chain's node refuses it \(AA3[36] [^)]*\): .* there the operation is accepted\. A bundler whose own simulation counts a little more refuses it\.$/);
   assert.deepEqual(usdcChange(p), ['out 50']);
 });
+
+test('The cosigned EIP-7702 delegate’s third deployment: the first’s layout, with its own module and cosigner', async () => {
+  const { STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
+  // An account delegating to it (Arbitrum One), asked to sign: what the EntryPoint's run is handed, on a node that
+  // answers the account's code and the operation's hash and runs nothing.
+  const DELEGATE = '0x877a0788eb9956d949569b50526393f1fd9c9d03', MODULE = '56666e1d877523add1ffb808d3dc7be8e3a15995', COSIGNER = '31c81388e6dfc682354910a32d1ef709164e659d';
+  const user = '0x7ddd4989abb3cda01ba31ac283c194852e42e1a8', asked: SimulationRequest[] = [];
+  const node: Dependencies = { tokens: deps.tokens,
+    rpc: { has: () => true, call: async (_c: number, m: string) => (m === 'eth_getCode' ? `0xef0100${DELEGATE.slice(2)}` : m === 'eth_call' ? `0x${'5e'.repeat(32)}` : m === 'eth_getBlockByNumber' ? { number: '0x1', timestamp: '0x1', baseFeePerGas: '0x1' } : '0x1') } as unknown as Dependencies['rpc'],
+    simulator: { simulate: async q => { asked.push(q); return null; } } };
+  await simulateOperation({ chainId: 42161, entryPoint: EP6, sender: user, nonce: 0n, initCode: '0x', callData: '0x00004680', callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, paymasterAndData: '0x', signer: user }, node).catch(() => null);
+  assert.ok(asked.length > 0, 'the run was asked for');
+  const [q] = asked, data = q.data.toLowerCase();
+  // abi.encode(the module's signature, the module): the module named, the stand-in for the account's key in it.
+  assert.ok(data.includes(MODULE.padStart(64, '0')), 'its module');
+  assert.ok(data.includes(STUB_SIGNATURE.slice(2).toLowerCase()), "the account's key's stand-in");
+  // ecrecover's stand-in recovers the cosignature's stand-in as that deployment's cosigner, and the key's as the account.
+  const recover = String(q.stateOverrides?.['0x0000000000000000000000000000000000000001']?.code).toLowerCase();
+  assert.ok(recover.includes(COSIGNER) && recover.includes(user.slice(2)), 'its cosigner and the account');
+});

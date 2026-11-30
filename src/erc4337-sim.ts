@@ -1604,6 +1604,8 @@ async function coinbaseCopyStub(c: StubContext, runs?: string, factory?: string,
 export const OKX_FACTORY = '0x5c328f3b5f117ffc693378a2c5b16c4f80f86295';
 /** Stand-ins for accounts a factory is deploying in the operation, by factory (their code doesn't exist yet). */
 const FACTORY_STUBS: Record<string, (c: StubContext, factoryData: Hex) => Promise<Stub | Stub[]>> = {
+  // Gemini's wallet and Definitive's account being deployed: signed as their deployed accounts are (horizonStub, definitiveStub).
+  '0x000000000452377e1bd9e72e939855ecb9363cab': c => horizonStub(c), '0xdef00000cc0a125ba7962e8113d3b69786851736': async c => definitiveStub(c),
   // Circle's modular wallet being deployed: its owners from the factory's data (circleDeployStub).
   '0x0000000df7e6c9dc387cafc5ecbfa6c3a6179add': (c, factoryData) => circleDeployStub(c, factoryData),
   // Coinbase Smart Wallet's factories (v1 and v1.1).
@@ -1707,6 +1709,10 @@ export const COSIGNED_7702_COSIGNER = '0x9ff3c744db7ea31eb38689482ea7cb38438865c
 const COSIGNED_7702_DELEGATES: Record<string, { module: Hex; siblings: 0 | 1; cosigner?: string; unpaid?: boolean }> = {
   '0x13e00e089f81ad9f36b655c9e9a07c6bf1489a5a': { module: '0xd88b687ba4237e6b9893020285103f45d8949ea3', siblings: 1, cosigner: COSIGNED_7702_COSIGNER },
   '0x6640c1cccaf07dbe765ec05e294fe427cc92831c': { module: '0xba418fa699622de824b258c61eb150ed7a13967b', siblings: 0, unpaid: true },
+  // A third (Arbitrum One; the same code on Ethereum, Base and BNB Chain; unpublished, and with no registry getter):
+  // an operation of 2026-11-28 in the first's layout, the account's key over the root of a tree of two leaves, its
+  // cosignature by this key over the operation's hash as a message. The plain stand-in reverted, AA23.
+  '0x877a0788eb9956d949569b50526393f1fd9c9d03': { module: '0x56666e1d877523add1ffb808d3dc7be8e3a15995', siblings: 1, cosigner: '0x31c81388e6dfc682354910a32d1ef709164e659d' },
 };
 /**
  * The second delegate's getter for its registry (selector 0xa600845b; no name for it is published), and the
@@ -2874,6 +2880,42 @@ async function circleStub(c: StubContext, owners: { id: bigint; weight: bigint; 
 }
 /** The relying party a Circle passkey stand-in names (its hash is in the assertion; the plugin doesn't check it). */
 const CIRCLE_RP_ID = 'modularwallets.circle.com';
+/**
+ * Gemini's wallet (HorizonNexus: Biconomy's Nexus 1.2.0 with Gemini's upgrade rules; verified on Sourcify, the same
+ * address on the chains here but BNB Chain, which doesn't have it) and the factory that deploys its accounts. Its
+ * default validator, an immutable of its code, is ZeroDev's WebAuthn validator, which its operations also name in
+ * their nonce (Nexus's layout): the signature is a passkey's assertion in ZeroDev's form (zeroDevWebAuthnStub), handed
+ * to the validator as it is. The plain stand-in isn't that (the validator reverts decoding it, AA23), so its wallets'
+ * operations were previewed as their calls alone: 17 of 34,015 on Arbitrum One over the 28 hours to 2026-11-30.
+ * All 17, a new wallet's first operation among them, had the passkey verified by Daimo's verifier in Solidity and
+ * not the chain's precompile, where most ZeroDev wallets on that chain use the precompile: taken so for this wallet
+ * where neither a signature supplied with the operation nor an earlier one of the account's says.
+ */
+const HORIZON_NEXUS = '0x00000000029d9c8b864dd51d6bb0d99fb72d650b'; // (its factory, 0x0000…3cab, is in FACTORY_STUBS)
+const HORIZON_ASSUMED = "How this account's wallet has a passkey's signature verified isn't known: no earlier operation of the account's was found to show it, and nothing supplied with this one settles it. It is taken to use a verifier contract (P-256 in Solidity), as Gemini's wallet did in all 17 of its operations on Arbitrum One over 28 hours (2026-11-30). If it uses the chain's P-256 precompile instead, the operation takes about 335,000 gas less than shown.";
+async function horizonStub(c: StubContext): Promise<Stub[]> {
+  const key = c.nonce.toString(16).padStart(64, '0'), validator = `0x${key.slice(8, 48)}`;
+  // (Its mode byte 0, validation. Another validator than its default named there isn't one stood in for here.)
+  if (key.slice(6, 8) !== '00' || !(/^0x0{40}$/.test(validator) || ZERODEV_PASSKEY_VALIDATORS.has(validator))) return [{ signature: STUB_SIGNATURE }];
+  const hash = await c.hash();
+  if (!hash) return [{ signature: STUB_SIGNATURE }];
+  const said = await zeroDevPrecompiled(c), precompiled = said.assumed ? false : said.precompiled;
+  return [{ signature: zeroDevWebAuthnStub(hash, precompiled), p256: precompiled || 'daimo', ...(said.assumed && { note: HORIZON_ASSUMED }) }];
+}
+/**
+ * Definitive's account: a Solady ERC-1967 beacon proxy (implementationOf follows its beacon), the implementation its
+ * beacon names and the factory that deploys it at the same addresses on the chains here. The implementation is
+ * unpublished: its signature's form is read from its operations (two on Arbitrum One, 2026-11-28, on which the plain
+ * stand-in reverted, AA23) and checked on a live account, whose validateUserOp, called as the EntryPoint calls it,
+ * answers 0 for the stand-in in this form as for the mined signature: abi.encode(the signer's address, that key's
+ * signature over the operation's hash as a message). The signer is one of the keys the account lists (in those
+ * operations a key of Definitive's own, signing for two accounts). The account pays no prefund itself: its
+ * operations run on the deposit it has at the EntryPoint.
+ */
+const DEFINITIVE_IMPLEMENTATION = '0x000000003e6b7c98504bea19cd1a5a064522499b'; // (its factory, 0xdef0…1736, is in FACTORY_STUBS)
+const definitiveStub = (c: StubContext): Stub => ({ signature: encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [c.signer as Hex, STUB_SIGNATURE]),
+  ...(!c.named && { why: "its signature names the key that signs, one of those the account lists, and the request names no signer: the stand-in named the account itself" }) });
+
 const STUB_SHAPES: Record<string, (c: StubContext) => Stub | Stub[] | Promise<Stub | Stub[]>> = {
   // Circle's modular wallet: the form its weighted multisig plugin takes (see circleMscaStub).
   [CIRCLE_MSCA]: circleMscaStub,
@@ -2944,12 +2986,17 @@ const STUB_SHAPES: Record<string, (c: StubContext) => Stub | Stub[] | Promise<St
   [AMBIRE_IMPLEMENTATION]: () => ({ signature: `${STUB_SIGNATURE}01` as Hex }),
   // Send's account (see sendStub).
   [SEND_IMPLEMENTATION]: sendStub,
+  // Gemini's wallet and Definitive's account (see horizonStub, definitiveStub).
+  [HORIZON_NEXUS]: horizonStub, [DEFINITIVE_IMPLEMENTATION]: definitiveStub,
   // Biconomy's Nexus 1.2, its default validator K1MeeValidator (see nexusStub).
   ...Object.fromEntries(Object.entries(NEXUS_K1MEE_IMPLEMENTATIONS).map(([i, validator]) => [i, (c: StubContext) => nexusStub(c, undefined, validator)])),
 };
 
 const BICONOMY_PROXY = '0x608060405230546000808092368280378136915af43d82803e156020573d90f35b3d90fd';
 const ERC1967_IMPLEMENTATION_SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+const ERC1967_BEACON_SLOT = '0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50';
+/** Solady's ERC-1967 beacon proxy: it asks the beacon in that slot for implementation() and delegates every call to it. */
+const SOLADY_BEACON_PROXY = '0x363d3d373d3d363d602036600436635c60da1b60e01b36527fa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50545afa5036515af43d6000803e604d573d6000fd5b3d6000f3';
 /**
  * OKX Wallet's 797-byte account proxy (its code's keccak256, the same on OP Mainnet and Ethereum): its own initializer
  * (initialize(...), 0xd1f57894, then a delegatecall), and otherwise a delegatecall to what its ERC-1967 slot names.
@@ -2981,6 +3028,12 @@ export async function implementationOf(deps: Dependencies, chainId: number, acco
     // An EIP-1167 minimal proxy names its implementation in its code (Ambire's accounts are such clones).
     const clone = /^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3$/i.exec(code);
     if (clone) return `0x${clone[1]}`.toLowerCase();
+    // Solady's ERC-1967 beacon proxy (its 82 bytes) runs what its beacon names now (Definitive's accounts are such).
+    if (code.toLowerCase() === SOLADY_BEACON_PROXY) {
+      const beacon = String(await deps.rpc.call(chainId, 'eth_getStorageAt', [account, ERC1967_BEACON_SLOT, 'latest']));
+      const named = String(await deps.rpc.call(chainId, 'eth_call', [{ to: `0x${beacon.slice(-40)}`, data: '0x5c60da1b' }, 'latest']));
+      return /^0x0{24}[0-9a-f]{40}$/i.test(named) && BigInt(named) ? `0x${named.slice(26)}`.toLowerCase() : undefined;
+    }
     // Biconomy Smart Account v2's proxy keeps its implementation in the slot numbered by its own address.
     const own = code.toLowerCase().startsWith(BICONOMY_PROXY);
     const slot = String(await deps.rpc.call(chainId, 'eth_getStorageAt', [account, own ? `0x${account.slice(2).toLowerCase().padStart(64, '0')}` : ERC1967_IMPLEMENTATION_SLOT, 'latest']));
