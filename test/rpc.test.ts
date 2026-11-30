@@ -31,3 +31,35 @@ test('A rate-limited call waits as long as the node asks (Retry-After), not its 
   assert.equal(calls, 2);
   assert.ok(Date.now() - started < 5_000);
 });
+
+test('A gateway’s passing failure (502, 503, 504) is asked again, twice at most; any other failure is thrown at once', async () => {
+  const answering = (statuses: number[]) => {
+    const seen: number[] = [];
+    const fetchImpl = (async () => {
+      const status = statuses[Math.min(seen.length, statuses.length - 1)];
+      seen.push(status);
+      return status === 200 ? new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x6080' })) : new Response('', { status });
+    }) as unknown as typeof fetch;
+    return { seen, client: new JsonRpcClient({ 1: 'http://node.invalid' }, { fetchImpl, retryDelayMs: 1 }) };
+  };
+  // A 503 once, then the answer: the caller gets the answer (an account's code, where "not read" would have been taken for none).
+  for (const status of [502, 503, 504]) {
+    const { seen, client } = answering([status, 200]);
+    assert.equal(await client.call(1, 'eth_getCode', ['0x00', 'latest']), '0x6080');
+    assert.deepEqual(seen, [status, 200]);
+  }
+  // A node that keeps failing: asked three times in all, then the failure is the caller's to say.
+  const down = answering([503]);
+  await assert.rejects(down.client.call(1, 'eth_getCode', ['0x00', 'latest']), /eth_getCode: HTTP 503/);
+  assert.deepEqual(down.seen, [503, 503, 503]);
+  // A rate limit is asked again as often as it was (three times more).
+  const limited = answering([429]);
+  await assert.rejects(limited.client.call(1, 'eth_getCode', ['0x00', 'latest']));
+  assert.equal(limited.seen.length, 4);
+  // Any other failure isn't one that passes: thrown at once.
+  for (const status of [500, 403, 404]) {
+    const { seen, client } = answering([status, 200]);
+    await assert.rejects(client.call(1, 'eth_getCode', ['0x00', 'latest']), new RegExp(`HTTP ${status}`));
+    assert.deepEqual(seen, [status]);
+  }
+});

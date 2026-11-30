@@ -50,7 +50,8 @@ export class JsonRpcClient implements RpcClient {
    * Public RPCs (HyperEVM's in particular) rate-limit; a throttled call is retried a few times, briefly (after
    * the wait the node names, if it names one). So is one answered by a load-balanced node a block behind the others
    * ("invalid block height", "header not found", and reth's "block not found": publicnode's Ethereum and Sepolia
-   * endpoints answered so, now and then, for the parent of the newest block they had just served).
+   * endpoints answered so, now and then, for the parent of the newest block they had just served). And one a
+   * gateway failed in passing (HTTP 502, 503 or 504), twice at most.
    */
   async call(chainId: number, method: string, params: unknown[]): Promise<unknown> {
     const url = this.urls[chainId];
@@ -59,8 +60,14 @@ export class JsonRpcClient implements RpcClient {
       const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(this.timeoutMs),
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
       const limited = res.status === 429;
+      // A gateway's passing failure (502, 503, 504: a load balancer with no backend for a moment) is asked again
+      // too, twice at most. Thrown at once, most callers took it for "not read" and went on without what they
+      // asked: an account's code unread, its stand-in then the plain one, its validation reverting on that, and the
+      // operation previewed as its calls alone (an Alchemy Modular Account on Ethereum, 2026-11-30, in an hour its
+      // public node answered 503 now and then; a fresh operation of the same account validated).
+      const passing = (res.status === 502 || res.status === 503 || res.status === 504) && attempt < Math.min(this.retries, 2);
       const body = limited ? undefined : res.ok ? await res.json() as { result?: unknown; error?: { code?: number; message?: string } } : undefined;
-      if ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries) {
+      if (passing || ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries)) {
         // As long as the node asks (Retry-After, up to 30 seconds), else twice as long each time; spread by a
         // quarter either way, so that callers refused together don't all come back together.
         const asked = Number(res.headers?.get?.('retry-after'));

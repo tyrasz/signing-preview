@@ -99,8 +99,9 @@ const URL_: string = rpcUrlFor(CHAIN, process.env) ?? (() => { throw new Error(`
 const LOCAL = new ForkSimulator({ [CHAIN]: URL_ }, {});
 /** How long such a run may take where the block's earlier transactions run first in it (no state before the bundle to start from). */
 const LOCAL_REPLAY_MS = 30_000;
-/** Runs the previews asked of the local EVM, and those it answered. */
-const localRuns = { asked: 0, answered: 0 };
+/** Runs the previews asked of the local EVM, those it answered, and why it didn't answer the rest (each reason's count). */
+const localRuns = { asked: 0, answered: 0, unanswered: new Map<string, number>() };
+const unanswered = (why: string) => { const key = why.replace(/0x[0-9a-f]{8,}/gi, '0x…').replace(/\d{4,}/g, 'N').slice(0, 90); localRuns.unanswered.set(key, (localRuns.unanswered.get(key) ?? 0) + 1); };
 /**
  * How long the chain's public node keeps a block's state, in seconds, where that is short: an operation whose block is
  * older by its turn is skipped (its state would go partway through the replay), and the queue runs newest first.
@@ -561,7 +562,8 @@ async function replay(item: string): Promise<void> {
     // before, running the block's earlier transactions first, as the node does, within LOCAL_REPLAY_MS.)
     trace: (qs: SimulationRequest[]) => {
       localRuns.asked++;
-      return noted(qs, LOCAL.trace(qs.map(q => warmed({ ...atBundlePrice(q), at: replayAt() })), state ? undefined : { budgetMs: LOCAL_REPLAY_MS }).then(rs => { if (rs) localRuns.answered++; return rs; }));
+      return noted(qs, LOCAL.trace(qs.map(q => warmed({ ...atBundlePrice(q), at: replayAt() })), state ? undefined : { budgetMs: LOCAL_REPLAY_MS })
+        .then(rs => { if (rs) localRuns.answered++; else unanswered('no answer'); return rs; }, (e: unknown) => { unanswered(e instanceof Error ? e.message : String(e)); throw e; }));
     } };
   const deps = { ...liveDependencies({ [EVM_RPCS[CHAIN].env]: URL_, SIGNING_PREVIEW_FORK_CACHE: 'off' }, { warmUp: false }), rpc: atParent, simulator };
   // (The bundle's gas limit is part of what the operation met: from Amsterdam on, what it holds over the cap pays for
@@ -1350,7 +1352,7 @@ if (PREFIX && count(r => !!r.leftOut)) say(`  (for ${count(r => !!r.leftOut)}, o
 if (PREFIX && count(r => !!r.prefixUnpriced)) say(`  (for ${count(r => !!r.prefixUnpriced)}, the block's earlier transactions ran without their gas limits and prices: with the signature's stand-ins in place one of them couldn't pay on its own limit)`);
 if (PREFIX && count(r => !!r.earlierRoomy)) say(`  (for ${count(r => !!r.earlierRoomy)}, earlier transactions of the block that the signature's stand-ins made fail on their own gas limits were given gas for them: ${rows.reduce((sum, r) => sum + Number(r.earlierRoomy ?? 0), 0)})`);
 say(`  outcome ${count(r => r.outcome === true)}/${rows.length} | ran whole ${count(r => r.whole === true)} (the stand-in validated for ${count(r => r.standIn === 'validated')}) | not simulated at all (the node refused) ${count(r => !!r.notSimulated)} | not whole, the node failed it ${count(r => !!r.nodeFailed)} | SafeOps ${count(r => r.kind === 'SafeOp')}`);
-if (localRuns.asked) say(`  runs the previews asked of the local EVM (a node's run that failed where gas decides, or a bundle's gas for new state): ${localRuns.asked}, answered ${localRuns.answered}`);
+if (localRuns.asked) say(`  runs the previews asked of the local EVM (a node's run that failed where gas decides, or a bundle's gas for new state): ${localRuns.asked}, answered ${localRuns.answered}${localRuns.unanswered.size ? ` (not answered: ${[...localRuns.unanswered].sort((a, z) => z[1] - a[1]).map(([why, n]) => `${n} ${why}`).join('; ')})` : ''}`);
 if (count(r => !!r.tight)) say(`  on gas limits with nothing to spare (the node's run failed for the 200 gas more it charges a signature passed on to ecrecover, and the local EVM's, at the precompile's price, is the one shown): ${count(r => !!r.tight)}, the receipt's outcome theirs for ${count(r => !!r.tight && r.outcome === true)}`);
 if (count(r => !!r.session)) say(`  session keys' operations (SmartSession): ${count(r => !!r.session)} (${['OwnableValidator', 'K1MeeValidator'].map(v => `through ${v} ${count(r => r.sessionValidator === v)}`).join(', ')}), the stand-in validated for ${count(r => !!r.session && r.standIn === 'validated')}`);
 if (count(r => !!r.meeOwner)) say(`  owners' operations through their own K1MeeValidator in simple mode (Biconomy Nexus): ${count(r => !!r.meeOwner)}, the stand-in validated for ${count(r => !!r.meeOwner && r.standIn === 'validated')}`);
