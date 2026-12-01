@@ -3046,8 +3046,41 @@ export async function implementationOf(deps: Dependencies, chainId: number, acco
  * delegates: Trust Wallet's Barz diamond (see barzStub).
  */
 const CODE_SHAPES: Record<string, (c: StubContext) => Promise<Stub[]>> = { [BARZ_PROXY]: c => barzStub(c) };
-/** The stand-in for this account: shaped for the code it runs (see STUB_SHAPES) or its factory's, or STUB_SIGNATURE. */
-async function stubFor(c: StubContext, delegate?: string, initCode?: Hex): Promise<Stub[]> {
+/** The reads of the chain's state a stand-in is made from (an account's code, its implementation, its owners or keys). */
+const STATE_READS = new Set(['eth_getCode', 'eth_getStorageAt', 'eth_call']);
+/**
+ * The stand-in for this account (stubForOnce), made again once where the chain's node failed a read of its state
+ * that it is made from: an HTTP error, a rate limit or a timeout the client's own second asks didn't get past (not a
+ * call that reverted, which is an answer). Each shape reads what it needs and goes on without what it couldn't
+ * read: an account's code unread, it got the plain stand-in; a wallet's second owner unread, the first's place in
+ * its signature. The account then reverts on it or refuses it, and the preview said the account doesn't take the
+ * signer's, of an account that does. In the scheduled replays of 2026-11-30 an Alchemy Modular Account on Ethereum
+ * came out so (its validation reverting, Panic 0x21) and a Coinbase Smart Wallet on Base (its second owner's stand-in
+ * refused): a fresh operation of the first validated, and the second, replayed on the same block, validated too.
+ * Where the read fails again, the stand-ins say so (`unsure`, `why`): the refusal then isn't said to be the account's.
+ */
+export async function stubFor(c: StubContext, delegate?: string, initCode?: Hex): Promise<Stub[]> {
+  const inner = c.deps.rpc;
+  if (!inner) return stubForOnce(c, delegate, initCode);
+  for (let attempt = 0; ; attempt++) {
+    const failed: string[] = [];
+    const rpc: NonNullable<Dependencies['rpc']> = { has: id => inner.has(id), call: async (id, method, params) => {
+      try { return await inner.call(id, method, params); } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        if (STATE_READS.has(method) && !(e as { rpcError?: unknown }).rpcError && (PASSING_FAILURE.test(message) || (e instanceof Error && /TimeoutError|AbortError/.test(e.name)))) failed.push(message);
+        throw e;
+      }
+    } };
+    const stubs = await stubForOnce({ ...c, deps: { ...c.deps, rpc } }, delegate, initCode);
+    if (!failed.length) return stubs;
+    if (attempt === 0) { await new Promise(r => setTimeout(r, STUB_RETRY_MS)); continue; }
+    const why = `the chain's node failed ${failed.length === 1 ? 'a read' : `${failed.length} reads`} of the account's state that the stand-in is made from (${failed[0].slice(0, 80)}), asked twice`;
+    return stubs.map(x => ({ ...x, unsure: true, why: x.why ? `${x.why}; and ${why}` : why }));
+  }
+}
+/** How long a stand-in's failed read waits before it is made again (the client has asked again already). */
+const STUB_RETRY_MS = 1500;
+async function stubForOnce(c: StubContext, delegate?: string, initCode?: Hex): Promise<Stub[]> {
   const factory = initCode && initCode.length >= 42 ? `0x${initCode.slice(2, 42)}`.toLowerCase() : undefined;
   if (factory && FACTORY_STUBS[factory]) return [await FACTORY_STUBS[factory](c, `0x${initCode!.slice(42)}`)].flat();
   // Another factory's deployWithFactory, deploying a Kernel v3 account (kernelDeployStub, which reads its createData

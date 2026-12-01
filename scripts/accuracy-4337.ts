@@ -342,6 +342,10 @@ const blocks = new Set<number>();
 const skipped: Record<string, number> = {};
 const skip = (why: string) => { skipped[why] = (skipped[why] ?? 0) + 1; };
 const STAND_IN_REJECTED = /doesn't accept (it as theirs|as signed)/;
+/** Refused where the preview isn't sure the refusal is the account's ("doesn't take it"): the stand-in didn't validate either way (it was counted as validated). */
+const STAND_IN_NOT_TAKEN = /doesn't take it/;
+/** The preview says the node failed a read its stand-in is made from (src/erc4337-sim.ts stubFor): the node's failure, worth another ask. */
+const STAND_IN_UNREAD = /the chain's node failed (a read|\d+ reads) of the account's state that the stand-in is made from/;
 /**
  * The node's failure of the whole operation's simulation, where the preview says so (src/erc4337-sim.ts, NodeFailure):
  * counted apart, not as a shape the stand-in doesn't take or anything the account does.
@@ -353,7 +357,7 @@ function asOperation(p: Preview): Preview {
   return { ...p, details: p.details.map(d => ({ ...d, label: own(d.label) })), warnings: p.warnings.map(w => ({ ...w, message: own(w.message) })), decoding: { ...p.decoding, notes: p.decoding.notes.map(own) } };
 }
 /** Why the preview says the account doesn't take the stand-in as the signer's, where it says (src/typed-data/user-operation.ts). */
-const rejectedWhy = (p: Preview) => p.decoding.notes.map(x => /doesn't accept it as theirs \((.*)\), so its own signature check/.exec(x)?.[1]).find(Boolean);
+const rejectedWhy = (p: Preview) => p.decoding.notes.map(x => (/doesn't accept it as theirs \((.*)\), so its own signature check/.exec(x) ?? /doesn't take it \((.*)\), which needn't mean/.exec(x))?.[1]).find(Boolean);
 /** The key Chrome adds to some passkeys' clientDataJSON, as it appears in a signature (hex, no 0x). */
 const CHROME_EXTRA_KEY = Buffer.from('"other_keys_can_be_added_here"').toString('hex');
 
@@ -863,9 +867,12 @@ async function replay(item: string): Promise<void> {
     // A passing node failure still there (a rate limit, a timeout: the preview asked twice): once more, ten seconds on
     // (as for a read refused for the rate), while the node still keeps the block's state.
     if (/asked twice/.test(nodeFailure(p) ?? '') && (ONE || !STATE_SECONDS[CHAIN] || Date.now() / 1000 - Number(block.timestamp) + 15 < STATE_SECONDS[CHAIN])) { await new Promise(r => setTimeout(r, 10_000)); p = await previewOf(request(signer)); }
+    // The stand-in made without a read the node failed, twice (the preview says so): once more, ten seconds on,
+    // where the node still keeps the block's state.
+    if (p.decoding.notes.some(x => STAND_IN_UNREAD.test(x)) && (ONE || !STATE_SECONDS[CHAIN] || Date.now() / 1000 - Number(block.timestamp) + 15 < STATE_SECONDS[CHAIN])) { await new Promise(r => setTimeout(r, 10_000)); p = await previewOf(request(signer)); }
     // A wrong guess shows as the account rejecting the stand-in, or as its validation reverting on a shape for
     // another key (a passkey account given an ECDSA stand-in for a non-owner): either way, the next candidate.
-    if (!p.decoding.notes.some(x => STAND_IN_REJECTED.test(x) || /validation reverts on a stand-in/.test(x))) break;
+    if (!p.decoding.notes.some(x => STAND_IN_REJECTED.test(x) || STAND_IN_UNREAD.test(x) || /validation reverts on a stand-in/.test(x))) break;
   }
 
   // --dump: the preview itself, to look at one operation closely.
@@ -1066,7 +1073,7 @@ async function replay(item: string): Promise<void> {
     }
   }
   rows.push({
-    hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
+    hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x) || STAND_IN_NOT_TAKEN.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
     ...(supplied && !walletStub && !deferred && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(deferred && { deferredAction: true }), ...(earlierOnLess && { earlierOnLess: true }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
     // Where the account rejected the stand-in, who the preview says signs it instead (the stand-in's own reason).
     ...(whole && rejectedWhy(p) && { rejectedWhy: rejectedWhy(p) }),

@@ -1643,3 +1643,49 @@ test('The cosigned EIP-7702 delegate’s third deployment: the first’s layout,
   const recover = String(q.stateOverrides?.['0x0000000000000000000000000000000000000001']?.code).toLowerCase();
   assert.ok(recover.includes(COSIGNER) && recover.includes(user.slice(2)), 'its cosigner and the account');
 });
+
+test('A stand-in made from a read the node failed in passing is made again; failed twice, it says the refusal isn’t the account’s', async () => {
+  const { stubFor, STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
+  const { encodeAbiParameters, toFunctionSelector } = await import('viem');
+  // A Coinbase Smart Wallet (its proxy, its implementation in the ERC-1967 slot) with two owners, asked of its second.
+  const IMPLEMENTATION = '0x00000110dcdedc9581cb5ecb8467282f2926534d', wallet = '0x4369ec4b0337f32180726f2d11553f035fbe9bfe';
+  const owners = ['0x14d3b9986e531715e36f4537a76a41e6d61810cc', '0x4fcebc1d02301c5bacbe0692b20e70b39282fd6d'];
+  const word = (v: bigint | string) => BigInt(v).toString(16).padStart(64, '0');
+  const NEXT = toFunctionSelector('nextOwnerIndex()'), AT = toFunctionSelector('ownerAtIndex(uint256)');
+  // A node that fails the read of the second owner `failures` times (an HTTP 503 its client's own asks didn't get past).
+  const node = (failures: number, error = () => new Error('eth_call: HTTP 503')) => {
+    let left = failures, secondOwnerAsked = 0;
+    const rpc = { has: () => true, call: async (_c: number, m: string, [q]: [{ data?: string }]) => {
+      if (m === 'eth_getCode') return '0x363d3d373d3d363d7f360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc545af43d6000803e6038573d6000fd5b3d6000f3';
+      if (m === 'eth_getStorageAt') return `0x${word(IMPLEMENTATION)}`;
+      const data = q.data ?? '';
+      if (data.startsWith(NEXT)) return `0x${word(2n)}`;
+      if (!data.startsWith(AT)) return '0x';
+      const i = Number(BigInt(`0x${data.slice(10)}`));
+      if (i === 1) { secondOwnerAsked++; if (left-- > 0) throw error(); }
+      return `0x${word(0x20n)}${word(0x20n)}${word(owners[i])}`;
+    } };
+    return { deps: { rpc } as unknown as Dependencies, asked: () => secondOwnerAsked };
+  };
+  const context = (d: Dependencies) => ({ deps: d, chainId: 8453, sender: wallet, signer: owners[1], named: true, nonce: 0n, hash: async () => `0x${'5e'.repeat(32)}` as Hex });
+  const wrapper = (index: bigint) => encodeAbiParameters([{ type: 'tuple', components: [{ type: 'uint256' }, { type: 'bytes' }] }], [[index, STUB_SIGNATURE]]);
+  // Answered: the second owner's place in the signature, and nothing said.
+  const fine = node(0);
+  assert.deepEqual(await stubFor(context(fine.deps)), [{ signature: wrapper(1n) }]);
+  assert.equal(fine.asked(), 1);
+  // Failed once: made again, and the same.
+  const once = node(1);
+  assert.deepEqual(await stubFor(context(once.deps)), [{ signature: wrapper(1n) }]);
+  assert.equal(once.asked(), 2);
+  // Failed both times: the stand-in is the first owner's (what was read), which the account will refuse for this
+  // signer, and it says the refusal needn't be the account's.
+  const down = node(2);
+  const [stub] = await stubFor(context(down.deps));
+  assert.equal(stub.signature, wrapper(0n));
+  assert.equal(stub.unsure, true);
+  assert.match(stub.why ?? '', /^the chain's node failed a read of the account's state that the stand-in is made from \(eth_call: HTTP 503\), asked twice$/);
+  // A call that reverted is an answer, not a failure: nothing is made again, and nothing said.
+  const reverting = node(1, () => Object.assign(new Error('eth_call: execution reverted'), { rpcError: { code: 3, message: 'execution reverted' } }));
+  assert.deepEqual(await stubFor(context(reverting.deps)), [{ signature: wrapper(0n) }]);
+  assert.equal(reverting.asked(), 1);
+});
