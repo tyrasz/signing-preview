@@ -67,8 +67,13 @@ function once<T>(f: () => Promise<T>): () => Promise<T> {
  * one the run a second late had wrong. What the block's NUMBER reads is the merged block's (that block's plus one).
  * Up to three earlier blocks in the second; their own transactions (a validator's system calls) are left out, as
  * the block's are. Asked for only where the run a second late isn't what the receipt says.
+ * Where the node takes no gas limit above its own blocks' (BNB Chain's public node from 2026-12-01, which gave
+ * every merged block "Client adjustable limit reached"), the merged block runs on this block's limit, its
+ * transactions on less gas each; and where two or three blocks' transactions don't fit a block so, those of them
+ * that bear on the transaction (`own`: its sender, its target and what it logged) and the latest of the rest run
+ * first, as in a replay at the parent block (BlockAt.related).
  */
-async function sameSecond(chainId: number, block: RpcBlock, index: number, header: BlockAt['header'], deps: Dependencies): Promise<{ at: BlockAt; before: SimulationRequest[]; blocks: number } | undefined> {
+async function sameSecond(chainId: number, block: RpcBlock, index: number, header: BlockAt['header'], own: { from: string; to: string | null; logs: Logged[] }, deps: Dependencies): Promise<{ at: BlockAt; before: SimulationRequest[]; blocks: number } | undefined> {
   const rpc = deps.rpc!, tag = (n: bigint) => `0x${n.toString(16)}`, time = BigInt(block.timestamp);
   const earlierBlocks: RpcBlock[] = [];
   let n = BigInt(block.number) - 1n;
@@ -83,18 +88,31 @@ async function sameSecond(chainId: number, block: RpcBlock, index: number, heade
   const base = tag(n);
   // What a replay runs of a block (the chain's own transactions left out, but an OP Stack block's L1 info deposit).
   const runs = (t: RpcTx, b: RpcBlock) => !isSystem(chainId, t, b) || t.from.toLowerCase() === L1_INFO_DEPOSITOR;
-  const txs = [...earlierBlocks.flatMap(b => b.transactions.filter(t => runs(t, b))), ...block.transactions.filter(t => Number(BigInt(t.transactionIndex)) < index && runs(t, block))];
-  // What each used, for a node that adds up a block's gas limits (BlockAt.beforeUsed): the blocks' receipts.
+  const of = (b: RpcBlock, ts: RpcTx[]) => ts.filter(t => runs(t, b)).map(t => ({ t, own: isSystem(chainId, t, b) }));
+  const kept = [...earlierBlocks.flatMap(b => of(b, b.transactions)), ...of(block, block.transactions.filter(t => Number(BigInt(t.transactionIndex)) < index))];
+  const txs = kept.map(k => k.t);
+  // The blocks' receipts, read once: what each transaction used and logged.
+  const receipts = once(async () => {
+    const all = await Promise.all([...earlierBlocks, block].map(b => rpc.call(chainId, 'eth_getBlockReceipts', [b.number]).catch(() => null))) as ((RpcReceipt & { transactionHash: string })[] | null)[];
+    const byHash = new Map(all.flatMap(r => (Array.isArray(r) ? r : [])).map(r => [r.transactionHash.toLowerCase(), r]));
+    return txs.map(t => byHash.get(t.hash.toLowerCase()));
+  });
+  // What each used, for a node that adds up a block's gas limits (BlockAt.beforeUsed).
   const beforeUsed = once(async () => {
-    const receipts = await Promise.all([...earlierBlocks, block].map(b => rpc.call(chainId, 'eth_getBlockReceipts', [b.number]).catch(() => null))) as ((RpcReceipt & { transactionHash: string })[] | null)[];
-    const byHash = new Map(receipts.flatMap(r => (Array.isArray(r) ? r : [])).map(r => [r.transactionHash.toLowerCase(), r]));
-    const used = txs.map(t => { const r = byHash.get(t.hash.toLowerCase()); return r && BigInt(r.gasUsed) - BigInt(r.gasUsedForL1 ?? 0); });
+    const used = (await receipts()).map(r => r && BigInt(r.gasUsed) - BigInt(r.gasUsedForL1 ?? 0));
     return used.every(u => u !== undefined) ? used as bigint[] : undefined;
+  });
+  // And those to run first where the node's gas allowance for one simulation doesn't hold them all (relatedEarlier).
+  const related = once(async () => {
+    const rows = (await receipts()).map((r, i) => r && { from: txs[i].from, to: txs[i].to ?? null, gasUsed: BigInt(r.gasUsed) - BigInt(r.gasUsedForL1 ?? 0), logs: r.logs, always: kept[i].own });
+    const budget = BigInt(block.gasLimit ?? header.gasLimit) / 2n;
+    return rows.every(r => r !== undefined) ? relatedEarlier(rows as EarlierRow[], own, budget < RELATED_BUDGET ? budget : RELATED_BUDGET) : undefined;
   });
   // (Their transactions in one block: on the gas limits of the blocks it stands for, together. On one block's, the
   // node refused a block of 162 transactions from three, BNB Chain, 2026-11-18: "Block gas limit exceeded".)
   const limit = [...earlierBlocks, block].reduce((sum, b) => sum + BigInt(b.gasLimit ?? header.gasLimit), 0n);
-  const at: BlockAt = { block: base, header: { ...header, number: n + 1n, gasLimit: limit, nodeGasLimit: limit }, required: true, beforeUsed };
+  // (And where the node takes no limit above its own blocks', on this block's: RpcSimulator, ownGasLimit.)
+  const at: BlockAt = { block: base, header: { ...header, number: n + 1n, gasLimit: limit, nodeGasLimit: limit, ownGasLimit: BigInt(block.gasLimit ?? header.gasLimit) }, required: true, beforeUsed, related };
   const before = await Promise.all(txs.map(async t => ({ ...await requestOf(chainId, t, base, deps), at })));
   return { at, before, blocks: earlierBlocks.length };
 }
@@ -212,7 +230,7 @@ export async function replayContext(input: { chainId: number; hash: string }, de
       hash: tx.hash, block: number.toString(), index, time: new Date(time * 1000).toISOString(),
       receipt: { status: receipt.status === '0x1' ? 'success' : 'reverted', gasUsed: gasUsed.toString(), fee: `${formatUnits(gasUsed * gasPrice + extra, chain?.nativeDecimals ?? 18)} ${chain?.nativeSymbol ?? 'native'}` },
     },
-    when: { block: tx.blockNumber, time }, ...(shifted && { shifted, ownTimestamp: BigInt(block.timestamp), ...(!state && { sameSecond: once(() => sameSecond(chainId, block, index, { ...header, timestamp: BigInt(block.timestamp), ...(blobBaseFee !== undefined && { blobBaseFee }) }, deps)) }) }),
+    when: { block: tx.blockNumber, time }, ...(shifted && { shifted, ownTimestamp: BigInt(block.timestamp), ...(!state && { sameSecond: once(() => sameSecond(chainId, block, index, { ...header, timestamp: BigInt(block.timestamp), ...(blobBaseFee !== undefined && { blobBaseFee }) }, { from: tx.from, to: tx.to ?? null, logs: receipt.logs }, deps)) }) }),
     ...(own && { recorded: { changes: own, sender: tx.from.toLowerCase(), nonce: BigInt(tx.nonce), coinbase: header.coinbase.toLowerCase(), fee: gasUsed * gasPrice + extra, tip: gasUsed * (gasPrice > header.baseFeePerGas ? gasPrice - header.baseFeePerGas : 0n) } }),
   };
   return { tx, replay };
@@ -255,7 +273,7 @@ export function relatedEarlier(earlier: EarlierRow[], own: { from: string; to: s
 }
 
 /** A mined transaction as a simulation request: its call, its gas limit and price, its access list and authorizations. */
-async function requestOf(chainId: number, t: RpcTx, tag: string, deps: Dependencies): Promise<SimulationRequest> {
+export async function requestOf(chainId: number, t: RpcTx, tag: string, deps: Dependencies): Promise<SimulationRequest> {
   const stateOverrides = await delegations(chainId, t, tag, deps);
   return {
     chainId, from: t.from.toLowerCase(), to: t.to, data: t.input, value: BigInt(t.value), gas: BigInt(t.gas), gasPrice: BigInt(t.gasPrice ?? '0x0'),

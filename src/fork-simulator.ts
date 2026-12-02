@@ -27,7 +27,7 @@ import { calldataCandidates } from './simulation-probe.ts';
 import { ACTIVATION_REGISTRY_CODE, B20_ASSET_CODE, B20_BOOTSTRAP_SLOT, B20_FACTORY_CODE, B20_STABLECOIN_CODE, POLICY_REGISTRY_CODE } from './b20-reference.ts';
 import { formatUnits } from './format.ts';
 import { ARBOS_STATE, ARBSYS, l1Send, SEND_TX_TO_L1, WITHDRAW_ETH } from './evm/arbos.ts';
-import { approvalKey, authorizationsForNode, decodeRevert, decodeState, ELSEWHERE, fitGas, hadRoom, namedApproval, NATIVE_LOG_ADDRESS, parseLogs, stateCall, UNSIGNED_STAND_IN, unsignedStandIns, VIEW_READER, VIEW_READER_CODE, viewReads, viewResults } from './simulation.ts';
+import { approvalKey, authorizationsForNode, decodeRevert, decodeState, ELSEWHERE, fitGas, hadRoom, namedApproval, NATIVE_LOG_ADDRESS, OVER_ALLOWANCE, parseLogs, stateCall, UNSIGNED_STAND_IN, unsignedStandIns, VIEW_READER, VIEW_READER_CODE, viewReads, viewResults } from './simulation.ts';
 import type { SimulatedApproval, SimulatedTransfer, SimulationRequest, SimulationResult, Simulator, StateChange, TraceCall } from './types.ts';
 
 type Hex = `0x${string}`;
@@ -802,7 +802,7 @@ class StateSource {
               // blob transactions as the plain calls they also are, at their price.
               noBlobs = true;
               after.calls = plain(after.calls);
-            } else if (/intrinsic gas too low|gas limit reached|out of gas|gas required exceeds/i.test(message) && !after.narrowed && !after.fitted) {
+            } else if (OVER_ALLOWANCE.test(message) && !after.narrowed && !after.fitted) {
               // The calls used more gas than the node allows one simulation (Ethereum's public node: 50 million):
               // those that bear on the replayed transaction, as the simulation shown ran after (RpcSimulator).
               const part = await after.related?.();

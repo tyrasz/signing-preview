@@ -460,6 +460,54 @@ test('Where a block’s gas limits add up past its own, a replay can say what it
   assert.deepEqual([await batches[1][0].at!.beforeUsed!(), await batches[1][0].at!.beforeUsed!(), read], [[30_000n, 30_002n], [30_000n, 30_002n], 1]);
 });
 
+test('A node that takes no gas limit above its own blocks’ runs a merged block on the one block’s: on less gas each, and after fewer transactions where they don’t fit', async () => {
+  // BNB Chain's public node, measured 2026-12-01: a simulated block of one plain transfer runs on a gas limit of 80
+  // million (its blocks') and on 100 million or more is refused, "Client adjustable limit reached" (-38026). A
+  // replay's block merged with the earlier blocks of its second asks for their limits together (160 million for
+  // two): every such run was refused, and two reward claims previewed a second late failed the scheduled replays.
+  const OWN = 80_000_000n;
+  const sent: { limit?: bigint; gas: bigint[] }[] = [];
+  const node = (async (_u: string, init: { body: string }) => {
+    const [{ blockStateCalls: [{ calls, blockOverrides }] }] = (JSON.parse(init.body) as { params: [{ blockStateCalls: { calls: { input?: string; data?: string; gas?: string }[]; blockOverrides?: { gasLimit?: string } }[] }] }).params;
+    const limit = blockOverrides?.gasLimit !== undefined ? BigInt(blockOverrides.gasLimit) : undefined, gas = calls.map(c => BigInt(c.gas ?? '0x0'));
+    // (The block's runs: those with its earlier transactions, told by their data.)
+    const earlier = calls.filter(c => /^0xe\d$/.test(c.input ?? c.data ?? ''));
+    if (earlier.length) sent.push({ ...(limit !== undefined && { limit }), gas: earlier.map(c => BigInt(c.gas ?? '0x0')) });
+    const refuse = (code: number, message: string) => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code, message } }));
+    if (limit !== undefined && limit > OWN) return refuse(-38026, 'Client adjustable limit reached');
+    if (gas.reduce((a, b) => a + b, 0n) > (limit ?? OWN)) return refuse(-38015, "Block gas limit exceeded by the block's transactions");
+    // (Each call uses a million; one marked 0xe9 takes 25 million where it is given them, and all it is given otherwise.)
+    const used = (c: { input?: string; data?: string; gas?: string }) => ((c.input ?? c.data) !== '0xe9' ? 1_000_000n : BigInt(c.gas ?? '0x0') < 25_000_000n ? BigInt(c.gas ?? '0x0') : 25_000_000n);
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: [{ calls: calls.map(c => ({ status: '0x1', gasUsed: `0x${used(c).toString(16)}`, returnData: '0x', logs: [] })) }] }));
+  }) as unknown as typeof fetch;
+  const header = { number: 17n, timestamp: 0x65000001n, coinbase: '0x0000000000000000000000000000000000000000', gasLimit: 2n * OWN, nodeGasLimit: 2n * OWN, ownGasLimit: OWN, baseFeePerGas: 0n, prevRandao: `0x${'00'.repeat(32)}` as Hex };
+  const before: SimulationRequest[] = [0, 1, 2, 3].map(k => ({ chainId: 56, from: BOB.toLowerCase(), to: ALICE, data: `0xe${k}` as Hex, value: 0n, gas: 30_000_000n }));
+  const request = (more: Partial<NonNullable<SimulationRequest['at']>>, h: typeof header | Omit<typeof header, 'ownGasLimit'> = header): SimulationRequest => ({ chainId: 56, from: ALICE.toLowerCase(), to: BOB, data: '0x', value: 0n, gas: 1_000_000n, at: { block: '0x10', header: h, required: true, before, ...more } });
+  const run = async (r: SimulationRequest) => { sent.length = 0; const [out] = (await new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: node }).simulateBatch([r]))!; return [out.status, out.earlierLeftOut]; };
+  // Asked on both blocks' limits and refused; on the one block's the four limits (120 million) pass it; each then
+  // gets what its transaction used and a margin, and an equal share of the room left (fitGas).
+  assert.deepEqual(await run(request({ beforeUsed: async () => [1_000_000n, 1_000_000n, 1_000_000n, 1_000_000n] })), ['success', undefined]);
+  // (Asked once on the raised limit: the refusal is the node's answer there, not a quota to wait out. The run that
+  // went through is made once more for the reads after it.)
+  assert.deepEqual(sent.map(x => x.limit), [2n * OWN, undefined, undefined, undefined]);
+  assert.deepEqual(sent.slice(1).map(x => x.gas), [[30_000_000n, 30_000_000n, 30_000_000n, 30_000_000n], [19_750_000n, 19_750_000n, 19_750_000n, 19_750_000n], [19_750_000n, 19_750_000n, 19_750_000n, 19_750_000n]]);
+  // Three that used 30 million each don't fit a block of 80 on any less: the transaction runs after those that
+  // bear on it (BlockAt.related), sized by what they used, and the result says how many were left out.
+  assert.deepEqual(await run(request({ beforeUsed: async () => [30_000_000n, 30_000_000n, 30_000_000n, 1_000_000n], related: async () => [0, 3] })), ['success', 2]);
+  assert.deepEqual(sent.map(x => [x.limit, x.gas.length]), [[2n * OWN, 4], [undefined, 4], [undefined, 2], [undefined, 2]]);
+  // Nothing to narrow to: the node's refusal is the answer.
+  await assert.rejects(run(request({ beforeUsed: async () => [30_000_000n, 30_000_000n, 30_000_000n, 1_000_000n] })), /won't run the 4 transactions before this one in its block: it adds up their gas limits/);
+  // One that takes more gas here than its transaction used on the chain uses up its share of the block: that run
+  // can't be gone by (it may have come out otherwise for want of gas), and fewer of them have more room each.
+  const greedy = before.map((r, k) => (k === 2 ? { ...r, data: '0xe9' as Hex } : r));
+  assert.deepEqual(await run(request({ before: greedy, beforeUsed: async () => [1_000_000n, 1_000_000n, 1_000_000n, 1_000_000n], related: async () => [0, 3] })), ['success', 2]);
+  assert.deepEqual(sent.map(x => [x.limit, x.gas]), [[2n * OWN, [30_000_000n, 30_000_000n, 30_000_000n, 30_000_000n]], [undefined, [30_000_000n, 30_000_000n, 30_000_000n, 30_000_000n]], [undefined, [19_750_000n, 19_750_000n, 19_750_000n, 19_750_000n]], [undefined, [30_000_000n, 30_000_000n]], [undefined, [30_000_000n, 30_000_000n]]]);
+  await assert.rejects(run(request({ before: greedy, beforeUsed: async () => [1_000_000n, 1_000_000n, 1_000_000n, 1_000_000n] })), /on less gas one of them may have run short/);
+  // And a block given no limit of its own to fall back on is refused as the node refused it.
+  const { ownGasLimit: _, ...bare } = header;
+  await assert.rejects(run(request({}, bare)), /Client adjustable limit reached/);
+});
+
 test('What chains do their own way: blob transactions, Arbitrum’s header, Polygon’s own logs, a node that refuses single receipts', async () => {
   // A blob transaction's hashes go to the node with EIP-1559 fees (it takes them no other way) at the same price.
   assert.deepEqual(priceFields({ gasPrice: 7n }), { gasPrice: '0x7' });
@@ -510,6 +558,10 @@ test('What chains do their own way: blob transactions, Arbitrum’s header, Poly
   assert.deepEqual([second.replay!.matches, second.simulation!.source, second.simulation!.gasUsed], [true, 'a test', '51234']);
   const m = merged[1];
   assert.deepEqual([m.at!.block, m.at!.header.number, m.at!.header.timestamp, m.at!.header.ownTimestamp, m.at!.before!.map(r => r.from)], ['0x62', 99n, 1_762_000_100n, undefined, [DEPOSITOR, BOB.toLowerCase()]]);
+  // The merged block asks for the blocks' gas limits together, names the one block's for a node that takes no more
+  // (RpcSimulator), and can say which of its transactions bear on this one, for a node whose allowance for one
+  // simulation doesn't hold them all: here both do (the block's own deposit, kept always, and the sender's other).
+  assert.deepEqual([m.at!.header.nodeGasLimit, m.at!.header.gasLimit, m.at!.header.ownGasLimit, typeof m.at!.related, typeof m.at!.beforeUsed], [300_000_000n, 300_000_000n, 150_000_000n, 'function', 'function']);
   assert.match(second.decoding.notes.join(' '), /It was run instead with the 2 transactions before it in that second \(those of the block before and its own block's\), as one block at the block's own time on the state of block 98, and came out as its receipt says \(there the block's number reads 99\)\./);
   // The same wherever the node's run isn't what the receipt says and the local EVM's is: a transaction that failed on
   // a gas limit over Amsterdam's cap used 16,777,216 on the chain and all the gas it was given in the node's

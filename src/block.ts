@@ -53,6 +53,11 @@ export interface BlockAt {
      */
     nodeGasLimit?: bigint;
     /**
+     * With nodeGasLimit: the limit the one block had, which a node that won't run a block on more than its own
+     * blocks' limit is given instead (BNB Chain's public node; RpcSimulator).
+     */
+    ownGasLimit?: bigint;
+    /**
      * The beacon slot the block is in (SLOTNUM, EIP-7843), from Amsterdam on. A block simulated after another is
      * taken to be in the next slot, as the chain's node takes it whatever time it is given.
      */

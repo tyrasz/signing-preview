@@ -23,11 +23,11 @@ import { recoverAuthorizationAddress } from 'viem/utils';
 import { previewRequest } from '../src/preview.ts';
 import { liveDependencies } from '../src/server.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
-import { replayContext, ReplayError } from '../src/replay.ts';
+import { replayContext, ReplayError, requestOf } from '../src/replay.ts';
 import { batchCalls } from '../src/evm/smart-account.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
-import { balanceAtTime, compareTokens, couldNotLook, differsIn, heldToBalance, type Compared } from './userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), BLOCKS = Number(arg('blocks', '100')), FOLLOW = Number(arg('follow', '0')), MAX = Number(arg('max', '40'));
@@ -59,9 +59,19 @@ interface Row {
   differs: string[];
   /** Why the batch isn't judged though it was previewed (a try-mode batch, a reverted transaction). */
   unjudged?: string;
+  /**
+   * Its block shares its parent's second, so the node ran the preview a second late: what that run differed in from
+   * the receipt, and whether the batch could then be previewed at the block's own time (which is the run judged).
+   */
+  late?: { differed: string[]; ownTime: boolean };
+  /** What the mined transaction, run where the preview ran, has as the preview and not as its receipt (not judged). */
+  control?: { agrees: string[] };
   warnings: string[];
 }
 const rows: Row[] = [], skipped: Record<string, number> = {};
+type At = NonNullable<SimulationRequest['at']>;
+/** Why a difference isn't judged where the mined transaction, run where the preview ran, has it too (controlAgrees). */
+const REPLAYED = "the mined transaction, run where the preview ran, comes out as the preview: the replay's state or time isn't what it met";
 const skip = (why: string) => { skipped[why] = (skipped[why] ?? 0) + 1; process.stdout.write('s'); };
 
 const TOKEN_LIKE = new Map<string, Promise<boolean>>();
@@ -120,8 +130,7 @@ async function replay(hash: string): Promise<void> {
   if (receipts.slice(0, receipts.indexOf(own)).some(r => r.to?.toLowerCase() === account || r.from.toLowerCase() === account)) return skip('the account was used earlier in the same block');
   // Reads on the parent block, and the block itself for its header.
   const atParent = { has: (c: number) => c === CHAIN, call: (c: number, m: string, ps: unknown[]) => m === 'eth_getBlockByNumber' && ps[0] === 'latest' ? rpc.call(c, m, [hex(number), ps[1]]) : rpc.call(c, m, ps.map(x => x === 'latest' ? parent : x)) };
-  // Every simulation where the transaction ran, a priced one at the price it paid.
-  const at = { ...where.at, before: where.before };
+  // Every simulation where the transaction ran (`at`), a priced one at the price it paid.
   // And with the coin a relayer's transaction carried to the account, which its calls then spend: a request doesn't
   // say that (three executions through UniversalGaslessDelegate, on Arbitrum One and Sepolia, were previewed as
   // sending coin the account didn't have).
@@ -131,40 +140,79 @@ async function replay(hash: string): Promise<void> {
   // Each call on the gas limit the transaction had for them all: a call that names none gets what the node has left,
   // and on BNB Chain's node an equal share of it with every other call of the simulated block that names none (a
   // batch's second call there ran out on 140,352 gas).
-  const placed = (q: SimulationRequest): SimulationRequest => ({ ...q, at: q.at ?? at, ...(q.gasPrice !== undefined && { gasPrice: where.gasPrice }),
+  const placed = (at: At) => (q: SimulationRequest): SimulationRequest => ({ ...q, at: q.at ?? at, ...(q.gasPrice !== undefined && { gasPrice: where.gasPrice }),
     ...(q.from.toLowerCase() === account && { gas: q.gas ?? BigInt(tx.gas) }),
     ...(funded && { stateOverrides: { ...q.stateOverrides, [account]: { ...q.stateOverrides?.[account], balance: funded } } }) });
-  const simulator = { simulate: (q: SimulationRequest) => base.simulator!.simulate(placed(q)), simulateBatch: (qs: SimulationRequest[]) => base.simulator!.simulateBatch!(qs.map(placed)) };
   const request = { method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: hex(CHAIN), from: account, atomicRequired: !batch.tryMode,
     // (A call to the zero address is one to the account itself, at an ERC-7821 account. In a batch of Calibur's own
     // form it is asked as mined: the preview reads it as the account's where the account runs Calibur, and that is
     // what is checked. In another form it is asked as the call to the account it was: whether that account's code
     // takes the zero address so isn't known to the preview, which says so.)
     calls: batch.calls.map(c => ({ to: /^0x0{40}$/.test(c.target) && c.data.length >= 10 && !batch.standard.startsWith('Calibur') ? account : c.target, data: c.data, value: hex(c.value) })) }] };
-  let p: Preview;
-  try { p = await previewRequest(request as never, { chainId: CHAIN, account, now: where.when.time * 1000 }, { ...base, rpc: atParent, simulator }); } catch (e) { return skip(`error: ${(e as Error).message.slice(0, 80)}`); }
-  if (DUMP) writeFileSync(DUMP, JSON.stringify(p, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 1));
-  // The batch's own simulation, or its one call's.
-  const sim = p.simulation ?? p.calls?.[0]?.simulation;
-  const preview: Row['preview'] = sim?.status === 'success' ? 'success' : sim?.status === 'reverted' ? 'fails' : 'not simulated';
-  const how = preview === 'fails' ? sim!.revertReason ?? 'reverted' : preview === 'not simulated' ? sim?.error ?? p.warnings.find(w => /simulation/.test(w.code))?.message.slice(0, 160) ?? 'no simulation' : undefined;
+  const previewAt = (at: At): Promise<Preview> => {
+    const simulator = { simulate: (q: SimulationRequest) => base.simulator!.simulate(placed(at)(q)), simulateBatch: (qs: SimulationRequest[]) => base.simulator!.simulateBatch!(qs.map(placed(at))) };
+    return previewRequest(request as never, { chainId: CHAIN, account, now: where.when.time * 1000 }, { ...base, rpc: atParent, simulator });
+  };
   const actual: Row['actual'] = where.receipt.status;
-  // A transaction that went through and logged nothing, of calls previewed as moving tokens, ran none of them: the
-  // account's code has no such function and takes any call (UniversalGaslessDelegate's fallback does), or swallows
-  // what fails. Not the preview's to match: a wallet asked to send calls to such an account doesn't send them so.
-  const ranNothing = actual === 'success' && !own.logs.length && (p.assetChanges ?? []).some(c => c.asset !== 'native' && c.basis !== 'requested');
   // An authorization in the transaction for another account sets code there before the calls run, which they can
   // rely on (a batch on Ethereum, 2026-11-23, called into an account its own transaction delegated: without it both
   // calls fail). A wallet_sendCalls request holds no authorization for another account: not the preview's to match.
   const foreign = await othersDelegated(tx.authorizationList, account);
-  const unjudged = actual === 'reverted' ? 'the transaction reverted (on its signature or its gas, perhaps: a request has neither)' : batch.tryMode ? 'a batch in "try" mode: its calls may fail one by one'
-    : ranNothing ? "the transaction logged nothing: the account's code ran none of its calls"
-    : foreign ? `the transaction also delegated ${foreign === 1 ? 'another account' : `${foreign} other accounts`} (EIP-7702), which a request for its calls doesn't hold` : undefined;
-  const differs: string[] = [];
-  if (!unjudged && preview === 'fails') differs.push('outcome');
-  const tokens: Row['tokens'] = actual === 'success' && preview === 'success' && !batch.tryMode && !ranNothing ? await compareTokens(own.logs, account, p.assetChanges ?? [], tokenLike) : [];
-  await heldToBalance(tokens, account, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, account, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${account.slice(2).padStart(64, '0')}` }, hex(number)])))));
-  if (tokens.some(differsIn)) differs.push('tokens');
+  /** A preview against the receipt: its outcome and the account's token movements. */
+  const judge = async (p: Preview) => {
+    // The batch's own simulation, or its one call's.
+    const sim = p.simulation ?? p.calls?.[0]?.simulation;
+    const preview: Row['preview'] = sim?.status === 'success' ? 'success' : sim?.status === 'reverted' ? 'fails' : 'not simulated';
+    const how = preview === 'fails' ? sim!.revertReason ?? 'reverted' : preview === 'not simulated' ? sim?.error ?? p.warnings.find(w => /simulation/.test(w.code))?.message.slice(0, 160) ?? 'no simulation' : undefined;
+    // A transaction that went through and logged nothing, of calls previewed as moving tokens, ran none of them: the
+    // account's code has no such function and takes any call (UniversalGaslessDelegate's fallback does), or swallows
+    // what fails. Not the preview's to match: a wallet asked to send calls to such an account doesn't send them so.
+    const ranNothing = actual === 'success' && !own.logs.length && (p.assetChanges ?? []).some(c => c.asset !== 'native' && c.basis !== 'requested');
+    const unjudged = actual === 'reverted' ? 'the transaction reverted (on its signature or its gas, perhaps: a request has neither)' : batch.tryMode ? 'a batch in "try" mode: its calls may fail one by one'
+      : ranNothing ? "the transaction logged nothing: the account's code ran none of its calls"
+      : foreign ? `the transaction also delegated ${foreign === 1 ? 'another account' : `${foreign} other accounts`} (EIP-7702), which a request for its calls doesn't hold` : undefined;
+    const differs: string[] = [];
+    if (!unjudged && preview === 'fails') differs.push('outcome');
+    const tokens: Row['tokens'] = actual === 'success' && preview === 'success' && !batch.tryMode && !ranNothing ? await compareTokens(own.logs, account, p.assetChanges ?? [], tokenLike) : [];
+    await heldToBalance(tokens, account, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, account, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${account.slice(2).padStart(64, '0')}` }, hex(number)])))));
+    if (tokens.some(differsIn)) differs.push('tokens');
+    return { p, preview, how, unjudged, differs, tokens };
+  };
+  let at: At = { ...where.at, before: where.before };
+  let first: Preview;
+  try { first = await previewAt(at); } catch (e) { return skip(`error: ${(e as Error).message.slice(0, 80)}`); }
+  let judged = await judge(first), late: Row['late'], control: Row['control'];
+  // A block in its parent's second (BNB Chain makes two or three a second): its node takes no block at its parent's
+  // time, so the preview ran a second late, where what reads the time comes out otherwise (a reward that accrues by
+  // the second: two claims on 2026-12-01 were previewed 0.14% over their receipts and failed the scheduled run; a
+  // pool that writes once a second; a deadline of that second). Where such a run isn't what the receipt says, the
+  // batch is previewed again at the block's own time, on the second's earlier blocks' transactions and its own
+  // block's as one block (src/replay.ts, sameSecond), and that preview is the one judged where the node ran it
+  // (both claims then had their receipts' amounts to the unit).
+  if (where.shifted && judged.differs.length) {
+    const second = await where.sameSecond?.().catch(() => undefined);
+    const own: At | undefined = second && { ...second.at, before: second.before };
+    const again = own && await previewAt(own).then(judge).catch(() => undefined);
+    late = { differed: judged.differs, ownTime: !!again && again.preview !== 'not simulated' };
+    if (late.ownTime) { judged = again!; at = own!; }
+  }
+  // And where a preview still isn't what the receipt says, the mined transaction itself is run where the preview
+  // ran. If it comes out as the preview (a call failing there too; the preview's amount of each token that differs),
+  // the state or the time the replay ran on isn't what the transaction met, and the preview said what the batch
+  // does there: reported, not judged (userop-tokens.ts, controlAgrees).
+  if (judged.differs.length) {
+    const mined = await requestOf(CHAIN, tx, parent, base).then(q => base.simulator!.simulate({ ...q, at })).catch(() => null);
+    const agrees = !mined ? [] : [
+      ...(judged.differs.includes('outcome') && mined.status === 'reverted' ? ['outcome'] : []),
+      ...(judged.differs.includes('tokens') && mined.status === 'success' && mined.logs && await controlAgrees(judged.tokens, mined.logs, account, tokenLike) ? ['tokens'] : []),
+    ];
+    if (agrees.length) {
+      control = { agrees };
+      judged = { ...judged, differs: judged.differs.filter(d => !agrees.includes(d)), unjudged: judged.unjudged ?? (agrees.includes('outcome') ? REPLAYED : undefined), tokens: agrees.includes('tokens') ? judged.tokens.map(t => (differsIn(t) ? { ...t, unjudged: REPLAYED } : t)) : judged.tokens };
+    }
+  }
+  const { p, preview, how, unjudged, differs, tokens } = judged;
+  if (DUMP) writeFileSync(DUMP, JSON.stringify(p, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 1));
   // Its native coin across the block, with the fee it paid where it sent the transaction itself: reported.
   let native: Row['native'];
   if (actual === 'success' && preview === 'success' && !batch.tryMode && !others.some(r => r.to?.toLowerCase() === account || r.from.toLowerCase() === account)) {
@@ -175,7 +223,7 @@ async function replay(hash: string): Promise<void> {
       native = { actual: (b1 - b0 + fee - carried).toString(), simulated: simulated.toString() };
     } catch { /* a balance the node no longer has */ }
   }
-  rows.push({ hash, block: number, account, delegate, format: batch.standard, calls: batch.calls.length, sentBy: self ? 'the account' : 'a relayer', actual, preview, ...(how && { how }), tokens, ...(native && { native }), differs, ...(unjudged && { unjudged }),
+  rows.push({ hash, block: number, account, delegate, format: batch.standard, calls: batch.calls.length, sentBy: self ? 'the account' : 'a relayer', actual, preview, ...(how && { how }), tokens, ...(native && { native }), differs, ...(unjudged && { unjudged }), ...(late && { late }), ...(control && { control }),
     warnings: p.warnings.filter(w => w.severity !== 'info').map(w => w.code) });
   process.stdout.write(differs.length ? 'X' : preview === 'not simulated' ? '?' : '.');
 }
@@ -218,8 +266,9 @@ const lines = [
   `  tokens: ${rows.filter(r => r.tokens.length && !r.tokens.some(t => t.unjudged) && !r.differs.includes('tokens')).length} of ${rows.filter(r => r.tokens.length && !r.tokens.some(t => t.unjudged)).length} that moved the account's tokens move the receipt's amounts${rows.some(r => r.tokens.some(t => t.balance !== undefined)) ? ` (${rows.filter(r => r.tokens.some(t => t.balance !== undefined)).length} of them by the account's balance, where a token's logs carry its interest)` : ''}`,
   ...(rows.some(r => r.tokens.some(t => t.unjudged)) ? [`  tokens not judged: in ${rows.filter(r => r.tokens.some(t => t.unjudged)).length}, a token whose logs say another amount than the preview and whose balance can't say (${[...new Set(rows.flatMap(r => r.tokens.map(t => t.unjudged).filter(Boolean)))].join('; ')})`] : []),
   `  native coin (reported, not judged): ${nativeOf.filter(r => r.native!.actual === r.native!.simulated).length} of ${nativeOf.length} with the account's balance change across the block`,
-  ...(rows.some(r => r.unjudged) ? [`  not judged: ${rows.filter(r => r.actual === 'reverted').length} whose transaction reverted (the preview: ${rows.filter(r => r.actual === 'reverted' && r.preview === 'fails').length} with a call expected to fail), ${rows.filter(r => r.actual !== 'reverted' && /try/.test(r.unjudged ?? '')).length} in "try" mode, ${rows.filter(r => /logged nothing/.test(r.unjudged ?? '')).length} that logged nothing (the account's code ran none of its calls), ${rows.filter(r => /also delegated/.test(r.unjudged ?? '')).length} whose transaction also delegated another account`] : []),
-  ...(rows.some(r => r.preview === 'not simulated') ? [`  not simulated: ${rows.filter(r => r.preview === 'not simulated').length}`] : []),
+  ...(rows.some(r => r.unjudged) ? [`  not judged: ${rows.filter(r => r.actual === 'reverted').length} whose transaction reverted (the preview: ${rows.filter(r => r.actual === 'reverted' && r.preview === 'fails').length} with a call expected to fail), ${rows.filter(r => r.actual !== 'reverted' && /try/.test(r.unjudged ?? '')).length} in "try" mode, ${rows.filter(r => /logged nothing/.test(r.unjudged ?? '')).length} that logged nothing (the account's code ran none of its calls), ${rows.filter(r => /also delegated/.test(r.unjudged ?? '')).length} whose transaction also delegated another account, ${rows.filter(r => r.unjudged === REPLAYED).length} whose mined transaction fails where the preview ran too (below)`] : []),
+  ...(rows.some(r => r.preview === 'not simulated') ? [`  not simulated: ${rows.filter(r => r.preview === 'not simulated').length} (${tally(rows.filter(r => r.preview === 'not simulated').map(r => r.how ?? 'no reason given'))})`] : []),
+  ...replayLines(rows),
   `  ${rows.filter(r => r.calls > 1).length} of several calls, ${rows.filter(r => r.calls === 1).length} of one; ${rows.filter(r => r.sentBy === 'the account').length} sent by the account, ${rows.filter(r => r.sentBy === 'a relayer').length} by a relayer; ${delegates.length} kind${delegates.length === 1 ? '' : 's'} of account code`,
   ...Object.entries(skipped).map(([why, n]) => `  skipped: ${n} ${why}`),
   ...(blind ? [`  NOT LOOKED AT: ${blind}`] : []),

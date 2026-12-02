@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAtTime, compareTokens, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, stateGone, movedAlike, standInsEffect, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -260,4 +260,42 @@ test('A preview that differs as the mined operation does under its stand-ins: th
   assert.equal(standInsEffect(diffs, moved(-1000n), moved(-1003n), { plain: moved(-990n) }), 'untold');
   // A token it doesn't move at all in a run counts as none.
   assert.equal(standInsEffect([{ token: TOKEN, actual: '0', simulated: '5' }], new Map(), moved(5n), { plain: new Map(), under: new Map() }), 'earlier');
+});
+
+test('A preview that differs from its receipt as the mined transaction does, run where the preview ran, is the replay’s doing: reported, not judged', async () => {
+  // BNB Chain, 2026-12-01: a Safe's swap of 30 USDT was previewed as bringing 303.6635 of a token a second after
+  // its block and 304.0808 at the block's own time, where its receipt has 303.6544. The mined transaction itself,
+  // run the same two ways, brought the same two amounts: transactions before it, run again, hadn't left the pool
+  // as the swap found it. The preview said what the SafeTx does on the state it was given.
+  const TOKEN = '0x5bfdaa3f7c28b9994b56135403bf1acea02595b0', receipt = 303654386029155426069n, previewed = 304080844267877831419n;
+  const tokens: Compared[] = [{ token: USDT, actual: '-30000000000000000000', simulated: '-30000000000000000000' }, { token: TOKEN, actual: receipt.toString(), simulated: previewed.toString() }];
+  const mined = (got: bigint): Log[] => [transfer(USDT, SAFE, OTHER, 30_000_000_000_000_000_000n), transfer(TOKEN, OTHER, SAFE, got)];
+  assert.equal(await controlAgrees(tokens, mined(previewed), SAFE, isToken), true);
+  // Within a share token's rounding of the preview's is the preview's; the receipt's amount, or any other, is not:
+  // then the mined transaction ran as it did on the chain and the preview is what differs.
+  assert.equal(await controlAgrees(tokens, mined(previewed + 2n), SAFE, isToken), true);
+  assert.equal(await controlAgrees(tokens, mined(receipt), SAFE, isToken), false);
+  assert.equal(await controlAgrees(tokens, mined(previewed + 3n), SAFE, isToken), false);
+  // Every token that differs has to be the mined run's, and a token it didn't move isn't.
+  const two: Compared[] = [...tokens, { token: WETH, actual: '5', simulated: '9' }];
+  assert.equal(await controlAgrees(two, mined(previewed), SAFE, isToken), false);
+  assert.equal(await controlAgrees(two, [...mined(previewed), transfer(WETH, OTHER, SAFE, 9n)], SAFE, isToken), true);
+  // Nothing differing is nothing for the mined run to explain; a token already put down to something else
+  // (its balance, state the node no longer has) isn't asked of it; another account's is counted as that account's.
+  assert.equal(await controlAgrees([tokens[0]], mined(previewed), SAFE, isToken), false);
+  assert.equal(await controlAgrees([tokens[0], { ...tokens[1], unjudged: 'its state is gone' }], mined(receipt), SAFE, isToken), false);
+  assert.equal(await controlAgrees([{ ...tokens[1], account: SAFE }], mined(previewed), ACCOUNT, isToken), true);
+  assert.equal(await controlAgrees([{ ...tokens[1], account: SAFE }], [transfer(TOKEN, OTHER, ACCOUNT, previewed)], ACCOUNT, isToken), false);
+
+  // The summary says which run was judged and what wasn't: previews a second after their block that were then made
+  // at the block's own time, and each transaction whose own replay has the preview's difference.
+  const H1 = `0x${'11'.repeat(32)}`, H2 = `0x${'22'.repeat(32)}`, H3 = `0x${'33'.repeat(32)}`;
+  assert.deepEqual(replayLines([{ hash: H1 }]), []);
+  const lines = replayLines([{ hash: H1, late: { differed: ['tokens'], ownTime: true } }, { hash: H2, late: { differed: ['tokens'], ownTime: false }, control: { agrees: ['tokens'] } }, { hash: H3, control: { agrees: ['outcome', 'native'] } }]);
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /previewed a second after their block .* not as the receipt so: 2, of which previewed again at the block's own time, on its second's earlier blocks, and judged on that: 1$/);
+  assert.match(lines[1], /^  not judged: 2 whose mined transaction, run where the preview ran, comes out as the preview and not as its receipt/);
+  assert.deepEqual(lines.slice(2), [`    ${H2}: tokens`, `    ${H3}: outcome and native`]);
+  assert.equal(tally(['a read failed', 'no simulation', 'a read failed']), '2 "a read failed", 1 "no simulation"');
+  assert.equal(tally([]), '');
 });

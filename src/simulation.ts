@@ -152,6 +152,11 @@ export function hadRoom(earlier: SimulationRequest[], fitted: SimulationRequest[
 /** The gas an earlier call is given over its own limit where the calls' stand-ins made it fail (roomForStandIns). */
 const STAND_IN_ROOM = 100_000n;
 /** FailedOp(uint256,string), and "AA95 out of gas" as its reason's bytes: an EntryPoint's own check of the gas left for an operation (ranShort). */
+/**
+ * A node's refusal of a simulation for the gas it would take, in each client's words: geth's and its forks'
+ * ("intrinsic gas too low", "gas required exceeds allowance", "out of gas") and bor's ("block gas limit reached").
+ */
+export const OVER_ALLOWANCE = /intrinsic gas too low|gas limit reached|out of gas|gas required exceeds/i;
 /** Where the allowance probe's code is put for its one call (RpcSimulator.allowance), and the code: JUMPDEST, PUSH1 0, JUMP. */
 const ALLOWANCE_PROBE = '0x00000000000000000000000000000000a110a11c', ENDLESS = '0x5b600056';
 const FAILED_OP = '0x220266b6', AA95 = Array.from('AA95 out of gas', ch => ch.charCodeAt(0).toString(16)).join('');
@@ -401,7 +406,10 @@ export class RpcSimulator implements Simulator {
     const kept = all && await reqs[0].at!.related?.().catch(() => undefined);
     if (!all || !kept || kept.length >= all.length) return undefined;
     const part = kept.map(i => all[i]);
-    const ran = await this.simulateAt(reqs.map(r => (r.at ? { ...r, at: { ...r.at, before: part, related: undefined, beforeUsed: undefined } } : r)), undefined, retried).catch(() => null);
+    // (What each of those used, for a node that adds up their gas limits: fitGas.)
+    const used = reqs[0].at!.beforeUsed;
+    const beforeUsed = used && (async () => { const each = await used(); return each && kept.map(i => each[i]); });
+    const ran = await this.simulateAt(reqs.map(r => (r.at ? { ...r, at: { ...r.at, before: part, related: undefined, beforeUsed } } : r)), undefined, retried).catch(() => null);
     return ran?.map(r => ({ ...r, earlierLeftOut: all.length - kept.length }));
   }
 
@@ -495,10 +503,21 @@ export class RpcSimulator implements Simulator {
     // every time: a batch of 32 calls there was "could not be simulated", after eight seconds of asking again.
     // Such a batch is run by the local EVM, where one is set up for the chain.
     if (PACKED_READS.has(chainId) && !before.length && calls.length > CALL_CAP && this.fork?.covers(chainId)) return this.withoutSimulateV1(url, chainId, reqs);
-    const body = await this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...calls], ...(blockOverrides && { blockOverrides }), ...(stateOverrides && { stateOverrides }) }], traceTransfers: true, validation: false }, this.at(chainId, reqs).tag]) as { result?: { calls: RawCallResult[]; number?: string }[]; error?: { code?: number; message: string } };
+    // (A block asked for on more gas than its own limit, sameSecond: the node's "limit reached" is then about that.)
+    const asked = reqs[0]?.at?.header, raised = asked?.nodeGasLimit !== undefined && asked.ownGasLimit !== undefined && asked.nodeGasLimit > asked.ownGasLimit;
+    const body = await this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...calls], ...(blockOverrides && { blockOverrides }), ...(stateOverrides && { stateOverrides }) }], traceTransfers: true, validation: false }, this.at(chainId, reqs).tag], raised) as { result?: { calls: RawCallResult[]; number?: string }[]; error?: { code?: number; message: string } };
     if (body.error?.code === -32601 || /method not found|does not exist|not supported/i.test(body.error?.message ?? '')) {
       this.noSimulate.add(chainId);
       return this.withoutSimulateV1(url, chainId, reqs);
+    }
+    // A node that won't run a block on a gas limit above its own blocks' (BNB Chain's public node, measured
+    // 2026-12-01: a block of one plain transfer runs on 80 million, its blocks' limit, and on 100 million or more is
+    // "Client adjustable limit reached", error -38026). A block given more (a second's blocks merged into one:
+    // replay.ts, sameSecond) is run on the one block's limit instead, its transactions on less gas each where their
+    // limits pass it (fitGas, below), and after fewer of them where that doesn't fit either (afterRelated).
+    if (body.error && raised && /adjustable limit reached/i.test(body.error.message ?? '')) {
+      const onOwn = (r: SimulationRequest): SimulationRequest => (r.at ? { ...r, at: { ...r.at, header: { ...r.at.header, gasLimit: asked!.ownGasLimit!, nodeGasLimit: undefined, ownGasLimit: undefined } } } : r);
+      return this.simulateAt(reqs.map(onOwn), fitted, retried);
     }
     // A node that won't build a call with blob hashes (see buildable): asked again without them, from now on.
     if (/not buildable/i.test(body.error?.message ?? '') && !this.noBlobCalls.has(chainId) && [...reqs, ...(this.replay?.(chainId)?.before ?? reqs[0]?.at?.before ?? [])].some(r => r.blobVersionedHashes?.length)) {
@@ -537,9 +556,19 @@ export class RpcSimulator implements Simulator {
       const earlier = this.replay?.(chainId)?.before ?? reqs[0]?.at?.before ?? [], limit = reqs[0]?.at?.header.gasLimit;
       const fit = !fitted && limit !== undefined ? fitGas(earlier, await reqs[0].at?.beforeUsed?.(), limit - reqs.reduce((sum, r) => sum + (r.gas ?? 0n), 0n)) : undefined;
       if (fit) return this.simulateAt(reqs, fit);
+      // More than fits on less gas each (two or three blocks' transactions as one block, sameSecond): after those of
+      // them that bear on the calls, which the result says.
+      const ran = !fitted ? await this.afterRelated(reqs, retried) : undefined;
+      if (ran) return ran;
       throw new Error(`the chain's node won't run the ${before.length} transactions before this one in its block: it adds up their gas limits, which pass the block's, where the chain counts the gas they used (${body.error!.message}); a node that counts as the chain does can`);
     }
-    if (fitted && !body.error && !hadRoom(this.replay?.(chainId)?.before ?? reqs[0]?.at?.before ?? [], fitted, body.result?.[0]?.calls)) throw new Error(`the chain's node won't run the ${before.length} transactions before this one in its block on their own gas limits (it adds them up, and they pass the block's), and on less gas one of them may have run short`);
+    if (fitted && !body.error && !hadRoom(this.replay?.(chainId)?.before ?? reqs[0]?.at?.before ?? [], fitted, body.result?.[0]?.calls)) {
+      // Fewer of them have more room each: after those that bear on the calls (two merged blocks of 245 and of 166
+      // transactions on BNB Chain, 2026-12-01, each had one that may have run short on its share of 80 million).
+      const ran = await this.afterRelated(reqs, retried);
+      if (ran) return ran;
+      throw new Error(`the chain's node won't run the ${before.length} transactions before this one in its block on their own gas limits (it adds them up, and they pass the block's), and on less gas one of them may have run short`);
+    }
     const results = body.result?.[0]?.calls?.slice(before.length);
     const source = `eth_simulateV1 @ chain ${chainId}`;
     // Errors that are the answer for a single transaction: the network would reject it the same way. Not when calls
@@ -548,7 +577,7 @@ export class RpcSimulator implements Simulator {
     // million gas, more than its public node allows one simulation).
     const rejected = body.error?.message && reqs.length === 1 && !before.length ? rejection(body.error.message, reqs[0]) : null;
     if (rejected) return [{ status: 'reverted', source, revertReason: rejected, transfers: [], limited: true, refused: true }];
-    if (body.error && before.length && /intrinsic gas too low|gas limit reached|out of gas|gas required exceeds/i.test(body.error.message ?? '')) {
+    if (body.error && before.length && OVER_ALLOWANCE.test(body.error.message ?? '')) {
       // The node allows one simulation so much gas, and the block's earlier transactions used more: run again after
       // those of them that bear on the calls, and the latest of the rest (BlockAt.related), which the result says.
       const ran = !fitted ? await this.afterRelated(reqs, retried) : undefined;
@@ -560,7 +589,7 @@ export class RpcSimulator implements Simulator {
     // (an invalid opcode takes all the gas: Tether's USDT on a transfer of more than is held), and a batch of two USDT
     // transfers from an account without the USDT was "could not be simulated", as information, where its first call
     // fails. Asked again with a limit for each call that names none (withSharedGas).
-    if (body.error && !before.length && !shared && reqs.length > 1 && reqs.some(r => r.gas === undefined) && /intrinsic gas too low|gas limit reached|out of gas|gas required exceeds/i.test(body.error.message ?? '')) {
+    if (body.error && !before.length && !shared && reqs.length > 1 && reqs.some(r => r.gas === undefined) && OVER_ALLOWANCE.test(body.error.message ?? '')) {
       const ran = await this.withSharedGas(reqs, url, chainId).catch(() => undefined);
       if (ran) return ran;
     }
@@ -665,7 +694,12 @@ export class RpcSimulator implements Simulator {
    * three times: Ethereum's public node answered so for the parent of the block it had just served, and three
    * replays at their block's pre-state failed (2026-11-15). (A block that isn't there still fails, 3.5 seconds on.)
    */
-  private async post(url: string, method: string, params: unknown[]): Promise<{ result?: unknown; error?: { code?: number; message?: string; data?: Hex } }> {
+  /**
+   * `limitIsAnswer`: "Client adjustable limit reached" is the node's answer to this request, not its quota (which
+   * PublicNode words the same and which is asked again): a block asked for on more gas than the node's own blocks
+   * have (simulateAt).
+   */
+  private async post(url: string, method: string, params: unknown[], limitIsAnswer = false): Promise<{ result?: unknown; error?: { code?: number; message?: string; data?: Hex } }> {
     for (let attempt = 0; ; attempt++) {
       const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(20_000), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
       const retry = () => attempt < 4 && new Promise(r => setTimeout(r, 500 * 2 ** attempt)).then(() => true);
@@ -676,14 +710,14 @@ export class RpcSimulator implements Simulator {
         throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${why}` : ''}`);
       }
       const body = await res.json() as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } };
-      if (body.error && (body.error.code === -32005 || body.error.code === 429 || /rate limit|too many requests|adjustable limit/i.test(body.error.message ?? '')) && await retry()) continue;
+      if (body.error && (body.error.code === -32005 || body.error.code === 429 || (limitIsAnswer ? /rate limit|too many requests/i : RATE_LIMITED).test(body.error.message ?? '')) && await retry()) continue;
       if (body.error && /block not found|header not found|unknown block/i.test(body.error.message ?? '') && attempt < 3 && await retry()) continue;
       // An OP Stack block's transactions count against its DA footprint (Jovian), and a simulated block's calls do
       // too: a replay in a block that filled it can't fit the reads after its transaction ("transaction DA footprint
       // exceeds available block DA footprint", OP Mainnet, 2026-11-16). Asked again with room for them (daRoom).
       if (method === 'eth_simulateV1' && body.error && DA_FULL.test(body.error.message ?? '')) {
         const roomy = await this.daRoom(url, params);
-        if (roomy) return this.post(url, method, roomy);
+        if (roomy) return this.post(url, method, roomy, limitIsAnswer);
       }
       return body;
     }

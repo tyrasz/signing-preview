@@ -210,6 +210,49 @@ export const stateGone = (e: unknown): boolean => /missing trie node|header not 
 /** Whether a compared token is a difference: its amounts apart, and neither its balance nor a reason not to judge it says otherwise. */
 export const differsIn = (t: Compared & { balance?: string; unjudged?: string }): boolean => offBy(t) && t.balance === undefined && !t.unjudged;
 
+/** Reasons, each with how many times it was given, the most given first: `2 "a", 1 "b"`. */
+export function tally(reasons: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const r of reasons) counts.set(r, (counts.get(r) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${n} "${r}"`).join(', ');
+}
+
+/**
+ * The summary's lines on previews the node ran a second after their block (a block in its parent's second, which
+ * BNB Chain's node takes no block at) and on those the replay itself couldn't place:
+ *   - `late`: how many came out otherwise than their receipts a second late, and how many of those were then
+ *     previewed at the block's own time (the run judged);
+ *   - `control`: each whose mined transaction, run where the preview ran, comes out as the preview and not as its
+ *     receipt (controlAgrees), which is reported and not judged.
+ */
+export function replayLines(rows: readonly { hash: string; late?: { differed: string[]; ownTime: boolean }; control?: { agrees: string[] } }[]): string[] {
+  const late = rows.filter(r => r.late), placed = rows.filter(r => r.control);
+  return [
+    ...(late.length ? [`  previewed a second after their block (it shares its parent's second, a time the node takes no block at) and not as the receipt so: ${late.length}, of which previewed again at the block's own time, on its second's earlier blocks, and judged on that: ${late.filter(r => r.late!.ownTime).length}`] : []),
+    ...(placed.length ? [`  not judged: ${placed.length} whose mined transaction, run where the preview ran, comes out as the preview and not as its receipt (the state or the time the replay ran on isn't what the transaction met):`, ...placed.map(r => `    ${r.hash}: ${r.control!.agrees.join(' and ')}`)] : []),
+  ];
+}
+
+/**
+ * Whether the mined transaction itself, run where a preview ran (`logs`: what that run logged), moves the preview's
+ * amount of every token the preview has otherwise than the receipt, counted as the receipt's are (movedBy). Then
+ * what differs is the replay: the state or the time it ran on isn't what the transaction met on the chain (its
+ * block's earlier transactions came out otherwise when run again, or the node ran the block a second late), and
+ * the preview said what the transaction does there. On BNB Chain, 2026-12-01, a Safe's swap was previewed 0.003%
+ * over its receipt a second late and 0.14% over at the block's own time; the mined transaction came out the same
+ * as the preview both times.
+ */
+export async function controlAgrees(tokens: readonly (Compared & { balance?: string; unjudged?: string })[], logs: readonly Log[], account: string, isToken: (address: string) => Promise<boolean>): Promise<boolean> {
+  const off = tokens.filter(differsIn), moved = new Map<string, Map<string, bigint>>();
+  for (const t of off) {
+    const who = (t.account ?? account).toLowerCase();
+    if (!moved.has(who)) moved.set(who, await movedBy(logs, who, isToken));
+    const d = (moved.get(who)!.get(t.token.toLowerCase()) ?? 0n) - BigInt(t.simulated);
+    if ((d < 0n ? -d : d) > 2n) return false;
+  }
+  return off.length > 0;
+}
+
 /**
  * Why a run could not look, which is not a pass: the node answered for fewer of the blocks asked of it than it
  * failed (ten or more of them), or what failed (a read or a preview that erred, a block's receipts, state the node

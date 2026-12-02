@@ -23,11 +23,11 @@ import { decodeFunctionData, encodeFunctionData, hashMessage, parseAbi, recoverA
 import { previewRequest } from '../src/preview.ts';
 import { liveDependencies } from '../src/server.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
-import { replayContext, ReplayError } from '../src/replay.ts';
+import { replayContext, ReplayError, requestOf } from '../src/replay.ts';
 import { readConfig, SAFE_SINGLETONS } from '../src/safe-sim.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
 import type { Preview, SimulationRequest, SimulationResult } from '../src/types.ts';
-import { balanceAtTime, compareTokens, couldNotLook, differsIn, heldToBalance, type Compared } from './userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), BLOCKS = Number(arg('blocks', '100')), FOLLOW = Number(arg('follow', '0')), MAX = Number(arg('max', '40'));
@@ -92,9 +92,21 @@ interface Row {
   gas?: { actual: string; simulated: string };
   config: { actual: string[]; warned: string[] };
   differs: string[];
+  /**
+   * Its block shares its parent's second, so the node ran the preview a second late: what that run differed in from
+   * the receipt, and whether the SafeTx could then be previewed at the block's own time (which is the run judged).
+   */
+  late?: { differed: string[]; ownTime: boolean };
+  /** What the mined transaction, run where the preview ran, has as the preview and not as its receipt (not judged). */
+  control?: { agrees: string[] };
   warnings: string[];
 }
 const rows: Row[] = [], skipped: Record<string, number> = {};
+type At = NonNullable<SimulationRequest['at']>;
+/** Why a difference isn't judged where the mined transaction, run where the preview ran, has it too (controlAgrees). */
+const REPLAYED = "the mined transaction, run where the preview ran, comes out as the preview: the replay's state or time isn't what it met";
+/** A row whose outcome isn't judged: the mined transaction, run where the preview ran, came out as the preview. */
+const replayedOutcome = (r: Row) => !!r.control?.agrees.includes('outcome');
 const skip = (why: string) => { skipped[why] = (skipped[why] ?? 0) + 1; process.stdout.write('s'); };
 
 const TOKEN_LIKE = new Map<string, Promise<boolean>>();
@@ -178,7 +190,6 @@ async function replay(hash: string): Promise<void> {
   // and lends them, which fails on the Safe's own balance) and on its gas limit, with room for the stand-ins' cost
   // (a call that names none gets what the node has left, and on BNB Chain's node an equal share of it with every
   // other call that names none: six previews there failed the Safe's own check of its gas, GS010).
-  const at = { ...where.at, before: where.before };
   const isExec = (q: SimulationRequest) => q.to?.toLowerCase() === safe && !!q.data?.startsWith(EXEC);
   // (Coin the SafeTx itself names is the preview's to find: a call that fails on the Safe's own balance runs again
   // with it sent along, src/safe-sim.ts. Only coin the signature doesn't name is put in here.)
@@ -187,54 +198,95 @@ async function replay(hash: string): Promise<void> {
   const carried = BigInt(tx.value);
   const held = carried === value && operation === 0 ? await call<string>('eth_getBalance', [safe, parent]).then(b => BigInt(b), () => undefined) : undefined;
   const sent = held !== undefined && held < value ? 0n : carried;
-  const placed = (q: SimulationRequest): SimulationRequest => ({ ...q, at: q.at ?? at, ...(q.gasPrice !== undefined && { gasPrice: where.gasPrice }),
+  const placed = (at: At) => (q: SimulationRequest): SimulationRequest => ({ ...q, at: q.at ?? at, ...(q.gasPrice !== undefined && { gasPrice: where.gasPrice }),
     ...(isExec(q) && { gas: q.gas ?? BigInt(tx.gas) + STAND_IN_ROOM, ...(sent > 0n && { value: sent, stateOverrides: { ...q.stateOverrides, [q.from.toLowerCase()]: { ...q.stateOverrides?.[q.from.toLowerCase()], balance: hex(sent * 2n + 10n ** 18n) } } }) }) });
-  const runs: SimulationResult[] = [];
-  const keep = (qs: SimulationRequest[], rs: (SimulationResult | null)[] | null) => { if (qs[0] && isExec(qs[0]) && rs?.[0]) runs.push(rs[0]); return rs; };
-  const simulator = {
-    simulate: (q: SimulationRequest) => base.simulator!.simulate(placed(q)),
-    simulateBatch: async (qs: SimulationRequest[]) => keep(qs, await base.simulator!.simulateBatch!(qs.map(placed))) as SimulationResult[] | null,
+  /** One preview of the SafeTx where the transaction ran, against the receipt; a string where it can't be judged. */
+  const attempt = async (at: At) => {
+    const runs: SimulationResult[] = [];
+    const keep = (qs: SimulationRequest[], rs: (SimulationResult | null)[] | null) => { if (qs[0] && isExec(qs[0]) && rs?.[0]) runs.push(rs[0]); return rs; };
+    const simulator = {
+      simulate: (q: SimulationRequest) => base.simulator!.simulate(placed(at)(q)),
+      simulateBatch: async (qs: SimulationRequest[]) => keep(qs, await base.simulator!.simulateBatch!(qs.map(placed(at)))) as SimulationResult[] | null,
+    };
+    let p: Preview;
+    try { p = await previewRequest({ method: 'eth_signTypedData_v4', params: [signer, JSON.stringify(typed)] }, { chainId: CHAIN, now: where.when.time * 1000 }, { ...base, rpc: atParent, simulator }); } catch (e) { return `error: ${(e as Error).message.slice(0, 80)}`; }
+    if (p.decoding.decoder !== 'safe_tx') return `previewed by ${p.decoding.decoder}`;
+    const fails = p.warnings.find(w => w.code === 'safe_tx_reverts');
+    const ranWhole = p.decoding.notes.some(n => n.startsWith('Simulated as the Safe runs it'));
+    const preview: Row['preview'] = fails ? 'fails' : ranWhole ? 'success' : 'not simulated';
+    const how = fails ? fails.message : ranWhole ? undefined : p.decoding.notes.find(n => /^Simulated|simulat/i.test(n))?.slice(0, 160) ?? 'no simulation';
+    const differs: string[] = [];
+    if (actual !== 'reverted' && preview !== 'not simulated' && (actual === 'success') !== (preview === 'success')) differs.push('outcome');
+    // The Safe's tokens, where both ran the call (the preview of a call that fails shows what it asks for).
+    const tokens: Row['tokens'] = actual === 'success' && preview === 'success' ? await compareTokens(own.logs, safe, p.assetChanges ?? [], tokenLike) : [];
+    const abs = (x: bigint) => (x < 0n ? -x : x);
+    // A token whose logs say another amount than the preview is held to the Safe's balance across the block (an
+    // aToken's logs carry its interest: scripts/userop-tokens.ts, heldToBalance).
+    await heldToBalance(tokens, safe, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, safe, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${safe.slice(2).padStart(64, '0')}` }, hex(number)])))));
+    if (tokens.some(differsIn)) differs.push('tokens');
+    // Its native coin: its balance across the block, where nothing else in the block touched the Safe (a Safe logs
+    // what it receives, and sends only by a transaction or a module's, which it logs too).
+    let native: Row['native'];
+    if (actual === 'success' && preview === 'success' && !touched) {
+      try {
+        const [b0, b1] = await Promise.all([parent, hex(number)].map(async b => BigInt(String(await call('eth_getBalance', [safe, b])))));
+        const simulated = (p.assetChanges ?? []).filter(c => c.asset === 'native' && c.raw && c.basis !== 'requested' && (c.account ?? safe).toLowerCase() === safe).reduce((sum, c) => sum + (c.direction === 'out' ? -1n : 1n) * BigInt(c.raw!), 0n);
+        native = { actual: (b1 - b0).toString(), simulated: simulated.toString() };
+        // A refund in the native coin is the gas the transaction used at its price: the stand-ins' gas isn't the
+        // signatures', so it is within the gas difference at that price (and 1%).
+        const run = runs.filter(r => r.status === 'success').at(-1);
+        const slack = gasPrice > 0n && /^0x0{40}$/.test(gasToken) ? abs(BigInt(run?.gasUsed ?? 0n) - where.receipt.gasUsed) * (gasPrice < where.gasPrice ? gasPrice : where.gasPrice) + abs(b1 - b0) / 100n : 0n;
+        if (abs(b1 - b0 - simulated) > slack) differs.push('native');
+      } catch { /* a balance the node no longer has */ }
+    }
+    const run = runs.filter(r => r.status === 'success').at(-1) ?? runs.at(-1);
+    const gas = run?.gasUsed !== undefined && actual !== 'reverted' && preview !== 'not simulated' ? { actual: where.receipt.gasUsed.toString(), simulated: BigInt(run.gasUsed).toString() } : undefined;
+    // What the transaction left changed in the Safe, which its events say (configChanged): each has to be warned of.
+    const changed = actual === 'success' ? configChanged(logged, before) : [];
+    const warned = [...new Set(p.warnings.map(w => CONFIG_WARNINGS[w.code]).filter(Boolean))];
+    if (preview === 'success' && changed.some(c => !warned.includes(c))) differs.push('configuration');
+    return { p, preview, how, differs, tokens, native, gas, changed, warned };
   };
-  let p: Preview;
-  try { p = await previewRequest({ method: 'eth_signTypedData_v4', params: [signer, JSON.stringify(typed)] }, { chainId: CHAIN, now: where.when.time * 1000 }, { ...base, rpc: atParent, simulator }); } catch (e) { return skip(`error: ${(e as Error).message.slice(0, 80)}`); }
-  if (DUMP) writeFileSync(DUMP, JSON.stringify(p, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 1));
-  if (p.decoding.decoder !== 'safe_tx') return skip(`previewed by ${p.decoding.decoder}`);
-  const fails = p.warnings.find(w => w.code === 'safe_tx_reverts');
-  const ranWhole = p.decoding.notes.some(n => n.startsWith('Simulated as the Safe runs it'));
-  const preview: Row['preview'] = fails ? 'fails' : ranWhole ? 'success' : 'not simulated';
-  const how = fails ? fails.message : ranWhole ? undefined : p.decoding.notes.find(n => /^Simulated|simulat/i.test(n))?.slice(0, 160) ?? 'no simulation';
-  const differs: string[] = [];
-  if (actual !== 'reverted' && preview !== 'not simulated' && (actual === 'success') !== (preview === 'success')) differs.push('outcome');
-  // The Safe's tokens, where both ran the call (the preview of a call that fails shows what it asks for).
-  const tokens: Row['tokens'] = actual === 'success' && preview === 'success' ? await compareTokens(own.logs, safe, p.assetChanges ?? [], tokenLike) : [];
-  const abs = (x: bigint) => (x < 0n ? -x : x);
-  // A token whose logs say another amount than the preview is held to the Safe's balance across the block (an
-  // aToken's logs carry its interest: scripts/userop-tokens.ts, heldToBalance).
-  await heldToBalance(tokens, safe, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, safe, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${safe.slice(2).padStart(64, '0')}` }, hex(number)])))));
-  if (tokens.some(differsIn)) differs.push('tokens');
-  // Its native coin: its balance across the block, where nothing else in the block touched the Safe (a Safe logs
-  // what it receives, and sends only by a transaction or a module's, which it logs too).
-  let native: Row['native'];
-  if (actual === 'success' && preview === 'success' && !touched) {
-    try {
-      const [b0, b1] = await Promise.all([parent, hex(number)].map(async b => BigInt(String(await call('eth_getBalance', [safe, b])))));
-      const simulated = (p.assetChanges ?? []).filter(c => c.asset === 'native' && c.raw && c.basis !== 'requested' && (c.account ?? safe).toLowerCase() === safe).reduce((sum, c) => sum + (c.direction === 'out' ? -1n : 1n) * BigInt(c.raw!), 0n);
-      native = { actual: (b1 - b0).toString(), simulated: simulated.toString() };
-      // A refund in the native coin is the gas the transaction used at its price: the stand-ins' gas isn't the
-      // signatures', so it is within the gas difference at that price (and 1%).
-      const run = runs.filter(r => r.status === 'success').at(-1);
-      const slack = gasPrice > 0n && /^0x0{40}$/.test(gasToken) ? abs(BigInt(run?.gasUsed ?? 0n) - where.receipt.gasUsed) * (gasPrice < where.gasPrice ? gasPrice : where.gasPrice) + abs(b1 - b0) / 100n : 0n;
-      if (abs(b1 - b0 - simulated) > slack) differs.push('native');
-    } catch { /* a balance the node no longer has */ }
+  let at: At = { ...where.at, before: where.before };
+  const first = await attempt(at);
+  if (typeof first === 'string') return skip(first);
+  let judged = first, late: Row['late'], control: Row['control'];
+  // A block in its parent's second (BNB Chain makes two or three a second): its node takes no block at its parent's
+  // time, so the preview ran a second late, where what reads the time comes out otherwise (a reward accruing; a
+  // pool that writes once a second; a deadline of that second). Where such a run isn't what the receipt says, the
+  // SafeTx is previewed again at the block's own time, on the second's earlier blocks' transactions and its own
+  // block's as one block (src/replay.ts, sameSecond), and that preview is the one judged where the node ran it.
+  if (where.shifted && judged.differs.length) {
+    const second = await where.sameSecond?.().catch(() => undefined);
+    const own: At | undefined = second && { ...second.at, before: second.before };
+    const again = own && await attempt(own).catch(() => undefined);
+    late = { differed: judged.differs, ownTime: !!again && typeof again !== 'string' && again.preview !== 'not simulated' };
+    if (late.ownTime) { judged = again as typeof first; at = own!; }
   }
-  const run = runs.filter(r => r.status === 'success').at(-1) ?? runs.at(-1);
-  const gas = run?.gasUsed !== undefined && actual !== 'reverted' && preview !== 'not simulated' ? { actual: where.receipt.gasUsed.toString(), simulated: BigInt(run.gasUsed).toString() } : undefined;
-  // What the transaction left changed in the Safe, which its events say (configChanged): each has to be warned of.
-  const changed = actual === 'success' ? configChanged(logged, before) : [];
-  const warned = [...new Set(p.warnings.map(w => CONFIG_WARNINGS[w.code]).filter(Boolean))];
-  if (preview === 'success' && changed.some(c => !warned.includes(c))) differs.push('configuration');
+  // And where a preview still isn't what the receipt says in its outcome, its tokens or its native coin, the mined
+  // transaction itself is run where the preview ran. If it comes out as the preview, the state or the time the
+  // replay ran on isn't what the transaction met, and the preview said what the SafeTx does there: reported, not
+  // judged (userop-tokens.ts, controlAgrees). A Safe's swap on BNB Chain, 2026-12-01, was previewed 0.003% over its
+  // receipt a second late and 0.14% over at the block's own time, and the mined transaction the same both times:
+  // transactions before it, run again, hadn't left the pool as the swap found it.
+  if (judged.differs.some(d => d !== 'configuration')) {
+    const mined = await requestOf(CHAIN, tx, parent, base).then(q => base.simulator!.simulate({ ...q, at })).catch(() => null);
+    const outcome: Row['actual'] | undefined = !mined ? undefined : mined.status === 'reverted' ? 'reverted' : mined.status !== 'success' ? undefined : mined.logs?.some(l => l.address.toLowerCase() === safe && l.topics[0] === EXECUTION_FAILURE) ? 'failure' : 'success';
+    const nativeMoved = mined?.transfers.filter(x => x.asset === 'native').reduce((sum, x) => sum + (x.to.toLowerCase() === safe ? x.raw : 0n) - (x.from.toLowerCase() === safe ? x.raw : 0n), 0n);
+    const agrees = !mined || outcome === undefined ? [] : [
+      ...(judged.differs.includes('outcome') && (outcome === 'success') === (judged.preview === 'success') ? ['outcome'] : []),
+      ...(judged.differs.includes('tokens') && outcome === 'success' && mined.logs && await controlAgrees(judged.tokens, mined.logs, safe, tokenLike) ? ['tokens'] : []),
+      ...(judged.differs.includes('native') && outcome === 'success' && judged.native && nativeMoved === BigInt(judged.native.simulated) ? ['native'] : []),
+    ];
+    if (agrees.length) {
+      control = { agrees };
+      judged = { ...judged, differs: judged.differs.filter(d => !agrees.includes(d)), tokens: agrees.includes('tokens') ? judged.tokens.map(t => (differsIn(t) ? { ...t, unjudged: REPLAYED } : t)) : judged.tokens, ...(agrees.includes('native') && { native: undefined }) };
+    }
+  }
+  const { p, preview, how, differs, tokens, native, gas, changed, warned } = judged;
+  if (DUMP) writeFileSync(DUMP, JSON.stringify(p, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 1));
   rows.push({ hash, block: number, safe, version: SAFE_SINGLETONS[before.singleton] ?? `${version} (${before.singleton})`, owners: before.owners.length, threshold: Number(before.threshold), signer: as, actual, preview, ...(how && { how }),
-    tokens, ...(native && { native }), ...(gas && { gas }), config: { actual: changed, warned }, differs, warnings: p.warnings.filter(w => w.severity !== 'info').map(w => w.code) });
+    tokens, ...(native && { native }), ...(gas && { gas }), config: { actual: changed, warned }, differs, ...(late && { late }), ...(control && { control }), warnings: p.warnings.filter(w => w.severity !== 'info').map(w => w.code) });
   process.stdout.write(differs.length ? 'X' : preview === 'not simulated' ? '?' : '.');
 }
 
@@ -266,7 +318,7 @@ else {
 }
 
 const pct = (a: string, b: string) => (100 * (Number(b) - Number(a)) / Number(a));
-const judged = rows.filter(r => r.actual !== 'reverted' && r.preview !== 'not simulated');
+const judged = rows.filter(r => r.actual !== 'reverted' && r.preview !== 'not simulated' && !replayedOutcome(r));
 const gasOff = rows.filter(r => r.gas).map(r => pct(r.gas!.actual, r.gas!.simulated)).sort((a, b) => a - b);
 // A run that could not look (the node failing its reads) is not one that found nothing.
 const blind = couldNotLook({ ...skipped, 'not simulated': rows.filter(r => r.preview === 'not simulated').length }, judged.length, blocks);
@@ -279,7 +331,8 @@ const lines = [
   `  configuration: ${rows.filter(r => r.config.actual.length && !r.differs.includes('configuration')).length} of ${rows.filter(r => r.config.actual.length).length} that changed the Safe warn of each change`,
   ...(gasOff.length ? [`  gas (not judged: the stand-ins aren't the signatures that ran): median ${gasOff[Math.floor(gasOff.length / 2)].toFixed(2)}%, from ${gasOff[0].toFixed(2)}% to ${gasOff.at(-1)!.toFixed(2)}%`] : []),
   ...(rows.some(r => r.actual === 'reverted') ? [`  not judged: ${rows.filter(r => r.actual === 'reverted').length} whose transaction reverted (the preview: ${rows.filter(r => r.actual === 'reverted' && r.preview === 'fails').length} expected to fail)`] : []),
-  ...(rows.some(r => r.preview === 'not simulated') ? [`  not simulated through execTransaction: ${rows.filter(r => r.preview === 'not simulated').length}`] : []),
+  ...(rows.some(r => r.preview === 'not simulated') ? [`  not simulated through execTransaction: ${rows.filter(r => r.preview === 'not simulated').length} (${tally(rows.filter(r => r.preview === 'not simulated').map(r => r.how ?? 'no reason given'))})`] : []),
+  ...replayLines(rows),
   `  signed as: ${(['the sender', 'a signer of it', "the Safe's first owner"] as const).map(s => `${rows.filter(r => r.signer === s).length} ${s}`).join(', ')}`,
   ...Object.entries(skipped).map(([why, n]) => `  skipped: ${n} ${why}`),
   ...(blind ? [`  NOT LOOKED AT: ${blind}`] : []),
