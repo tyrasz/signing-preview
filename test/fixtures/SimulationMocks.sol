@@ -280,6 +280,35 @@ contract NamedSignerAccount {
     }
     receive() external payable {}
 }
+/// An EIP-7702 account that is its own one owner and whose signatures run out. A signature is a uint48 (six bytes)
+/// then the account's own ECDSA signature over an EIP-712 hash, in the account's domain, of the operation's hash,
+/// this code's own address and that uint48, which validateUserOp hands back as the time the signature is good until.
+/// A time of 0 and any other length are a signature that failed. Circle's account for EIP-7702
+/// (Circle_SingleOwner7702Account 1.0.0), as its code behaves on-chain: its source isn't published. Tests put this
+/// at its address and delegate an account to it.
+contract ExpiringSelfOwnedAccount {
+    address constant SELF = 0x4cAeAA1509795fe3FAd3300BF2AC791e7985bc85;
+    address constant ENTRY_POINT = 0x0000000071727De22E5E9d8BAf0edAc6f37da032;
+    bytes32 constant OPERATION_TYPEHASH = 0x2f624b48186d8f591768ec6a1e0e8cb1fd8e18f632d4b96db96d3f5759b49dee;
+    function validateUserOp(PackedUserOperation calldata op, bytes32 hash, uint256 missing) external returns (uint256) {
+        require(msg.sender == ENTRY_POINT, "entrypoint");
+        if (missing > 0) { (bool paid, ) = payable(msg.sender).call{value: missing}(""); paid; }
+        bytes calldata sig = op.signature;
+        if (sig.length != 71) return 1;
+        uint48 validUntil = uint48(bytes6(sig[0:6]));
+        if (validUntil == 0) return 1;
+        bytes32 domain = keccak256(abi.encode(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+            keccak256("Circle_SingleOwner7702Account"), keccak256("1.0.0"), block.chainid, address(this)));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domain, keccak256(abi.encode(OPERATION_TYPEHASH, hash, SELF, validUntil))));
+        return ecrecover(digest, uint8(sig[70]), bytes32(sig[6:38]), bytes32(sig[38:70])) == address(this) ? uint256(validUntil) << 160 : 1;
+    }
+    function execute(address to, uint256 value, bytes calldata data) external {
+        require(msg.sender == ENTRY_POINT, "entrypoint");
+        (bool ok, bytes memory r) = to.call{value: value}(data);
+        if (!ok) assembly { revert(add(r, 32), mload(r)) }
+    }
+    receive() external payable {}
+}
 contract SelfPaymasterAccount is Account4337 {
     constructor(address o, address ep) Account4337(o, ep) {}
     function validatePaymasterUserOp(PackedUserOperation calldata, bytes32, uint256) external view returns (bytes memory, uint256) {

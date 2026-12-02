@@ -2916,9 +2916,35 @@ const DEFINITIVE_IMPLEMENTATION = '0x000000003e6b7c98504bea19cd1a5a064522499b'; 
 const definitiveStub = (c: StubContext): Stub => ({ signature: encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [c.signer as Hex, STUB_SIGNATURE]),
   ...(!c.named && { why: "its signature names the key that signs, one of those the account lists, and the request names no signer: the stand-in named the account itself" }) });
 
+/**
+ * Circle's account for EIP-7702 (an EIP-7702 delegate that names itself Circle_SingleOwner7702Account 1.0.0, account
+ * ID circle.7702-single-owner.1.0.0; one address on OP Mainnet, Ethereum, Base, Arbitrum One and Polygon, and on
+ * Sepolia another, the same code but for its own address, which it signs over). Its source isn't published: what
+ * it checks is read from its code, run on operations mined on OP Mainnet (2026-12-02). The
+ * account itself is its one owner. An operation's signature is six bytes, a uint48, then the owner's ECDSA signature
+ * over an EIP-712 hash in the account's own domain (its name and version, the chain, the account) of the operation's
+ * hash, the delegate's address and that uint48, which validateUserOp hands back as the time the signature is good
+ * until (the mined ones name a week from their signing). It reads no storage and not the time: the EntryPoint holds
+ * the operation to that time. Asked on a live account with the stand-in in ecrecover's place: any time but 0 is
+ * taken and handed back (one past too, which the EntryPoint then refuses), 0 is refused as a signature that failed,
+ * and so is any other length than 71 bytes.
+ * The plain stand-in isn't that form, and the account turned it away: 14 of the 80 EntryPoint v0.7 operations of a
+ * scheduled replay on OP Mainnet were this account's, each previewed about 3% short in gas.
+ * The six bytes are those of a signature supplied with the operation in this form (71 bytes, and not 0). Else the
+ * last second four bytes hold (in 2106): no wallet's time is known before it signs, and one of two zero bytes and
+ * four others, as a time now is, has the operation's calldata cost what a signed one's will.
+ */
+const CIRCLE_7702 = '0x4caeaa1509795fe3fad3300bf2ac791e7985bc85', CIRCLE_7702_SEPOLIA = '0x539848ab8aebb2b4a58214ba9fd4d2cb65fa7437';
+const circle7702Stub = (c: StubContext): Stub => ({
+  signature: concatHex([c.signature !== undefined && (c.signature.length - 2) / 2 === 71 && !/^0x0{12}/.test(c.signature) ? `0x${c.signature.slice(2, 14)}` : '0x0000ffffffff', STUB_SIGNATURE]),
+  ...(c.named && c.signer.toLowerCase() !== c.sender.toLowerCase() && { why: "its one owner is the account itself (an EIP-7702 account, signing with its own key), which isn't the signer asked" }),
+});
+
 const STUB_SHAPES: Record<string, (c: StubContext) => Stub | Stub[] | Promise<Stub | Stub[]>> = {
   // Circle's modular wallet: the form its weighted multisig plugin takes (see circleMscaStub).
   [CIRCLE_MSCA]: circleMscaStub,
+  // Circle's account for EIP-7702: a uint48, then the account's own signature (see circle7702Stub).
+  [CIRCLE_7702]: circle7702Stub, [CIRCLE_7702_SEPOLIA]: circle7702Stub,
   // Alchemy's Modular Account v2 for EIP-7702: its fallback validation (0xff), an EOA signature (0x00), the signature;
   // or the validation its nonce names (see modularAccountStub).
   '0x69007702764179f14f51cdce752f4f775d74e139': modularAccountStub,

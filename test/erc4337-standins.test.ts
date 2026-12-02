@@ -643,3 +643,89 @@ test('Definitive’s account (a Solady beacon proxy): the signer’s address bef
   assert.match(stranger.decoding.notes.join(' | '), /validation reverts on a stand-in for the signature \(AA23 reverted[^)]*\), so only its calls were simulated/);
 });
 
+test('Circle’s account for EIP-7702: a time the signature is good until, then the account’s own signature', async () => {
+  // OP Mainnet, 2026-12-02: 14 of 80 EntryPoint v0.7 operations in a scheduled replay were this account's, and the
+  // account turned the plain stand-in away each time. Its code as it behaves on-chain, at its address, and an
+  // account delegating to it (EIP-7702): the account is its own one owner.
+  const CIRCLE_7702 = '0x4caeaa1509795fe3fad3300bf2ac791e7985bc85', ACCOUNT = '0x18a017da03e9ef7b1830233ea57d580029cb7afc', WEEK = '0x00006b18a714';
+  await chain.putCode(CIRCLE_7702, `0x${compiled('ExpiringSelfOwnedAccount').evm.deployedBytecode.object}`);
+  await chain.putCode(ACCOUNT, `0xef0100${CIRCLE_7702.slice(2)}` as Hex);
+  await funded(ACCOUNT);
+  const run = (m: Record<string, unknown> = {}) => simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', ...m } as never, deps);
+  const OPS = parseAbi(['struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }', 'function simulateHandleOp(PackedUserOperation op, address target, bytes targetCallData)', 'function handleOps(PackedUserOperation[] ops, address beneficiary)']);
+  const signed = (r: NonNullable<Awaited<ReturnType<typeof run>>>) => { const d = decodeFunctionData({ abi: OPS, data: r.requests!.at(-1)!.data as Hex }); return (d.functionName === 'handleOps' ? d.args[0][0] : d.args[0]).signature; };
+  // Asked to sign with nothing supplied: the whole operation runs, the account taking the stand-in as its own.
+  const p = await preview(operation({ sender: ACCOUNT }), ACCOUNT);
+  assert.match(wholeNote(p), /whole operation was simulated as EntryPoint v0\.7 runs it/);
+  assert.doesNotMatch(wholeNote(p), /doesn't accept/);
+  assert.deepEqual(usdcChange(p), ['out 50']);
+  // The form: six bytes of a time (the last second four bytes hold), then the stand-in.
+  const plain = (await run())!;
+  assert.deepEqual([plain.executed, plain.account?.signatureFailed, signed(plain)], [true, false, concatHex(['0x0000ffffffff', STUB_SIGNATURE])]);
+  // A signature supplied in that form says the time its wallet names: kept, whichever way the stand-in is made.
+  const supplied = (await run({ signature: concatHex([WEEK, `0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`, '0x1b']) }))!;
+  assert.deepEqual([supplied.executed, supplied.account?.signatureFailed, signed(supplied).slice(0, 14)], [true, false, WEEK]);
+  // One naming no time is not this account's form (it refuses 0): the stand-in's own time, not the supplied 0.
+  const zero = (await run({ signature: concatHex(['0x000000000000', `0x${'11'.repeat(32)}`, `0x${'22'.repeat(32)}`, '0x1b']) }))!;
+  assert.deepEqual([zero.executed, zero.account?.signatureFailed], [true, false]);
+  // Asked of another key than the account's own: the account refuses it, and the preview says who signs.
+  const stranger = await preview(operation({ sender: ACCOUNT }), KEY);
+  assert.match(stranger.decoding.notes.join(' | '), /its one owner is the account itself \(an EIP-7702 account, signing with its own key\), which isn't the signer asked/);
+});
+
+test('Circle’s account for EIP-7702 is asked for typed data: the operation by its hash, the code it runs and a time, previewed as the operation where the wallet supplies it', async () => {
+  const CIRCLE_7702 = '0x4caeaa1509795fe3fad3300bf2ac791e7985bc85';
+  const types = { CircleSingleOwner7702AccountUserOp: [{ name: 'userOpHash', type: 'bytes32' }, { name: 'delegate', type: 'address' }, { name: 'validUntil', type: 'uint48' }] } as const;
+  const typed = (account: string, chainId: number, hash: Hex, validUntil: number, more: Record<string, unknown> = {}) => ({ domain: { name: 'Circle_SingleOwner7702Account', version: '1.0.0', chainId, verifyingContract: account as Hex }, types, primaryType: 'CircleSingleOwner7702AccountUserOp' as const,
+    message: { userOpHash: hash, delegate: CIRCLE_7702 as Hex, validUntil, ...more } });
+  // The digest of this typed data is what the account's code recovers its own address from: for an operation mined
+  // on OP Mainnet (block 160,287,087), the digest the delegate's code handed ecrecover, run on that operation.
+  assert.equal(hashTypedData(typed('0x18a017DA03e9eF7b1830233eA57D580029CB7AFC', 10, '0x28bf0a6db5adc9786625df4a93db5408cdfa73b3a174cc881dfaf5d14401f116', 0x6b18a714)), '0xf48aa253a1e8404d2eb8180910d5807efe7713795cefea6e37f038758943c20c');
+
+  // An account of a key's own, delegated to the code (as it behaves on-chain) on the test chain.
+  const key = privateKeyToAccount(`0x${'c1'.repeat(32)}`), ACCOUNT = key.address.toLowerCase(), week = Math.floor(NOW / 1000) + 7 * 86_400;
+  await chain.putCode(CIRCLE_7702, `0x${compiled('ExpiringSelfOwnedAccount').evm.deployedBytecode.object}`);
+  await chain.putCode(ACCOUNT, `0xef0100${CIRCLE_7702.slice(2)}` as Hex);
+  await funded(ACCOUNT);
+  const op = operation({ sender: ACCOUNT }), hash = userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7');
+  const ask = (data: unknown, context: Record<string, unknown> = { userOperation: { entryPoint: EP, operation: op } }, signer = ACCOUNT) => previewRequest({ method: 'eth_signTypedData_v4', params: [signer, JSON.stringify(data)] }, { now: NOW, chainId: 999, ...context }, deps);
+  const codes = (p: Preview) => p.warnings.map(w => w.code);
+
+  // With the operation supplied, and hashing to what the message names: the operation itself, run whole.
+  const p = await ask(typed(ACCOUNT, 999, hash, week));
+  assert.deepEqual([p.decoding.decoder, p.kind], ['circle_7702_user_operation', 'typed_data']);
+  assert.match(wholeNote(p), /whole operation was simulated as EntryPoint v0\.7 runs it/);
+  assert.doesNotMatch(wholeNote(p), /doesn't accept/);
+  assert.deepEqual(usdcChange(p), ['out 50']);
+  assert.ok(p.details.some(d => d.label === 'Signature good until' && d.raw === String(week)), 'the time it is good until');
+  assert.deepEqual(p.details.find(d => d.label === 'UserOperation hash')?.value, hash);
+  assert.deepEqual(codes(p).filter(c => /circle7702|userop_hash/.test(c)), []);
+  // The key's signature over it, behind the six bytes of that time, is one the account's code takes: it hands the time back.
+  const signature = concatHex([numberToHex(week, { size: 6 }), await key.signTypedData(typed(ACCOUNT, 999, hash, week))]);
+  const OP = '(address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)';
+  const packed = { sender: ACCOUNT as Hex, nonce: 0n, initCode: '0x' as Hex, callData: sendUsdc, accountGasLimits: `0x${(0x30d40).toString(16).padStart(32, '0')}${(0x30d40).toString(16).padStart(32, '0')}` as Hex, preVerificationGas: 0xc350n, gasFees: `0x${(0x3b9aca00).toString(16).padStart(32, '0')}${(0x77359400).toString(16).padStart(32, '0')}` as Hex, paymasterAndData: '0x' as Hex, signature };
+  const validate = (sig: Hex) => deps.rpc!.call(999, 'eth_call', [{ from: EP, to: ACCOUNT, data: encodeFunctionData({ abi: parseAbi([`function validateUserOp(${OP} op, bytes32 hash, uint256 missing) returns (uint256)`]), functionName: 'validateUserOp', args: [{ ...packed, signature: sig }, hash, 0n] }) }, 'latest']);
+  assert.equal(BigInt(String(await validate(signature))), BigInt(week) << 160n);
+  // (Another time than the one signed, and the same signature fails.)
+  assert.equal(BigInt(String(await validate(concatHex([numberToHex(week + 1, { size: 6 }), `0x${signature.slice(14)}`])))), 1n);
+
+  // The message alone says nothing of what the operation does.
+  const blind = await ask(typed(ACCOUNT, 999, hash, week), {});
+  assert.deepEqual([blind.decoding.decoder, blind.decoding.status, blind.title, codes(blind).includes('userop_hash_only'), blind.assetChanges.length], ['circle_7702_user_operation', 'opaque', 'Sign a UserOperation by its hash', true, 0]);
+  // Another operation supplied than the one hashed: not what the app shows.
+  const other = await ask(typed(ACCOUNT, 999, `0x${'ab'.repeat(32)}`, week));
+  assert.deepEqual([other.warnings.find(w => w.code === 'userop_hash_mismatch')?.severity, other.assetChanges.length], ['danger', 0]);
+  // No time, a time past, and one years off.
+  assert.ok(codes(await ask(typed(ACCOUNT, 999, hash, 0))).includes('circle7702_no_expiry'));
+  // (A time past is said once: by the operation's own run where there is one, by the message where there isn't.)
+  const late = await ask(typed(ACCOUNT, 999, hash, Math.floor(NOW / 1000) - 60)), lateBlind = await ask(typed(ACCOUNT, 999, hash, Math.floor(NOW / 1000) - 60), {});
+  assert.deepEqual([codes(late).filter(c => /expired/.test(c)).length, codes(lateBlind).filter(c => /expired/.test(c))], [1, ['circle7702_expired']]);
+  assert.ok(codes(await ask(typed(ACCOUNT, 999, hash, Math.floor(NOW / 1000) + 3 * 366 * 86_400))).includes('circle7702_long_lived'));
+  // Asked of another key than the account's own, another code than the account runs, another domain than the code hashes.
+  assert.ok(codes(await ask(typed(ACCOUNT, 999, hash, week), undefined, KEY)).includes('circle7702_other_account'));
+  assert.ok(codes(await ask(typed(ACCOUNT, 999, hash, week, { delegate: `0x${'d0'.repeat(20)}` }))).includes('circle7702_other_delegate'));
+  assert.ok(codes(await ask({ ...typed(ACCOUNT, 999, hash, week), domain: { name: 'Circle_SingleOwner7702Account', version: '2.0.0', chainId: 999, verifyingContract: ACCOUNT } })).includes('circle7702_other_domain'));
+  // Another shape under the same name isn't what the code hashes: shown as any typed data is.
+  const reshaped = await ask({ ...typed(ACCOUNT, 999, hash, week), types: { CircleSingleOwner7702AccountUserOp: [{ name: 'userOpHash', type: 'bytes32' }, { name: 'validUntil', type: 'uint48' }] }, message: { userOpHash: hash, validUntil: week } });
+  assert.notEqual(reshaped.decoding.decoder, 'circle_7702_user_operation');
+});
