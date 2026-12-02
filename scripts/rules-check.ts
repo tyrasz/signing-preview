@@ -2634,17 +2634,23 @@ async function compare(chain: Chain, chainId: number, programs: Program[], repor
   for (const batch of batches) {
     // Arbitrum's node adds a charge for L1 data to every call's gas: the same for calls with the same calldata and
     // gas limit in one block, but for the block's first call, which pays a few gas more. So there a call that isn't
-    // compared goes first, and programs sent no calldata (at the usual gas limit) are compared less that charge:
-    // what most of the batch differs by.
-    const results = compareGas ? await chain.both(batch) : (await chain.both([{ label: 'first', code: '0x00' }, ...batch])).slice(1);
+    // compared goes first, then one that does nothing, which measures the charge (what it uses on the node over the
+    // local EVM), and programs sent no calldata (at the usual gas limit) are compared less that charge.
+    // (Until 2026-12-01 the charge was taken to be what most of the batch differed by. A program that burns what a
+    // call inside it is handed differs by next to nothing, the charge having come out of what it burns; a batch of
+    // random programs where three such differed by 3 and two ordinary ones by the charge, 197, had the two reported
+    // as 194 gas apart and failed the scheduled check. Still the fallback, where the measuring call didn't run.)
+    const lead: Program[] = compareGas ? [] : [{ label: 'first', code: '0x00' }, { label: 'the L1 charge', code: '0x00' }];
+    const all = await chain.both([...lead, ...batch]), results = all.slice(lead.length);
     let l1Charge: bigint | undefined;
     if (!compareGas) {
+      const measure = all[1], measured = measure.node.kind === 'runs' && measure.local.kind === 'runs' && measure.node.gas !== undefined && measure.local.gas !== undefined ? measure.node.gas - measure.local.gas : undefined;
       const deltas = results.flatMap(({ node, local }, j) => (!batch[j].data && batch[j].gas === undefined && !batch[j].authorizationList && !batch[j].priced && !batch[j].accessList && !batch[j].fees && !batch[j].from && !batch[j].burns && node.kind === 'runs' && local.kind === 'runs' && node.gas !== undefined && local.gas !== undefined ? [node.gas - local.gas] : []));
       const counts = new Map<bigint, number>();
       for (const d of deltas) counts.set(d, (counts.get(d) ?? 0) + 1);
       const most = [...counts].sort((a, b) => b[1] - a[1])[0];
-      if (most && most[1] * 2 > deltas.length) l1Charge = most[0];
-      if (process.env.RULES_DEBUG) console.log(`  batch ${batches.indexOf(batch)}: L1 charge ${l1Charge}, deltas ${[...counts].map(([d, n]) => `${d}×${n}`).join(' ')}`);
+      l1Charge = measured ?? (most && most[1] * 2 > deltas.length ? most[0] : undefined);
+      if (process.env.RULES_DEBUG) console.log(`  batch ${batches.indexOf(batch)}: L1 charge ${l1Charge} (measured ${measured}), deltas ${[...counts].map(([d, n]) => `${d}×${n}`).join(' ')}`);
     }
     results.forEach(({ node, local }, j) => {
       // RULES_SHOW=<part of a label>: what the node and the local EVM gave for the programs it names.
@@ -2821,7 +2827,17 @@ async function replays(chainId: number, url: string, count = 24): Promise<{ repl
 
 const reports: Report[] = [];
 for (const chainId of CHAINS_ASKED) {
-  try { reports.push(await check(chainId)); } catch (e) { reports.push({ chainId, name: chainName(chainId), fork: [], nodeOnly: [], referenced: [], compared: 0, uncompared: [], differences: [`the check did not run: ${(e as Error).message.slice(0, 200)}`], expected: [], drift: false }); }
+  // (A node turning requests away as a check starts is asked again after a pause, twice: HyperEVM's public RPC
+  // refused the first read of the --next step, straight after the run before it, and the step failed having compared
+  // nothing, 2026-12-01. A check that fails further in isn't begun again.)
+  for (let attempt = 0; ; attempt++) {
+    const started = Date.now();
+    try { reports.push(await check(chainId)); break; } catch (e) {
+      if (attempt < 2 && Date.now() - started < 60_000 && RATE_LIMITED.test((e as Error).message)) { await new Promise(r => setTimeout(r, 30_000 * (attempt + 1))); continue; }
+      reports.push({ chainId, name: chainName(chainId), fork: [], nodeOnly: [], referenced: [], compared: 0, uncompared: [], differences: [`the check did not run: ${(e as Error).message.slice(0, 200)}`], expected: [], drift: false });
+      break;
+    }
+  }
   const r = reports.at(-1)!;
   console.log(`\n== ${r.name} (chain ${r.chainId})${r.block ? `, block ${r.block}` : ''}`);
   for (const line of r.fork) console.log(`  ${line}`);
