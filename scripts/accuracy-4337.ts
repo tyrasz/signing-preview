@@ -542,13 +542,16 @@ async function replay(item: string): Promise<void> {
   // (Every run of a preview at the EntryPoint is kept, and the one the preview shows is found among them by its gas
   // (keptRun): the last run made isn't always it. A later stand-in, a bundler tried and dropped, or the other form
   // of an EIP-7702 marker each ran after the one kept, and the line of a differing operation described that one.)
-  type Ran = { from: string; overrides: SimulationRequest['stateOverrides']; logs?: Log[]; returnData?: string };
+  // (And the addresses it named warm with that state: a stand-in's address isn't a precompile's any more, so the
+  // preview names it in the run's access list, where the first call to it would cost 2,500 gas more than to the
+  // precompile it stands for.)
+  type Ran = { from: string; overrides: SimulationRequest['stateOverrides']; named?: SimulationRequest['accessList']; logs?: Log[]; returnData?: string };
   let atEntryPoint: Ran[] = [];
   const runsOf = new WeakMap<object, Ran[]>();
-  let ranAs: string | undefined, ranLogs: Log[] | undefined, ranOverrides: SimulationRequest['stateOverrides'];
+  let ranAs: string | undefined, ranLogs: Log[] | undefined, ranOverrides: SimulationRequest['stateOverrides'], ranNamed: SimulationRequest['accessList'];
   const noted = async <T,>(qs: SimulationRequest[], out: Promise<T>): Promise<T> => {
     const results = await out, each = ([] as unknown[]).concat(results) as ({ logs?: Log[]; returnData?: string } | null | undefined)[];
-    qs.forEach((q, i) => { if (q.to?.toLowerCase() === EP) atEntryPoint.push({ from: q.from.toLowerCase(), overrides: q.stateOverrides, ...(each[i]?.logs?.length && { logs: each[i]!.logs }), ...(each[i]?.returnData && { returnData: each[i]!.returnData }) }); });
+    qs.forEach((q, i) => { if (q.to?.toLowerCase() === EP) atEntryPoint.push({ from: q.from.toLowerCase(), overrides: q.stateOverrides, ...(q.accessList?.length && { named: q.accessList }), ...(each[i]?.logs?.length && { logs: each[i]!.logs }), ...(each[i]?.returnData && { returnData: each[i]!.returnData }) }); });
     return results;
   };
   const keptRun = (q: Preview) => {
@@ -559,7 +562,7 @@ async function replay(item: string): Promise<void> {
     const word = paid !== undefined && /^\d+$/.test(paid) && BigInt(paid) > 0n ? BigInt(paid).toString(16).padStart(64, '0') : undefined;
     const has = (r: Ran) => { const hex = (r.returnData ?? '').slice(2).toLowerCase(); for (const from of [0, 8]) for (let i = from; word && i + 64 <= hex.length; i += 64) if (hex.slice(i, i + 64) === word) return true; return false; };
     const kept = latestFirst.find(has) ?? latestFirst[0];
-    ranAs = kept?.from; ranOverrides = kept?.overrides; ranLogs = kept?.logs ?? latestFirst.find(r => r.logs)?.logs;
+    ranAs = kept?.from; ranOverrides = kept?.overrides; ranNamed = kept?.named; ranLogs = kept?.logs ?? latestFirst.find(r => r.logs)?.logs;
   };
   const simulator = { simulate: (q: SimulationRequest) => noted([q], node.simulate(atBundlePrice(q))), simulateBatch: (qs: SimulationRequest[]) => noted(qs, node.simulateBatch(qs.map(atBundlePrice))),
     // (The local EVM: from the state before the bundle where the block's access list gives it, else from the block
@@ -1196,8 +1199,17 @@ async function replay(item: string): Promise<void> {
       }
       return net;
     };
+    // The mined bundle with the preview's state in place runs as the preview's did: with the addresses the preview
+    // named warm for that state (ranNamed), and the gas naming them costs on top of its limit. Without them the
+    // first signature the bundle checks costs 2,500 gas more than in the preview (0x01, cold once it holds a
+    // stand-in's code: 5,822 gas for a first call that is 3,322 with it named, on BNB Chain's, Ethereum's and Base's
+    // nodes, 2026-12-02), inside the account's validation: three operations on BNB Chain, 2026-12-01, with less
+    // verification gas to spare than that were turned away so, and what the stand-ins had done to the transactions
+    // before them couldn't be told.
+    const underPreview = (q: SimulationRequest, overrides?: SimulationRequest['stateOverrides']): SimulationRequest => (overrides && ranNamed?.length
+      ? { ...q, accessList: [...(q.accessList ?? []), ...ranNamed], ...(q.gas !== undefined && { gas: q.gas + ranNamed.reduce((sum, e) => sum + 2_400n + 1_900n * BigInt(e.storageKeys.length), 0n) }) } : q);
     const fared = async (from: string, overrides?: SimulationRequest['stateOverrides']) => {
-      const run = (await node.simulateBatch([{ ...mined, from, ...((from !== mined.from || overrides) && { stateOverrides: { ...mined.stateOverrides, ...overrides, ...(from !== mined.from && { [from]: { ...overrides?.[from], balance: `0x${(10n ** 24n).toString(16)}` } }) } }) }]).catch(() => null))?.[0];
+      const run = (await node.simulateBatch([{ ...underPreview(mined, overrides), from, ...((from !== mined.from || overrides) && { stateOverrides: { ...mined.stateOverrides, ...overrides, ...(from !== mined.from && { [from]: { ...overrides?.[from], balance: `0x${(10n ** 24n).toString(16)}` } }) } }) }]).catch(() => null))?.[0];
       const event = run?.status === 'success' ? opEvent(run.logs ?? []) : undefined;
       if (overrides) from = UNDER;
       if (event) {
@@ -1254,7 +1266,7 @@ async function replay(item: string): Promise<void> {
     if (differs.includes('tokens') && standInsEffect(diffs, asOwn?.moved, asUnder?.moved)) {
       const lone = new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: block.number, time, feeRecipient: block.miner, ...randomness, baseFeePerGas: block.baseFeePerGas }, before: [], warm, ...(state && { state }) }) });
       const alone = async (overrides?: SimulationRequest['stateOverrides']) => {
-        const run = (await lone.simulateBatch([{ ...mined, ...(overrides && { stateOverrides: { ...mined.stateOverrides, ...overrides } }) }]).catch(() => null))?.[0];
+        const run = (await lone.simulateBatch([{ ...underPreview(mined, overrides), ...(overrides && { stateOverrides: { ...mined.stateOverrides, ...overrides } }) }]).catch(() => null))?.[0];
         // (Only a run whose calls went through says what it moves: one that reverts alone moves nothing either way.)
         const event = run?.status === 'success' ? opEvent(run.logs ?? []) : undefined;
         return event && BigInt(`0x${event.data.slice(66, 130)}`) === 1n ? movedOf(run!.logs ?? []) : undefined;
