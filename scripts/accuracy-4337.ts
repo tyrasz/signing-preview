@@ -61,7 +61,7 @@ import { SAFE_4337_MODULES } from '../src/typed-data/safe.ts';
 import { deployedFallbackHandler, safeSetupOf } from '../src/safe-sim.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
 import { chainName, EVM_RPCS, OP_STACK, rpcUrlFor } from '../src/chains.ts';
-import { compareTokens, firstDifference, keptEarlier, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
+import { compareTokens, firstDifference, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), VERSION = arg('entrypoint', '0.7'), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '100')), MAX = Number(arg('max', '30'));
@@ -336,6 +336,8 @@ const MEE_USER_OP = [{ name: 'userOpHash', type: 'bytes32' }, { name: 'lowerBoun
 type Row = Record<string, unknown>;
 /** Another sender for a mined bundle than its own: the address the previewer simulates a bundle from when it knows no bundler (src/erc4337-sim.ts). */
 const OTHER_BUNDLER = '0x0000000000000000000000000000000000004337';
+/** What a late run's bundle did when replayed, where that says the second isn't what moved its amounts. */
+const LATE_MATCHED = 'matched its receipt a second late';
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const rows: Row[] = [];
 const blocks = new Set<number>();
@@ -1166,13 +1168,16 @@ async function replay(item: string): Promise<void> {
   // earlier blocks, or in the local EVM) matched it, the second is what moved it, and the difference is reported, not
   // failed. A bundle that matches a second late too says the second didn't: that fails, as does one that misses at
   // its own time.
+  // (What the bundle's replay said where it didn't settle it: the log's line for the operation says so.)
+  let lateBundle: string | undefined;
   if (timeBumped && differs.includes('tokens')) {
     const again = await replayTransaction({ chainId: CHAIN, hash }, { trace: false }, replayDeps()).catch(() => null);
     if (again?.replay?.matches && again.decoding.notes.some(x => /run a second later there, the transaction didn't come out as its receipt says/.test(x))) {
       differs.splice(differs.indexOf('tokens'), 1);
       row.tokensAtOwnTime = true;
       row.warned = [row.warned, "tokens (run a second after its block; the bundle a second late missed its receipt, at its own time it matches)"].filter(Boolean).join('; ');
-    }
+    } else lateBundle = !again?.replay ? "couldn't be replayed" : again.replay.matches ? LATE_MATCHED
+      : `missed its receipt a second late, and at its own time (${again.replay.differences?.join('; ').slice(0, 160) ?? 'not run'})`;
   }
   if (differs.length) row.differs = differs;
   // What a differing operation was and what its preview said, in a line of the log: its row and preview are kept
@@ -1257,6 +1262,19 @@ async function replay(item: string): Promise<void> {
       row.warned = [row.warned, `${[sendersTokens && 'tokens', sendersGas && 'gas'].filter(Boolean).join(' and ')} (who sends the bundle: the mined operation run as the sender the preview ran as, ${preview}, has the preview's; from its own bundler, the receipt's)`].filter(Boolean).join('; ');
       if (!differs.length) delete row.differs;
     }
+    // Run a second after its block, where the bundle's own replay didn't settle it (lateBundle, above: its state gone
+    // by then, the second's blocks more than the node runs as one, or its run at its own time not the receipt's
+    // either): the operation as it was mined, run where the preview ran. With the preview's amounts there, and so
+    // not the receipt's, what it met there is what differs, and the preview shows what the operation does with it:
+    // reported, not failed. (Not where the bundle a second late matched its receipt: then the second isn't it.) On
+    // BNB Chain (2026-12-03) a swap with no minimum came out 0.09% over its receipt so, the mined operation with it
+    // to the unit, from its own bundler and from another; the first amount apart was three events into the swap.
+    if (timeBumped && differs.includes('tokens') && lateBundle !== LATE_MATCHED && lateAsMined(row.tokenDiffs as Compared[] | undefined ?? [], asOwn?.moved)) {
+      differs.splice(differs.indexOf('tokens'), 1);
+      row.lateAsMined = true;
+      row.warned = [row.warned, `tokens (run a second after its block: the mined operation, run there with its own signature, has the preview's amounts and not the receipt's; its bundle replayed ${lateBundle ?? 'was not asked'})`].filter(Boolean).join('; ');
+      if (!differs.length) delete row.differs;
+    }
     // (Tokens only: gas under the stand-ins is the stand-ins' own, which is what the preview's gas is judged for.)
     // The same two runs come out so where the stand-ins change what the operation itself moves, which a wallet's
     // preview would have too: that isn't the replay's. The mined operation alone, with none of the block's earlier
@@ -1296,7 +1314,7 @@ async function replay(item: string): Promise<void> {
       // Why the preview has it failing, in its own words; what stood in for the signature, and the mined one's length
       // (a passkey's assertion is hundreds of bytes, a key's signature 65 and its wrappers); a run a second late.
       failing && `the preview: ${failing.message.slice(0, 220)}`,
-      row.standIn && `stand-in ${row.standIn}, the mined signature ${(op.signature.length - 2) / 2} bytes`, timeBumped && 'run a second after its block', earlierOnLess && "the block's earlier transactions on a little over what each used (their limits left the block less than the bundle had)",
+      row.standIn && `stand-in ${row.standIn}, the mined signature ${(op.signature.length - 2) / 2} bytes`, timeBumped && `run a second after its block${lateBundle ? ` (its bundle, replayed: ${lateBundle})` : ''}`, earlierOnLess && "the block's earlier transactions on a little over what each used (their limits left the block less than the bundle had)",
       shown.length ? `shows ${shown.join(', ').slice(0, 300)}` : 'shows no token moving', asMined,
       // Where the preview's run and the receipt part, by their events (an operation alone in its bundle).
       apart && `the first event apart: ${apart}`].filter(Boolean).join(' | ');

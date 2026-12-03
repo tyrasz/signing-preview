@@ -53,6 +53,18 @@ export function standInsEffect(diffs: readonly Compared[], own: ReadonlyMap<stri
   return diffs.every(t => of(alone.plain!, t) === of(alone.under!, t)) ? 'earlier' : 'own';
 }
 
+/**
+ * A replay run a second after its block (BNB Chain's node won't simulate a block in its parent's second), whose
+ * preview differs from the receipt in the account's tokens: whether the mined operation, with its own signature and
+ * from its own bundler, run where the preview ran (`own`: what it moved there of each token), has the preview's
+ * amount in every token that differs, and so not the receipt's. Then what the operation met there is what differs
+ * (the second, most often: a price or a fee that turns on the time), and the preview shows what the operation does
+ * with it. False where the run wasn't made, or a token that differs is another account's (its events aren't read).
+ */
+export function lateAsMined(diffs: readonly Compared[], own: ReadonlyMap<string, bigint> | undefined): boolean {
+  return !!own && diffs.length > 0 && diffs.every(t => !t.account && t.simulated !== t.actual && (own.get(t.token.toLowerCase()) ?? 0n) === BigInt(t.simulated));
+}
+
 const topicAddress = (topic: string) => `0x${topic.slice(26)}`.toLowerCase();
 
 /**

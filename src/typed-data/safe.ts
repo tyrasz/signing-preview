@@ -5,7 +5,7 @@ import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../f
 import { chainName } from '../chains.ts';
 import { describeSafeTx, reportConfigChanges, safeOutcome, viaExecTransaction, type SafeExecution } from '../safe.ts';
 import { mergeOverrides, NodeFailure, simulateExecution, simulateOperation, STUB_SIGNATURE, stubSignature } from '../erc4337-sim.ts';
-import { approvalsFor, config as safeConfig, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, zealStandIn } from '../safe-sim.ts';
+import { approvalsFor, config as safeConfig, keyedOwners, keyListOwnerOf, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, thresholdSigners, zealStandIn } from '../safe-sim.ts';
 import { callerOverrides, decodeTransaction, warnOverridden } from '../evm/transaction.ts';
 import { gasDetails, nodeFailed, nonceCheck, paymasterOf, reportRun } from './user-operation.ts';
 import { big, domainChainId, str, typedDataDigest, type TypedAdapter, type TypedEnv } from './common.ts';
@@ -76,7 +76,16 @@ const safeMessage: TypedAdapter = async (data, env) => {
 async function ownerCheck(safe: string, chainId: number, env: TypedEnv, b: PreviewBuilder): Promise<void> {
   if (!env.signer || !env.deps.rpc?.has(chainId)) return;
   const owner = BigInt(String(await env.deps.rpc.call(chainId, 'eth_call', [{ to: safe, data: `0x2f54bf6e${env.signer.slice(2).padStart(64, '0')}` }, 'latest'])));
-  if (owner === 0n) b.warn('caution', 'safe_not_owner', `${shortAddress(env.signer)} is not an owner of this Safe, so its signature doesn't count towards the threshold.`);
+  if (owner !== 0n) return;
+  // Not an owner itself, but a key on the list of an owner that is a key list (KeyListSigner): the list signs for the
+  // Safe with any of its keys' signatures, so this one counts as that owner's.
+  let list: string | undefined;
+  try {
+    const [owners] = decodeAbiParameters([{ type: 'address[]' }], String(await env.deps.rpc.call(chainId, 'eth_call', [{ to: safe, data: '0xa0e67e2b' }, 'latest'])) as Hex);
+    list = await keyListOwnerOf(env.deps, chainId, owners.map(o => o.toLowerCase()), env.signer);
+  } catch { /* owners not read: taken as no list's key */ }
+  if (list) b.note(`${shortAddress(env.signer)} isn't an owner of this Safe itself: it is a key on the list of the owner ${shortAddress(list)}, a key list (KeyListSigner) that signs for the Safe with any of its keys' signatures. Its signature counts as that owner's for as long as it is listed.`);
+  else b.warn('caution', 'safe_not_owner', `${shortAddress(env.signer)} is not an owner of this Safe, so its signature doesn't count towards the threshold.`);
 }
 
 /**
@@ -152,13 +161,15 @@ const safeOp: TypedAdapter = async (data, env) => {
         const digest = typedDataDigest(data);
         // The signing owner (or, if the signer isn't one, the first) signs with the ECDSA stand-in, which the replaced
         // ecrecover attributes to them, so the Safe's check costs what it will; any others the threshold needs approve.
-        const owner = before && (env.signer && before.owners.includes(env.signer.toLowerCase()) ? env.signer.toLowerCase() : [...before.owners].sort((a, z) => (BigInt(a) < BigInt(z) ? -1 : 1))[0]);
+        // (A signer that isn't an owner but is on the key list of one signs as that owner: see `keyed`, below.)
+        const asc = (a: string, z: string) => (BigInt(a) < BigInt(z) ? -1 : 1), me = env.signer?.toLowerCase();
+        const mineOf = async (owners: readonly string[]) => (me && owners.includes(me) ? me : (me && await keyListOwnerOf(env.deps, chainId, owners, me)) || [...owners].sort(asc)[0]);
+        const owner = before && await mineOf(before.owners);
         // A Safe the operation deploys has no approvals to set (no storage can be put where it will be created): its
         // owners and threshold come from its setup, and each owner the threshold needs signs with a stand-in of its
         // own (the signing owner's first), which the replaced ecrecover attributes to them.
         const setup = deploys ? safeSetupOf(initCode) : null;
-        const asc = (a: string, z: string) => (BigInt(a) < BigInt(z) ? -1 : 1);
-        const primary = setup && (env.signer && setup.owners.includes(env.signer.toLowerCase()) ? env.signer.toLowerCase() : [...setup.owners].sort(asc)[0]);
+        const primary = setup && await mineOf(setup.owners);
         // A passkey owner signs as a contract: a WebAuthn assertion, which the P-256 verifier its passkey names accepts
         // after running its real check (so the check costs what it will). Through Safe's WebAuthn shared signer (the
         // passkey in the Safe's storage), or through the passkey's own signer contract (SafeWebAuthnSignerProxy): an
@@ -175,16 +186,29 @@ const safeOp: TypedAdapter = async (data, env) => {
         // An owner with code that is neither signs through its own check (isValidSignature), which nothing here
         // stands in for. The Safe takes the ECDSA stand-in for it all the same (it recovers an address, and doesn't
         // ask whether that address has code), so the run validates without that owner's check: said, below.
-        const ownerContract = !passkey && !!signingOwner && await hasOwnCode(env.deps, chainId, signingOwner);
-        const approvals = before && digest ? approvalsFor(before, digest as Hex, owner ? { owner, signature: STUB_SIGNATURE, ...(passkey && { contract: passkey }) } : undefined) : null;
         const signing = setup && primary && setup.threshold <= 16n ? [primary, ...[...setup.owners].sort(asc).filter(o => o !== primary)].slice(0, Number(setup.threshold)).sort(asc) : null;
-        const cosigners = signing ? signing.filter(o => o !== primary).map((o, i) => ({ signature: stubSignature(i + 1), signer: o })) : [];
-        const deploySignatures = signing ? safeSignatures(signing.map(o => o === primary ? { owner: o, signature: STUB_SIGNATURE, ...(passkey && { contract: passkey }) } : { owner: o, signature: cosigners.find(c => c.signer === o)!.signature })) : null;
+        // An owner that is a key list (KeyListSigner) signs as a contract too, with the ECDSA signature of any key on
+        // its list: it is given a stand-in for one's (the wallet's own, where it is listed), which the replaced
+        // ecrecover attributes to that key, so the list's own check runs. The signing owner, and the others the
+        // threshold needs: approving on-chain in its place, one left its check out (5.0% of a SafeOp's gas on Base).
+        const keyed = await keyedOwners(env.deps, chainId, before && owner ? thresholdSigners(before.owners, before.threshold, owner) : signing ?? [], env.signer);
+        const ownKey = passkey || !signingOwner ? undefined : keyed.get(signingOwner);
+        const mine = passkey ?? (ownKey && STUB_SIGNATURE);
+        const ownerContract = !passkey && !ownKey && !!signingOwner && await hasOwnCode(env.deps, chainId, signingOwner);
+        const approvals = before && digest ? approvalsFor(before, digest as Hex, owner ? { owner, signature: STUB_SIGNATURE, ...(mine && { contract: mine }) } : undefined, false, keyed) : null;
+        const others = signing ? signing.filter(o => o !== primary) : [];
+        const cosigners = signing ? others.map((o, i) => ({ signature: stubSignature(i + 1), signer: keyed.get(o) ?? o })) : approvals?.cosigners ?? [];
+        const deploySignatures = signing ? safeSignatures(signing.map(o => o === primary ? { owner: o, signature: STUB_SIGNATURE, ...(mine && { contract: mine }) } : { owner: o, [keyed.has(o) ? 'contract' : 'signature']: cosigners[others.indexOf(o)].signature })) : null;
+        // (How many of the other owners are key lists, and how many approve on-chain.)
+        const lists = signing ? others.filter(o => keyed.has(o)).length : approvals?.cosigners?.length ?? 0, approved = approvals ? Object.keys(approvals.stateDiff).length : 0;
+        const rest = `${approved ? `, and ${approved} other owner${approved === 1 ? '' : 's'} approving it on-chain in place of theirs` : ''}${lists ? `, and ${lists} other owner${lists === 1 ? " that is a key list (KeyListSigner), given a stand-in for one of its keys' signatures, which its own check takes" : "s that are key lists (KeyListSigner), each given a stand-in for one of its keys' signatures, which its own check takes"}` : ''}`;
+        const created = `${cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, as the threshold of the Safe being created needs` : ''}, which ecrecover attributes to each${lists ? ` (${lists === 1 ? "one of the others is a key list, KeyListSigner: to one of its keys, after its own check" : `${lists} of the others are key lists, KeyListSigner: to one of each's keys, after its own check`})` : ''}`;
+        const yours = (who?: string | null) => !!who && who === env.signer?.toLowerCase();
         const zero = (a?: string) => !a || /^0x0{40}$/.test(a);
         // The module's signature: validAfter and validUntil (6 bytes each), then the owners' signatures.
         const window = `${validAfter.toString(16).padStart(12, '0')}${validUntil.toString(16).padStart(12, '0')}`;
         const signature = `0x${known.signaturePrefix ?? ''}${window}${(approvals?.signatures ?? deploySignatures ?? STUB_SIGNATURE).slice(2)}` as Hex;
-        const signer = owner ?? primary ?? env.signer;
+        const signer = ownKey ?? owner ?? primary ?? env.signer;
         const run = await simulateOperation({ ...(env.context.bundleGas !== undefined && { bundleGas: env.context.bundleGas }), chainId, entryPoint, sender: safe, nonce, initCode: initCode as Hex, callData, callGasLimit: call, verificationGasLimit: verification, preVerificationGas: preVerification,
           maxFeePerGas: maxFee, maxPriorityFeePerGas: maxPriority, paymasterAndData: (str(m.paymasterAndData) || '0x').toLowerCase() as Hex, signature, ...(signer && { signer }), ...(cosigners.length && { cosigners }), watch,
           ...(verifiers && BigInt(verifiers.precompile) === 0x100n && { p256: true }), ...(verifiers && !zero(verifiers.fallback) && { verifier: verifiers.fallback }), ...(zeal && { warm: zeal.warm }),
@@ -192,9 +216,10 @@ const safeOp: TypedAdapter = async (data, env) => {
         if (run) warnOverridden(b, overrides);
         if (run && ownerContract) b.warn('info', 'safe_owner_contract', `The owner whose signature is stood in for, ${shortAddress(signingOwner!)}, is a contract: it signs through its own check (ERC-1271), of a kind not known here. The Safe takes the stand-in, an ECDSA signature, in its place, so that check isn't part of the simulation: the operation's validation will use more gas than shown, and can be refused where this isn't.`);
         const changes = await reportRun(run, { sender: safe, paymaster: pm.paymaster, entryPointName: known.entryPointName, signature }, chainId, env, b,
-          { deploys, validation: passkey ? `with a stand-in for the owner's passkey signature (${zeal ? "a WebAuthn assertion by a passkey made up for the run, which the owner's own P-256 check is given in place of its key" : 'a WebAuthn assertion, which the P-256 verifier its passkey is checked with accepts, after running its real check'})${approvals && before!.threshold > 1n ? `, and ${before!.threshold - 1n} other owner${before!.threshold === 2n ? '' : 's'} approving it on-chain in place of theirs` : cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, which ecrecover attributes to each` : ''}`
-            : approvals ? `with a stand-in for ${owner === env.signer?.toLowerCase() ? 'your' : 'an owner\'s'} signature, which ecrecover attributes to ${owner === env.signer?.toLowerCase() ? 'you' : 'that owner'}${before!.threshold > 1n ? `, and ${before!.threshold - 1n} other owner${before!.threshold === 2n ? '' : 's'} approving it on-chain in place of theirs` : ''}`
-            : signing ? `with a stand-in for ${primary === env.signer?.toLowerCase() ? 'your' : 'an owner\'s'} signature${cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, as the threshold of the Safe being created needs` : ''}, which ecrecover attributes to each`
+          { deploys, validation: passkey ? `with a stand-in for the owner's passkey signature (${zeal ? "a WebAuthn assertion by a passkey made up for the run, which the owner's own P-256 check is given in place of its key" : 'a WebAuthn assertion, which the P-256 verifier its passkey is checked with accepts, after running its real check'})${approvals ? rest : cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, which ecrecover attributes to each` : ''}`
+            : ownKey ? `with a stand-in for ${yours(ownKey) ? 'your' : "one of its keys'"} signature given as the owner ${shortAddress(signingOwner!)}'s, a key list (KeyListSigner) that signs for the Safe as a contract: its own check runs, and ecrecover attributes the stand-in to ${yours(ownKey) ? 'you' : 'that key'}${approvals ? rest : signing ? created : ''}`
+            : approvals ? `with a stand-in for ${yours(owner) ? 'your' : 'an owner\'s'} signature, which ecrecover attributes to ${yours(owner) ? 'you' : 'that owner'}${rest}`
+            : signing ? `with a stand-in for ${yours(primary) ? 'your' : 'an owner\'s'} signature${created}`
             : "with a stand-in for the owner's signature, which ecrecover attributes to the signer" });
         if (changes) {
           const after = run?.after?.every(r => r.status === 'success') ? run.after : undefined;

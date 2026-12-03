@@ -61,6 +61,8 @@ export interface SafeRun {
   funded?: { value: bigint; held: bigint };
   /** How many of the other owners were stood in for by an approval of the hash in the Safe's storage, not a signature (a threshold past sixteen: approvalsFor). */
   approved?: number;
+  /** How many of the owners signing are key lists (KeyListSigner), each given a stand-in for one of its keys' signatures, which its own check takes. */
+  keyLists?: number;
   /** What was simulated for `result` (execTransaction, then the configuration reads): for tracing it. */
   requests?: SimulationRequest[];
   /**
@@ -106,33 +108,81 @@ export async function readConfig(deps: Dependencies, chainId: number, safe: stri
   return c?.partial ? undefined : c;
 }
 
+/** The owners that sign for a Safe's threshold: `own` (where it is an owner) and the lowest others, in ascending order (as checkSignatures requires). */
+export function thresholdSigners(owners: readonly string[], threshold: bigint, own?: string): string[] {
+  const asc = (a: string, b: string) => (BigInt(a) < BigInt(b) ? -1 : 1), ascending = [...owners].sort(asc);
+  const mine = own && ascending.includes(own.toLowerCase()) ? own.toLowerCase() : undefined;
+  return (mine ? [mine, ...ascending.filter(o => o !== mine).slice(0, Number(threshold) - 1)] : ascending.slice(0, Number(threshold))).sort(asc);
+}
+
 /**
  * Signatures by `threshold` owners (ascending, as checkSignatures requires) for a hash the Safe checks. Each stands in
  * as an on-chain approval: the hash marked approved for the owner in approvedHashes (the storage to override), and
  * an approved-hash signature (r = owner, s = 0, v = 1). With `ecdsa`, that owner (one of them) signs with this ECDSA
  * signature instead (a stand-in that a replaced ecrecover attributes to them, so validation costs what it will), and
  * the lowest other owners approve. Null if the Safe has fewer owners than its threshold.
+ * `keyed`: other owners that sign as contracts with one of their keys' ECDSA signatures (a KeyListSigner, to the key
+ * taken for it: keyedOwners). Each signs so, with a stand-in of its own for that key (among `cosigners`, for the
+ * replaced ecrecover to attribute to the key), and its own check runs: up to fifteen of them.
  */
-export function approvalsFor(before: SafeConfig, hash: Hex, ecdsa?: { owner: string; signature: Hex; contract?: Hex }, cosign = false): { stateDiff: Record<string, string>; signatures: Hex; cosigners?: { signature: Hex; signer: string }[] } | null {
-  const ascending = [...before.owners].sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
-  const own = ecdsa && ascending.includes(ecdsa.owner.toLowerCase()) ? ecdsa.owner.toLowerCase() : undefined;
-  const signers = (own ? [own, ...ascending.filter(o => o !== own).slice(0, Number(before.threshold) - 1)] : ascending.slice(0, Number(before.threshold)))
-    .sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+export function approvalsFor(before: SafeConfig, hash: Hex, ecdsa?: { owner: string; signature: Hex; contract?: Hex }, cosign = false, keyed?: ReadonlyMap<string, string>): { stateDiff: Record<string, string>; signatures: Hex; cosigners?: { signature: Hex; signer: string }[] } | null {
+  const own = ecdsa && before.owners.includes(ecdsa.owner.toLowerCase()) ? ecdsa.owner.toLowerCase() : undefined;
+  const signers = thresholdSigners(before.owners, before.threshold, own);
   if (signers.length < Number(before.threshold) || !/^0x[0-9a-f]{64}$/i.test(hash)) return null;
   const approving = signers.filter(o => o !== own);
+  const mine = (o: string) => ({ owner: o, signature: ecdsa!.signature, ...(ecdsa!.contract && { contract: ecdsa!.contract }) });
   // `cosign`: the other owners sign too, each with a stand-in signature of its own that the replaced ecrecover
   // attributes to it (stubSignature(k): up to fifteen of them), as owners do who sign a Safe transaction off-chain.
   // Nothing in the Safe's storage is touched, and whatever else reads the signatures (a guard that checks them
   // itself) finds signatures: one on Sepolia answered InvalidSignatures() to an approved hash where an owner's
   // signature belonged, and the transaction it then let through was previewed as failing (2026-11-23).
   if (cosign && own && approving.length <= 15) {
-    const cosigners = approving.map((signer, k) => ({ signature: stubSignature(k + 1), signer }));
-    return { stateDiff: {}, cosigners, signatures: safeSignatures(signers.map(o => o === own ? { owner: o, signature: ecdsa!.signature, ...(ecdsa!.contract && { contract: ecdsa!.contract }) } : { owner: o, signature: cosigners.find(c => c.signer === o)!.signature })) };
+    const cosigners = approving.map((o, k) => ({ signature: stubSignature(k + 1), signer: keyed?.get(o) ?? o }));
+    return { stateDiff: {}, cosigners, signatures: safeSignatures(signers.map(o => o === own ? mine(o) : { owner: o, [keyed?.has(o) ? 'contract' : 'signature']: stubSignature(approving.indexOf(o) + 1) })) };
   }
+  const viaKey = own ? approving.filter(o => keyed?.has(o)).slice(0, 15) : [];
+  const cosigners = viaKey.map((o, k) => ({ signature: stubSignature(k + 1), signer: keyed!.get(o)! }));
   return {
-    stateDiff: Object.fromEntries(approving.map(o => [keccak256(encodeAbiParameters([{ type: 'bytes32' }, { type: 'bytes32' }], [hash, keccak256(`0x${word(o)}${word(APPROVED_HASHES_SLOT)}` as Hex)])), `0x${word(1n)}`])),
-    signatures: safeSignatures(signers.map(o => o === own ? { owner: o, signature: ecdsa!.signature, ...(ecdsa!.contract && { contract: ecdsa!.contract }) } : { owner: o, signature: `0x${word(o)}${word(0n)}01` as Hex })),
+    stateDiff: Object.fromEntries(approving.filter(o => !viaKey.includes(o)).map(o => [keccak256(encodeAbiParameters([{ type: 'bytes32' }, { type: 'bytes32' }], [hash, keccak256(`0x${word(o)}${word(APPROVED_HASHES_SLOT)}` as Hex)])), `0x${word(1n)}`])),
+    signatures: safeSignatures(signers.map(o => o === own ? mine(o) : viaKey.includes(o) ? { owner: o, contract: stubSignature(viaKey.indexOf(o) + 1) } : { owner: o, signature: `0x${word(o)}${word(0n)}01` as Hex })),
+    ...(cosigners.length && { cosigners }),
   };
+}
+
+/**
+ * KeyListSigner (source verified on Sourcify, Base 0xf39b…e9ee): a Safe owner that is a list of keys. It signs for a
+ * Safe as a contract, with the ECDSA signature of any key on its list (isValidSignature, in the form Safe 1.4.1
+ * calls and in ERC-1271's: Solady's ECDSA.tryRecoverCalldata over the hash, then one read, isKey). Its own owner
+ * adds and removes keys. Known by its code's hash: there is no metadata in the code and nothing set at deployment,
+ * so every deployment of a build has that build's code.
+ * A Safe on Base with a wallet's key and one of these as its two owners (threshold 2) had the second stood in for
+ * by an on-chain approval, which left the list's check out: its SafeOp came out 5.0% low, 172,300 gas of 181,377.
+ * Signing as the list does, 181,392 (2026-12-03).
+ */
+export const KEY_LIST_SIGNER_CODES = new Set(['0xc7a4b818fa47a1d3458e35206aa59e6c8fd7c03276cfd546cb895d15e05d9c12']);
+const KEY_LIST_KEYS = toFunctionSelector('keys()');
+/** A KeyListSigner's keys (lowercase), or null for an owner that isn't one, or one with no key listed (it can sign nothing then). */
+export async function keyListKeys(deps: Dependencies, chainId: number, owner: string, tag = 'latest'): Promise<string[] | null> {
+  const rpc = deps.rpc;
+  if (!rpc?.has(chainId)) return null;
+  try {
+    const code = String(await rpc.call(chainId, 'eth_getCode', [owner, tag]));
+    if (!/^0x([0-9a-f]{2})+$/i.test(code) || !KEY_LIST_SIGNER_CODES.has(keccak256(code.toLowerCase() as Hex))) return null;
+    const [keys] = decodeAbiParameters([{ type: 'address[]' }], String(await rpc.call(chainId, 'eth_call', [{ to: owner, data: KEY_LIST_KEYS }, tag])) as Hex);
+    return keys.length ? keys.map(k => k.toLowerCase()) : null;
+  } catch { return null; }
+}
+/**
+ * Those of `owners` that are key lists, each with the key taken to sign for it: `signer`'s own where it is listed,
+ * or else the list's first (any listed key's signature costs its check the same). The first sixteen are looked at.
+ */
+export async function keyedOwners(deps: Dependencies, chainId: number, owners: readonly string[], signer?: string | null, tag = 'latest'): Promise<Map<string, string>> {
+  const found = await Promise.all(owners.slice(0, 16).map(async o => [o.toLowerCase(), await keyListKeys(deps, chainId, o, tag)] as const));
+  return new Map(found.flatMap(([o, keys]) => (keys ? [[o, signer && keys.includes(signer.toLowerCase()) ? signer.toLowerCase() : keys[0]] as const] : [])));
+}
+/** The owner among `owners` (the first sixteen) that is a key list with `key` on it: the owner `key` signs for a Safe as. */
+export async function keyListOwnerOf(deps: Dependencies, chainId: number, owners: readonly string[], key: string): Promise<string | undefined> {
+  return [...await keyedOwners(deps, chainId, owners, key)].find(([, taken]) => taken === key.toLowerCase())?.[0];
 }
 
 /**
@@ -394,7 +444,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
   const call = async (data: Hex) => (opts.at && !opts.at.required ? read(data, opts.at.block).catch(() => read(data, 'latest')) : read(data, opts.at?.block ?? 'latest'));
   const before = config(await Promise.all(reads(safe).map(r => call(r.data).catch(() => undefined))));
   if (!before || before.partial) return null; // not a readable Safe
-  let exec: SimulationRequest, signedByPasskey: SafeRun['passkey'] = false, approved = 0;
+  let exec: SimulationRequest, signedByPasskey: SafeRun['passkey'] = false, approved = 0, keyLists = 0;
   if (opts.request) exec = { ...opts.request, account: safe, ...(given && { stateOverrides: mergeOverrides(given, opts.request.stateOverrides) }) };
   else {
     // The transaction's hash at the Safe's current nonce, as execTransaction computes it.
@@ -412,11 +462,18 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     // A Zeal passkey owner checks the passkey's P-256 signature itself, in Solidity, with no verifier to stand in at:
     // it signs a real assertion, by a passkey made up for the run (see zealStandIn).
     const zeal = verifiers ? null : await zealStandIn(deps, chainId, executor, { safe, hash, singleton: before.singleton, entryPoints: SAFE_OP_ENTRY_POINTS });
-    const approvals = approvalsFor(before, hash, { owner: executor, signature: STUB_SIGNATURE, ...(passkey ? { contract: safeWebAuthnStub() } : zeal && { contract: zeal.contract }) }, true);
+    // An owner that is a key list (KeyListSigner) signs as a contract with one of its keys' signatures, the signing
+    // owner and the others alike: each is given a stand-in for a key's (the executor's own where it is listed), which
+    // the replaced ecrecover attributes to that key, so the list's own check runs.
+    const tag = opts.at?.required ? opts.at.block : 'latest';
+    const keyed = await keyedOwners(deps, chainId, thresholdSigners(before.owners, before.threshold, executor), opts.executor, tag);
+    const ownKey = passkey || zeal ? undefined : keyed.get(executor);
+    const approvals = approvalsFor(before, hash, { owner: executor, signature: STUB_SIGNATURE, ...(passkey ? { contract: safeWebAuthnStub() } : zeal ? { contract: zeal.contract } : ownKey && { contract: STUB_SIGNATURE }) }, true, keyed);
     if (!approvals) return null;
     const { stateDiff, signatures } = approvals;
     approved = Object.keys(stateDiff).length;
-    const standIn = ecdsaStandIn(executor, hash, chainId, approvals.cosigners);
+    keyLists = thresholdSigners(before.owners, before.threshold, executor).filter(o => keyed.has(o)).length;
+    const standIn = ecdsaStandIn(ownKey ?? executor, hash, chainId, approvals.cosigners);
     if (passkey) signedByPasskey = true;
     else if (zeal) signedByPasskey = 'inline';
     exec = { chainId, from: executor, account: safe, to: safe, value: 0n, accessList: [...standIn.accessList!, ...(passkey?.accessList ?? []), ...(zeal?.warm ?? []).map(address => ({ address, storageKeys: [] }))],
@@ -495,7 +552,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     const read = there && config(there.map(r => (r.status === 'success' ? r.returnData as Hex : undefined)));
     if (read && !read.partial) was = read;
   }
-  return { result, executed, before: was, after, ...(priced && { priced }), ...(funded && { funded }), ...(approved && { approved }), requests, ...(signedByPasskey && { passkey: signedByPasskey }) };
+  return { result, executed, before: was, after, ...(priced && { priced }), ...(funded && { funded }), ...(approved && { approved }), ...(keyLists && { keyLists }), requests, ...(signedByPasskey && { passkey: signedByPasskey }) };
 }
 
 const SAFE_FACTORY = parseAbi([

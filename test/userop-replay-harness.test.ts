@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -239,6 +239,28 @@ test("Where a run's events first part from a receipt's: the event, whose it is, 
   assert.equal(firstDifference(receipt, [transfer(USDT, ACCOUNT, SAFE, 400n)], ENTRY_POINT), `event 1 (${USDT} 0xddf252ad): its indexed values differ`);
   // A word too large for an amount is shown in hex.
   assert.match(firstDifference([{ address: POOL, topics: [SWAP], data: `0x${'ff'.repeat(32)}` }], [{ address: POOL, topics: [SWAP], data: amount(1n) }], ENTRY_POINT) ?? '', /word 1 is 0xf{64} in the receipt and 1 in the run$/);
+});
+
+test('A replay a second late whose preview has what the mined operation has there, not what the receipt has, is the second’s', () => {
+  // BNB Chain, 2026-12-03: a swap with no minimum, 0.09% over its receipt in the token bought.
+  const TOKEN = '0xa184d5ad47c9e756117c6590371bee0d0d477777', OTHER = '0x55d398326f99059ff775485246999027b3197955';
+  const diffs: Compared[] = [{ token: TOKEN, actual: '52526888147565958192', simulated: '52573989273220009592' }];
+  const moved = (...of: [string, bigint][]) => new Map(of);
+  // The mined operation, run where the preview ran, bought what the preview shows.
+  assert.equal(lateAsMined(diffs, moved([TOKEN, 52573989273220009592n])), true);
+  assert.equal(lateAsMined([{ ...diffs[0], token: TOKEN.toUpperCase().replace('0X', '0x') }], moved([TOKEN, 52573989273220009592n])), true);
+  // It bought what the receipt says, or something else again: the preview's difference is its own.
+  assert.equal(lateAsMined(diffs, moved([TOKEN, 52526888147565958192n])), false);
+  assert.equal(lateAsMined(diffs, moved([TOKEN, 52573989273220009591n])), false);
+  assert.equal(lateAsMined(diffs, moved()), false);
+  // Every token that differs has to be so: one of two isn't enough.
+  const two: Compared[] = [...diffs, { token: OTHER, actual: '-1000', simulated: '-1003' }];
+  assert.equal(lateAsMined(two, moved([TOKEN, 52573989273220009592n], [OTHER, -1003n])), true);
+  assert.equal(lateAsMined(two, moved([TOKEN, 52573989273220009592n], [OTHER, -1000n])), false);
+  // A token of another account's (its events aren't read for the run), no run made, or nothing differing: not said.
+  assert.equal(lateAsMined([{ ...diffs[0], account: '0x00000000000000000000000000000000000000aa' }], moved([TOKEN, 52573989273220009592n])), false);
+  assert.equal(lateAsMined(diffs, undefined), false);
+  assert.equal(lateAsMined([], moved([TOKEN, 52573989273220009592n])), false);
 });
 
 test('A preview that differs as the mined operation does under its stand-ins: the earlier transactions’ doing, or the operation’s own', () => {

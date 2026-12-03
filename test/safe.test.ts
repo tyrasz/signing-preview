@@ -967,6 +967,142 @@ test('A SafeOp run whole lists the native coin its calls send, without the gas p
   // An owner with a key (no code, or an EIP-7702 delegation, whose account still signs with it): nothing of the kind.
   const keyed = (code: string): Dependencies => { const d = env(true); return { ...d, rpc: { has: () => true, call: async (c: number, m: string, ps: unknown[]) => (m === 'eth_getCode' && String(ps[0]).toLowerCase() === OWNERS[0].toLowerCase() ? code : d.rpc!.call(c, m, ps)) } } as Dependencies; };
   for (const code of ['0x', `0xef0100${'ab'.repeat(20)}`]) assert.ok(!codes(await run(keyed(code))).includes('safe_owner_contract'), code);
+
+  // An owner that is a key list (KeyListSigner, known by its code) signs as a contract, with the signature of any key
+  // on its list: it is given a stand-in for one's, which the replaced ecrecover attributes to that key, so that the
+  // list's own check is in the run.
+  const { KEY_LIST_SIGNER_CODES } = await import('../src/safe-sim.ts');
+  const { STUB_SIGNATURE, stubSignature } = await import('../src/erc4337-sim.ts');
+  const { keccak256: k256 } = await import('viem');
+  const LIST_CODE = '0x6001600255', KEY = '0x8ec77300a6050b86e5d3ea429b9eb91d13ddd92a', KEY2 = '0x00000000000000000000000000000000000000aa', RECOVER = '0x0000000000000000000000000000000000000001';
+  const pad = (v: string | bigint) => (typeof v === 'bigint' ? v.toString(16) : v.slice(2)).padStart(64, '0');
+  // A node where `list` is a key list with these keys, no other address has code, and `strangers` aren't owners.
+  const withList = (list: string, keys: string[], strangers: string[] = []) => {
+    const d = env(true), sent: SimulationRequest[] = [];
+    const call = async (c: number, m: string, ps: unknown[]) => {
+      const q = ps[0] as { to?: string; data?: string };
+      if (m === 'eth_getCode') return String(ps[0]).toLowerCase() === list ? LIST_CODE : '0x';
+      if (m === 'eth_call' && q.to?.toLowerCase() === list && q.data === '0x307540f6') return enc([{ type: 'address[]' }], [keys as Hex[]]);
+      if (m === 'eth_call' && q.data?.startsWith('0x2f54bf6e') && strangers.some(x => q.data!.endsWith(x.slice(2)))) return word(0n);
+      return d.rpc!.call(c, m, ps);
+    };
+    return { sent, d: { ...d, rpc: { has: () => true, call }, simulator: { simulate: async (r: SimulationRequest) => { sent.push(r); return d.simulator!.simulate(r); }, simulateBatch: async (rs: SimulationRequest[]) => { sent.push(...rs); return d.simulator!.simulateBatch!(rs); } } } as Dependencies };
+  };
+  const as = (who: string, d: Dependencies) => previewRequest({ method: 'eth_signTypedData_v4', params: [who, JSON.stringify({ ...SAFE_OP_V03, message: { ...SAFE_OP_V03.message, ...sendHalf } })] }, { now: NOW }, d);
+  KEY_LIST_SIGNER_CODES.add(k256(LIST_CODE));
+  try {
+    // The other owner the threshold needs (0x1000…, the lowest) is a list. Its part of the signatures: the owner, where
+    // its data is, type 0; the signer's stand-in after it (0x2000…); then the data, a stand-in for the list's first key.
+    const co = withList(OWNERS[1], [KEY, KEY2]), q = await run(co.d);
+    assert.ok(!codes(q).includes('safe_owner_contract') && !codes(q).includes('safe_not_owner'), codes(q).join());
+    assert.match(q.decoding.notes.join(' '), /validation \(with a stand-in for your signature, which ecrecover attributes to you, and 1 other owner that is a key list \(KeyListSigner\), given a stand-in for one of its keys' signatures, which its own check takes\)/);
+    const signed = co.sent.filter(r => r.to === EP7 && r.data.includes(`${pad(OWNERS[1])}${pad(130n)}00${STUB_SIGNATURE.slice(2)}${pad(65n)}${stubSignature(1).slice(2)}`));
+    assert.ok(signed.length > 0, 'the list signs as a contract');
+    for (const r of signed) {
+      assert.equal(r.stateOverrides?.[OP_SAFE]?.stateDiff, undefined, 'nothing approved in the Safe');
+      const recover = r.stateOverrides?.[RECOVER]?.code ?? '';
+      assert.ok(recover.includes(OWNERS[0].slice(2)) && recover.includes(KEY.slice(2)) && !recover.includes(OWNERS[1].slice(2)), 'ecrecover stands in for the signer and for the key');
+    }
+    // A wallet whose key is on the list signs as the list (0x1000…), and the other owner the threshold needs approves.
+    const mine = withList(OWNERS[1], [KEY2, KEY], [KEY]), own = await as(KEY, mine.d);
+    assert.ok(!codes(own).includes('safe_not_owner') && !codes(own).includes('safe_owner_contract'), codes(own).join());
+    assert.match(own.decoding.notes.join(' '), /isn't an owner of this Safe itself: it is a key on the list of the owner 0x[0-9a-fA-F…]+, a key list \(KeyListSigner\)/);
+    assert.match(own.decoding.notes.join(' '), /validation \(with a stand-in for your signature given as the owner 0x[0-9a-fA-F…]+'s, a key list \(KeyListSigner\) that signs for the Safe as a contract: its own check runs, and ecrecover attributes the stand-in to you, and 1 other owner approving it on-chain in place of theirs\)/);
+    const listed = mine.sent.filter(r => r.to === EP7 && r.data.includes(`${pad(OWNERS[1])}${pad(130n)}00${pad(OWNERS[0])}${pad(0n)}01${pad(65n)}${STUB_SIGNATURE.slice(2)}`));
+    assert.ok(listed.length > 0, 'the list signs with the stand-in for the wallet\'s key');
+    for (const r of listed) {
+      assert.equal(Object.keys(r.stateOverrides?.[OP_SAFE]?.stateDiff ?? {}).length, 1, 'the other owner approves');
+      assert.ok((r.stateOverrides?.[RECOVER]?.code ?? '').includes(KEY.slice(2)));
+    }
+    // A key that is neither an owner nor on a list: its signature counts for nothing, as before.
+    assert.ok(codes(await as(BOB, withList(OWNERS[1], [KEY], [BOB]).d)).includes('safe_not_owner'));
+  } finally { KEY_LIST_SIGNER_CODES.delete(k256(LIST_CODE)); }
+});
+
+test('A Safe owner that is a key list (KeyListSigner): known by its code, it signs as a contract with a stand-in for one of its keys', async () => {
+  const { decodeFunctionData, encodeAbiParameters: enc, keccak256: k256 } = await import('viem');
+  const { approvalsFor, keyListKeys, keyedOwners, keyListOwnerOf, KEY_LIST_SIGNER_CODES, simulateSafeExecution } = await import('../src/safe-sim.ts');
+  const { STUB_SIGNATURE, stubSignature } = await import('../src/erc4337-sim.ts');
+  const A = '0x1000000000000000000000000000000000000001', B = '0x2000000000000000000000000000000000000002', LIST = '0x3000000000000000000000000000000000000003';
+  const KEY = '0x8ec77300a6050b86e5d3ea429b9eb91d13ddd92a', KEY2 = '0x00000000000000000000000000000000000000aa', HASH = `0x${'ab'.repeat(32)}` as Hex, RECOVER = '0x0000000000000000000000000000000000000001';
+  const pad = (v: string | bigint) => (typeof v === 'bigint' ? v.toString(16) : v.slice(2)).padStart(64, '0');
+  const stub = (k: number) => stubSignature(k).slice(2), approved = (o: string) => `${pad(o)}${pad(0n)}01`, keyed = new Map([[LIST, KEY]]);
+
+  // The signatures. A wallet's key and a list (threshold 2): the key's stand-in, then the list as a contract (the
+  // owner, where its data is, type 0), its data after both: a stand-in of its own, for the replaced ecrecover to
+  // attribute to the list's key. Nothing is approved in the Safe.
+  const two = approvalsFor({ ...base, owners: [LIST, A], threshold: 2n }, HASH, { owner: A, signature: STUB_SIGNATURE }, false, keyed)!;
+  assert.deepEqual([two.stateDiff, two.cosigners], [{}, [{ signature: stubSignature(1), signer: KEY }]]);
+  assert.equal(two.signatures, `0x${stub(0)}${pad(LIST)}${pad(130n)}00${pad(65n)}${stub(1)}`);
+  // With a third owner needed, one with a key: it approves on-chain (a SafeOp's others), or signs too (a SafeTx's).
+  const three = { ...base, owners: [LIST, B, A], threshold: 3n };
+  const apart = approvalsFor(three, HASH, { owner: A, signature: STUB_SIGNATURE }, false, keyed)!;
+  assert.deepEqual([Object.keys(apart.stateDiff).length, apart.cosigners], [1, [{ signature: stubSignature(1), signer: KEY }]]);
+  assert.equal(apart.signatures, `0x${stub(0)}${approved(B)}${pad(LIST)}${pad(195n)}00${pad(65n)}${stub(1)}`);
+  const all = approvalsFor(three, HASH, { owner: A, signature: STUB_SIGNATURE }, true, keyed)!;
+  assert.deepEqual([all.stateDiff, all.cosigners], [{}, [{ signature: stubSignature(1), signer: B }, { signature: stubSignature(2), signer: KEY }]]);
+  assert.equal(all.signatures, `0x${stub(0)}${stub(1)}${pad(LIST)}${pad(195n)}00${pad(65n)}${stub(2)}`);
+  // The list as the signing owner: its data is the signer's stand-in, and the other owner approves.
+  const own = approvalsFor({ ...base, owners: [LIST, A], threshold: 2n }, HASH, { owner: LIST, signature: STUB_SIGNATURE, contract: STUB_SIGNATURE }, false, keyed)!;
+  assert.deepEqual([Object.keys(own.stateDiff).length, own.cosigners], [1, undefined]);
+  assert.equal(own.signatures, `0x${approved(A)}${pad(LIST)}${pad(130n)}00${pad(65n)}${stub(0)}`);
+  // An owner that isn't keyed is untouched by the others being so.
+  assert.equal(approvalsFor(three, HASH, { owner: A, signature: STUB_SIGNATURE }, true)!.signatures, `0x${stub(0)}${stub(1)}${stub(2)}`);
+
+  // Known by its code's hash; its keys read from it (keys()). The key taken to sign for it: the wallet's own where
+  // it is listed, or else the first.
+  const CODE = '0x6001600255';
+  const view = (data: string) => {
+    const sel = data.slice(0, 10);
+    if (sel === '0xa619486e') return enc([{ type: 'address' }], [SINGLETON as Hex]);
+    if (sel === '0xa0e67e2b') return enc([{ type: 'address[]' }], [[LIST, A] as Hex[]]);
+    if (sel === '0xe75235b8') return enc([{ type: 'uint256' }], [2n]);
+    if (sel === '0xaffed0e0') return enc([{ type: 'uint256' }], [7n]);
+    if (sel === '0xd8d11f78') return HASH;
+    if (sel === '0xcc2f8452') return enc([{ type: 'address[]' }, { type: 'address' }], [[], RECOVER]);
+    if (sel === '0x5624b25b') return enc([{ type: 'bytes' }], [`0x${'00'.repeat(32)}`]);
+    if (sel === '0x2f54bf6e') return enc([{ type: 'uint256' }], [0n]);
+    return '0x';
+  };
+  const batches: SimulationRequest[][] = [];
+  const node = (keys: string[]): Dependencies => ({ ...deps,
+    rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
+      const q = p[0] as { to?: string; data?: string };
+      if (m === 'eth_getCode') return p[0] === LIST ? CODE : '0x';
+      if (m !== 'eth_call') return '0x';
+      return q.to === LIST ? (q.data === '0x307540f6' ? enc([{ type: 'address[]' }], [keys as Hex[]]) : '0x') : view(q.data!);
+    } },
+    simulator: { simulate: async () => null, simulateBatch: async rs => { batches.push(rs); return rs.map((r, i) => ({ status: 'success' as const, source: 'mock', transfers: [], returnData: i === 0 ? enc([{ type: 'uint256' }], [1n]) : view(r.data) })); } } });
+  assert.equal(await keyListKeys(node([KEY]), 1, LIST), null, 'code that is not a known build\'s');
+  KEY_LIST_SIGNER_CODES.add(k256(CODE));
+  try {
+    assert.deepEqual(await keyListKeys(node([KEY, KEY2]), 1, LIST), [KEY, KEY2]);
+    assert.equal(await keyListKeys(node([]), 1, LIST), null, 'no key listed: it can sign nothing');
+    assert.equal(await keyListKeys(node([KEY]), 1, A), null, 'an owner with a key');
+    assert.deepEqual([...await keyedOwners(node([KEY, KEY2]), 1, [A, LIST])], [[LIST, KEY]]);
+    assert.deepEqual([...await keyedOwners(node([KEY, KEY2]), 1, [A, LIST], KEY2)], [[LIST, KEY2]]);
+    assert.deepEqual([await keyListOwnerOf(node([KEY, KEY2]), 1, [A, LIST], KEY2), await keyListOwnerOf(node([KEY]), 1, [A, LIST], KEY2)], [LIST, undefined]);
+
+    // A Safe transaction run through execTransaction, by the owner with a key: the list signs with it, as a contract.
+    const EXEC = parseAbi(['function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures) payable returns (bool)']);
+    const tx = { safe: SAFE, to: USDC, value: 0n, data: transfer, operation: 0, safeTxGas: 0n, baseGas: 0n, gasPrice: 0n, gasToken: ZERO, refundReceiver: ZERO };
+    const signatures = () => decodeFunctionData({ abi: EXEC, data: batches.at(-1)![0].data as Hex }).args[9], recover = () => batches.at(-1)![0].stateOverrides?.[RECOVER]?.code ?? '';
+    const byKey = await simulateSafeExecution(tx, 1, node([KEY, KEY2]), { executor: A });
+    assert.equal(byKey?.keyLists, 1);
+    assert.equal(signatures(), two.signatures);
+    assert.equal(batches.at(-1)![0].stateOverrides?.[SAFE], undefined);
+    assert.ok(recover().includes(A.slice(2)) && recover().includes(KEY.slice(2)) && !recover().includes(LIST.slice(2)));
+    // With no executor named, the first owner signs: the list, with a stand-in for its first key's signature, and the
+    // owner with a key with one of its own.
+    const byList = await simulateSafeExecution(tx, 1, node([KEY, KEY2]));
+    assert.equal(byList?.keyLists, 1);
+    assert.equal(signatures(), `0x${stub(1)}${pad(LIST)}${pad(130n)}00${pad(65n)}${stub(0)}`);
+    assert.ok(recover().includes(A.slice(2)) && recover().includes(KEY.slice(2)) && !recover().includes(LIST.slice(2)));
+    // The preview says so. (ALICE, asked to sign, is neither an owner nor on the list.)
+    const p = await sign({ to: USDC, data: transfer }, node([KEY, KEY2]));
+    assert.match(p.decoding.notes.join(' '), /signed by enough owners \(stand-ins for their signatures, each taken as its owner's; one of them is a key list \(KeyListSigner\), which signs as a contract: the stand-in is taken as one of its keys', after its own check\)/);
+    assert.ok(codes(p).includes('safe_not_owner'));
+  } finally { KEY_LIST_SIGNER_CODES.delete(k256(CODE)); }
 });
 
 // A Safe whose views answer for these owners (threshold 1), for the two tests below.
