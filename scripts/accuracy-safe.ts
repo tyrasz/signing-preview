@@ -27,7 +27,7 @@ import { replayContext, ReplayError, requestOf } from '../src/replay.ts';
 import { readConfig, SAFE_SINGLETONS } from '../src/safe-sim.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
 import type { Preview, SimulationRequest, SimulationResult } from '../src/types.ts';
-import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differingTokens, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), BLOCKS = Number(arg('blocks', '100')), FOLLOW = Number(arg('follow', '0')), MAX = Number(arg('max', '40'));
@@ -336,7 +336,7 @@ const lines = [
   `  signed as: ${(['the sender', 'a signer of it', "the Safe's first owner"] as const).map(s => `${rows.filter(r => r.signer === s).length} ${s}`).join(', ')}`,
   ...Object.entries(skipped).map(([why, n]) => `  skipped: ${n} ${why}`),
   ...(blind ? [`  NOT LOOKED AT: ${blind}`] : []),
-  ...rows.filter(r => r.differs.length).map(r => `  DIFFERS ${r.hash} (${r.version}, ${r.threshold} of ${r.owners}): ${r.differs.join(', ')}${r.differs.includes('outcome') ? ` (receipt ${r.actual}, preview ${r.preview}${r.how ? `: ${r.how}` : ''})` : ''}`),
+  ...rows.filter(r => r.differs.length).map(r => `  DIFFERS ${r.hash} (${r.version}, ${r.threshold} of ${r.owners}): ${r.differs.join(', ')}${r.differs.includes('outcome') ? ` (receipt ${r.actual}, preview ${r.preview}${r.how ? `: ${r.how}` : ''})` : ''}${r.differs.includes('tokens') ? ` (${differingTokens(r.tokens)})` : ''}`),
 ];
 console.log(`\n${lines.join('\n')}`);
 if (OUT) writeFileSync(OUT, JSON.stringify({ chainId: CHAIN, generatedAt: new Date().toISOString(), rows, skipped }, null, 1));

@@ -27,7 +27,7 @@ import { replayContext, ReplayError, requestOf } from '../src/replay.ts';
 import { batchCalls } from '../src/evm/smart-account.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
-import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differingTokens, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), BLOCKS = Number(arg('blocks', '100')), FOLLOW = Number(arg('follow', '0')), MAX = Number(arg('max', '40'));
@@ -272,7 +272,7 @@ const lines = [
   `  ${rows.filter(r => r.calls > 1).length} of several calls, ${rows.filter(r => r.calls === 1).length} of one; ${rows.filter(r => r.sentBy === 'the account').length} sent by the account, ${rows.filter(r => r.sentBy === 'a relayer').length} by a relayer; ${delegates.length} kind${delegates.length === 1 ? '' : 's'} of account code`,
   ...Object.entries(skipped).map(([why, n]) => `  skipped: ${n} ${why}`),
   ...(blind ? [`  NOT LOOKED AT: ${blind}`] : []),
-  ...rows.filter(r => r.differs.length).map(r => `  DIFFERS ${r.hash} (${r.calls} call${r.calls === 1 ? '' : 's'}, ${r.format}, code ${r.delegate}): ${r.differs.join(', ')}${r.differs.includes('outcome') ? ` (the preview: ${r.how})` : ''}`),
+  ...rows.filter(r => r.differs.length).map(r => `  DIFFERS ${r.hash} (${r.calls} call${r.calls === 1 ? '' : 's'}, ${r.format}, code ${r.delegate}): ${r.differs.join(', ')}${r.differs.includes('outcome') ? ` (the preview: ${r.how})` : ''}${r.differs.includes('tokens') ? ` (${differingTokens(r.tokens)})` : ''}`),
 ];
 console.log(`\n${lines.join('\n')}`);
 if (OUT) writeFileSync(OUT, JSON.stringify({ chainId: CHAIN, generatedAt: new Date().toISOString(), rows, skipped }, null, 1));

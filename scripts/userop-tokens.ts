@@ -1,6 +1,6 @@
 // The token side of scripts/accuracy-4337.ts: what an operation's part of its receipt moved, account by account,
 // set against what its preview shows moving.
-import { NATIVE_LOG_ADDRESS } from '../src/simulation.ts';
+import { NATIVE_LOG_ADDRESS, parseLogs } from '../src/simulation.ts';
 
 export const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 /** WETH-style wrappers' Deposit(dst, wad) and Withdrawal(src, wad): their balance changes without a Transfer. */
@@ -8,7 +8,7 @@ export const DEPOSIT = '0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c
 
 export type Log = { address: string; topics: readonly string[]; data: string };
 /** An asset change as a preview reports it (src/types.ts AssetChange), the fields compared here. */
-export type Shown = { account?: string; asset?: string; raw?: string; direction: string; basis?: string };
+export type Shown = { account?: string; asset?: string; raw?: string; direction: string; basis?: string; /** An NFT's: its standard and token ID. */ standard?: string; tokenId?: string };
 /**
  * Where a run's events first part from a receipt's, in a line: which event, whose it is, and the words of its data
  * that differ (three at most). The events of `skip` are left out of both (the EntryPoint's own, whose gas figures
@@ -33,7 +33,7 @@ export function firstDifference(receipt: readonly Log[], run: readonly Log[], sk
 }
 
 /** A compared token: the account's (`account` only for another than the operation's), what moved, what the preview has. */
-export type Compared = { token: string; actual: string; simulated: string; account?: string };
+export type Compared = { token: string; actual: string; simulated: string; account?: string; /** For an ERC-1155 token: the ID the amounts are of (each ID is an asset of its own). */ id?: string };
 
 /**
  * Whose the difference is, where a preview's token amounts differ from the receipt's and the mined operation, run
@@ -91,10 +91,38 @@ export async function movedBy(own: readonly Log[], account: string, isToken: (ad
 }
 
 /**
+ * An account's NFT movements in a receipt's logs, read as the previewer reads a run's (parseLogs): an ERC-721
+ * collection's by how many of its tokens came or went (keyed by the collection: which one a mint makes can follow
+ * from what ran before it), an ERC-1155 token's by ID (`collection#id`: each ID is an asset of its own, an amount of
+ * it moving).
+ */
+export function nftsMovedBy(own: readonly Log[], account: string): Map<string, bigint> {
+  const moved = new Map<string, bigint>();
+  for (const t of parseLogs(own.map(l => ({ address: l.address, topics: [...l.topics], data: l.data }))).nftTransfers) {
+    const key = t.standard === 'erc1155' ? `${t.collection}#${t.tokenId}` : t.collection;
+    if (t.from.toLowerCase() === account) moved.set(key, (moved.get(key) ?? 0n) - t.amount);
+    if (t.to.toLowerCase() === account) moved.set(key, (moved.get(key) ?? 0n) + t.amount);
+  }
+  for (const [k, v] of moved) if (v === 0n) moved.delete(k);
+  return moved;
+}
+/** An account's token movements in a receipt's logs, fungible and not: movedBy's and nftsMovedBy's, under the keys compareTokens compares by (keyOf). */
+export async function allMovedBy(own: readonly Log[], account: string, isToken: (address: string) => Promise<boolean>): Promise<Map<string, bigint>> {
+  return new Map([...await movedBy(own, account, isToken), ...nftsMovedBy(own, account)]);
+}
+/** What a compared token's movements are kept under: the token, and for an ERC-1155 token its ID too. */
+export const keyOf = (t: Pick<Compared, 'token' | 'id'>): string => (t.id === undefined ? t.token.toLowerCase() : `${t.token.toLowerCase()}#${t.id}`);
+
+/**
  * What the preview shows moving, account by account, against what the receipt moved for each: the operation's
  * account's (`sender`), and any other account's the preview shows (a Safe the account sends a transaction to: the
  * Safe's changes, as a Safe execution's preview has them). Only simulated movements: a preview whose calls revert
  * shows what they ask for (basis 'requested'), with a warning.
+ * NFTs are compared as the receipt logs them. A preview's ERC-1155 changes were once summed under their contract
+ * and set against the receipt's ERC-20 Transfers alone, of which such a contract logs none: a batch on Polygon
+ * (2026-12-04) redeeming two outcome tokens of a prediction market, 3,636,364 of one ID and 17,507,143 of another,
+ * was a difference for what its preview showed going against nothing. (Its state was gone by the time it was looked
+ * at; a batch of the same kind replayed live after, compared by ID, has the receipt's amount for each.)
  */
 export async function compareTokens(own: readonly Log[], sender: string, changes: readonly Shown[], isToken: (address: string) => Promise<boolean>): Promise<Compared[]> {
   const shown = changes.filter(c => c.asset && c.asset !== 'native' && c.raw && c.basis !== 'requested');
@@ -102,12 +130,15 @@ export async function compareTokens(own: readonly Log[], sender: string, changes
   const accounts = [sender, ...new Set(shown.map(accountOf).filter(a => a !== sender))];
   const tokens: Compared[] = [];
   for (const account of accounts) {
-    const moved = await movedBy(own, account, isToken), simulated = new Map<string, bigint>();
+    const moved = await allMovedBy(own, account, isToken), simulated = new Map<string, bigint>();
     for (const c of shown.filter(x => accountOf(x) === account)) {
-      const token = c.asset!.toLowerCase();
-      simulated.set(token, (simulated.get(token) ?? 0n) + (c.direction === 'out' ? -1n : 1n) * BigInt(c.raw!));
+      const key = keyOf({ token: c.asset!, ...(c.standard === 'erc1155' && c.tokenId !== undefined && { id: BigInt(c.tokenId).toString() }) });
+      simulated.set(key, (simulated.get(key) ?? 0n) + (c.direction === 'out' ? -1n : 1n) * BigInt(c.raw!));
     }
-    for (const t of new Set([...moved.keys(), ...simulated.keys()])) tokens.push({ token: t, actual: (moved.get(t) ?? 0n).toString(), simulated: (simulated.get(t) ?? 0n).toString(), ...(account !== sender && { account }) });
+    for (const k of new Set([...moved.keys(), ...simulated.keys()])) {
+      const [token, id] = k.split('#');
+      tokens.push({ token, ...(id !== undefined && { id }), actual: (moved.get(k) ?? 0n).toString(), simulated: (simulated.get(k) ?? 0n).toString(), ...(account !== sender && { account }) });
+    }
   }
   return tokens;
 }
@@ -172,7 +203,7 @@ export const offBy = (t: Compared): boolean => { const d = BigInt(t.actual) - Bi
  */
 export async function heldToBalance(tokens: (Compared & { balance?: string; unjudged?: string })[], account: string, others: readonly { logs: readonly Log[] }[], balanceOf: (token: string, when: 'before' | 'after') => Promise<bigint>): Promise<void> {
   const abs = (x: bigint) => (x < 0n ? -x : x);
-  for (const t of tokens.filter(t => offBy(t) && !t.account)) {
+  for (const t of tokens.filter(t => offBy(t) && !t.account && t.id === undefined)) {
     if (others.some(r => r.logs.some(l => l.address.toLowerCase() === t.token && l.topics[0] === TRANSFER && l.topics.slice(1).some(x => `0x${x.slice(26)}`.toLowerCase() === account)))) { t.unjudged = 'another transaction of the block moved the token for the account'; continue; }
     try {
       const [b0, b1] = await Promise.all([balanceOf(t.token, 'before'), balanceOf(t.token, 'after')]);
@@ -221,6 +252,15 @@ export const stateGone = (e: unknown): boolean => /missing trie node|header not 
 
 /** Whether a compared token is a difference: its amounts apart, and neither its balance nor a reason not to judge it says otherwise. */
 export const differsIn = (t: Compared & { balance?: string; unjudged?: string }): boolean => offBy(t) && t.balance === undefined && !t.unjudged;
+/**
+ * The amounts a preview has otherwise than its receipt, for the line of a run's log that names it (six at most): the
+ * log is what is at hand once the state is gone, and "tokens" alone left a batch's difference to be worked out from
+ * its receipt.
+ */
+export const differingTokens = (tokens: readonly (Compared & { balance?: string; unjudged?: string })[]): string => {
+  const off = tokens.filter(differsIn);
+  return `${off.slice(0, 6).map(t => `${t.token}${t.id === undefined ? '' : ` #${t.id}`}${t.account ? ` of ${t.account}` : ''}: the receipt ${t.actual}, the preview ${t.simulated}`).join('; ')}${off.length > 6 ? `; and ${off.length - 6} more` : ''}`;
+};
 
 /** Reasons, each with how many times it was given, the most given first: `2 "a", 1 "b"`. */
 export function tally(reasons: readonly string[]): string {
@@ -258,8 +298,8 @@ export async function controlAgrees(tokens: readonly (Compared & { balance?: str
   const off = tokens.filter(differsIn), moved = new Map<string, Map<string, bigint>>();
   for (const t of off) {
     const who = (t.account ?? account).toLowerCase();
-    if (!moved.has(who)) moved.set(who, await movedBy(logs, who, isToken));
-    const d = (moved.get(who)!.get(t.token.toLowerCase()) ?? 0n) - BigInt(t.simulated);
+    if (!moved.has(who)) moved.set(who, await allMovedBy(logs, who, isToken));
+    const d = (moved.get(who)!.get(keyOf(t)) ?? 0n) - BigInt(t.simulated);
     if ((d < 0n ? -d : d) > 2n) return false;
   }
   return off.length > 0;

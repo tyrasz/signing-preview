@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differsIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -36,6 +36,47 @@ test("The account's own: Transfers and a token's Deposit; a preview's requested 
     { account: ACCOUNT, asset: WETH, raw: '7', direction: 'in', basis: 'requested' },
   ], async a => a === WETH);
   assert.deepEqual(tokens, [{ token: USDT, actual: '-5', simulated: '-5' }, { token: WETH, actual: '7', simulated: '0' }]);
+});
+
+test("NFTs are compared as the receipt logs them: an ERC-1155 token's by ID, an ERC-721 collection's by how many came or went", async () => {
+  // A batch on Polygon (0x5339…3761, 2026-12-04): two outcome tokens of a prediction market redeemed, one ID paying
+  // nothing and the other one for one. Its account's part of the receipt, as logged.
+  const WHO = '0x17dea5a4fcc9056edc127bb6b0ac931c87accb7b', CTF = '0x006f54f7f9a22e0000cc2ab60031000000ae9fef', PAID = '0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb';
+  const REDEEMER = '0x12121212006e4cd160d18e3f00711da5c3372600', ADAPTER = '0x1000008dd9001b968442c1000017eae6e0da00ba', ZERO = `0x${'0'.repeat(40)}`;
+  const SINGLE = '0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62';
+  const LOST = BigInt(`0x016ecedb3388dc49d7433e26449263198d${'0'.repeat(30)}`), WON = LOST + 1n;
+  const single = (operator: string, from: string, to: string, id: bigint, v: bigint): Log => ({ address: CTF, topics: [SINGLE, word(operator), word(from), word(to)], data: `${amount(id)}${amount(v).slice(2)}` });
+  const own: Log[] = [
+    single(REDEEMER, WHO, ADAPTER, LOST, 3_636_364n), transfer(PAID, ZERO, WHO, 0n), single(ADAPTER, ADAPTER, ZERO, LOST, 3_636_364n),
+    single(REDEEMER, WHO, ADAPTER, WON, 17_507_143n), transfer(PAID, ZERO, WHO, 17_507_143n), single(ADAPTER, ADAPTER, ZERO, WON, 17_507_143n),
+  ];
+  // What its preview shows, as a preview reports NFTs (src/evm/effects.ts, nftChanges): each ID a change of its own.
+  const erc1155 = (id: bigint, raw: string, direction = 'out') => ({ asset: CTF, raw, direction, basis: 'simulated_events', standard: 'erc1155', tokenId: id.toString() });
+  const shown = [erc1155(LOST, '3636364'), erc1155(WON, '17507143'), { asset: PAID, raw: '17507143', direction: 'in', basis: 'simulated_state', standard: 'erc20' }];
+  const tokens = await compareTokens(own, WHO, shown, isToken);
+  assert.deepEqual(tokens, [
+    { token: PAID, actual: '17507143', simulated: '17507143' },
+    { token: CTF, id: LOST.toString(), actual: '-3636364', simulated: '-3636364' },
+    { token: CTF, id: WON.toString(), actual: '-17507143', simulated: '-17507143' },
+  ]);
+  assert.ok(!tokens.some(differsIn));
+  // An ID the preview has otherwise than the receipt is that ID's difference, named with it; one it leaves out, too.
+  const off = await compareTokens(own, WHO, [erc1155(LOST, '3636364'), erc1155(WON, '17507000'), shown[2]], isToken);
+  assert.deepEqual(off.filter(differsIn), [{ token: CTF, id: WON.toString(), actual: '-17507143', simulated: '-17507000' }]);
+  assert.equal(differingTokens(off), `${CTF} #${WON}: the receipt -17507143, the preview -17507000`);
+  assert.deepEqual((await compareTokens(own, WHO, [erc1155(WON, '17507143'), shown[2]], isToken)).filter(differsIn), [{ token: CTF, id: LOST.toString(), actual: '-3636364', simulated: '0' }]);
+  // The mined transaction run where the preview ran is counted the same way (the control: controlAgrees).
+  assert.deepEqual([...await allMovedBy(own, WHO, isToken)], [[PAID, 17_507_143n], [`${CTF}#${LOST}`, -3_636_364n], [`${CTF}#${WON}`, -17_507_143n]]);
+  assert.equal(await controlAgrees(off, own, WHO, isToken), false);
+  assert.equal(await controlAgrees(off, own.map(l => (l === own[3] ? single(REDEEMER, WHO, ADAPTER, WON, 17_507_000n) : l)), WHO, isToken), true);
+  // An ERC-721 collection: how many of its tokens came or went, whichever they are (a mint's ID can follow from what
+  // ran before it). Two minted and one sent on is one more held, as the preview's three changes add up to.
+  const NFT = '0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d', minted = (to: string, id: bigint, from = ZERO): Log => ({ address: NFT, topics: [TRANSFER, word(from), word(to), amount(id)], data: '0x' });
+  const erc721 = (id: bigint, direction: string) => ({ asset: NFT, raw: '1', direction, basis: 'simulated_events', standard: 'erc721', tokenId: id.toString() });
+  const mints = [minted(WHO, 41n), minted(WHO, 42n), minted(OTHER, 41n, WHO)];
+  assert.deepEqual(await compareTokens(mints, WHO, [erc721(41n, 'in'), erc721(42n, 'in'), erc721(41n, 'out')], isToken), [{ token: NFT, actual: '1', simulated: '1' }]);
+  assert.deepEqual(await compareTokens(mints, WHO, [erc721(43n, 'in')], isToken), [{ token: NFT, actual: '1', simulated: '1' }]);
+  assert.deepEqual(await compareTokens(mints, WHO, [], isToken), [{ token: NFT, actual: '1', simulated: '0' }]);
 });
 
 test("A token's Transfers to and from an account, for telling whether a run moved it as the receipt did", () => {
