@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { extname, join, normalize, sep } from 'node:path';
@@ -17,6 +18,7 @@ import { HYPERLEND } from './evm/hyperlend.ts';
 import { JsonRpcClient } from './rpc.ts';
 import { ChainedPrices, ChainlinkPrices, HyperliquidPrices } from './prices.ts';
 import { ChainedTokenRegistry, OnchainTokenRegistry, TokenListRegistry } from './tokens.ts';
+import { errorPlace, previewFacts, RequestMetrics, type PreviewFacts, type RequestLogEntry, type RequestRoute } from './request-log.ts';
 import { ChainedSignatures, ContractAbiResolver, EtherscanAbiSource, FourByteSignatures, OpenChainSignatures, SourcifyAbiSource, type AbiSource } from './abi.ts';
 
 /** The package root, where demo/ and openapi.json live: one level above src/, three above dist/lib/src/. */
@@ -54,31 +56,82 @@ export interface ServerOptions {
    */
   previewTimeoutMs?: number;
   replayTimeoutMs?: number;
+  /**
+   * Called once for each request, when its answer has ended (or its caller has gone away): the route, the status and
+   * error code, how long it took, and for a preview what kind it was and how it went (RequestLogEntry). Nothing of
+   * the request is in it: no address, amount, origin or message, and not the caller's address either. What it throws
+   * is dropped.
+   */
+  onRequest?: (entry: RequestLogEntry) => void;
+  /**
+   * Called with what was thrown when a request is answered `500 INTERNAL`, and the ID and route of that request.
+   * Unlike `onRequest`'s record, an error's message can quote the request it was thrown over: keep it accordingly.
+   */
+  onError?: (error: unknown, request: { id: string; route: RequestRoute }) => void;
+  /**
+   * Keep counts of the requests answered and serve them at `GET /v1/metrics` in Prometheus's text format
+   * (RequestMetrics). Off by default: the route is open to whoever can reach the server, as every route is.
+   */
+  metrics?: boolean;
 }
+export { RequestMetrics, previewFacts, type PreviewFacts, type RequestLogEntry, type RequestRoute };
 /** How long a preview may take unless the server is told otherwise: most are ready within two seconds. */
 export const PREVIEW_TIMEOUT_MS = 30_000;
 /** ...and a replay, or a preview on a past block. */
 export const REPLAY_TIMEOUT_MS = 120_000;
 
+/** What is known of a request so far, for its record (RequestLogEntry). */
+interface Seen { route: RequestRoute; code?: string; requestBytes: number; responseBytes: number; preview?: PreviewFacts; error?: { name: string; at: string[] } }
+const seen = new WeakMap<ServerResponse, Seen>();
+/** A request's record, to add to (a throwaway one for a response that isn't the server's own). */
+const note = (res: ServerResponse): Seen => seen.get(res) ?? { route: 'other', requestBytes: 0, responseBytes: 0 };
+const HTTP_METHODS = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
+
 export function createPreviewServer(options: ServerOptions) {
   const cors = options.corsOrigin ?? '*';
+  const metrics = options.metrics ? new RequestMetrics() : undefined;
+  let inFlight = 0;
   return createServer(async (req, res) => {
+    const arrived = Date.now(), started = performance.now(), id = randomUUID();
+    const s: Seen = { route: 'other', requestBytes: 0, responseBytes: 0 };
+    seen.set(res, s);
+    inFlight++;
+    // 'close' comes once, after the answer's end or when the connection went first.
+    res.once('close', () => {
+      inFlight--;
+      if (!metrics && !options.onRequest) return;
+      const entry: RequestLogEntry = {
+        time: new Date(arrived).toISOString(), id, route: s.route, httpMethod: HTTP_METHODS.has(req.method ?? '') ? req.method as RequestLogEntry['httpMethod'] : 'OTHER',
+        status: res.headersSent ? res.statusCode : 0, ...(s.code !== undefined && { code: s.code }), durationMs: Math.round((performance.now() - started) * 10) / 10,
+        requestBytes: s.requestBytes, responseBytes: s.responseBytes, ...(!res.writableFinished && { aborted: true as const }), ...(s.preview && { preview: s.preview }), ...(s.error && { error: s.error }),
+      };
+      metrics?.record(entry);
+      try { options.onRequest?.(entry); } catch { /* a log that fails is not the request's failure */ }
+    });
+    const at = (route: RequestRoute) => { s.route = route; return true; };
+    res.setHeader('x-request-id', id);
     res.setHeader('access-control-allow-origin', cors);
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
     res.setHeader('access-control-allow-headers', 'content-type');
+    res.setHeader('access-control-expose-headers', 'x-request-id');
     res.setHeader('access-control-max-age', '600');
     try {
-      const url = new URL(req.url ?? '/', 'http://localhost');
-      if (req.method === 'OPTIONS') return void res.writeHead(204).end();
-      if (req.method === 'GET' && url.pathname === '/v1/health') return json(res, 200, { status: 'ok' });
-      if (req.method === 'GET' && url.pathname === '/v1/openapi.json') return json(res, 200, openApiDocument());
-      if (req.method === 'POST' && url.pathname === '/v1/preview') return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS });
-      if (req.method === 'POST' && url.pathname === '/v1/replay') return await handleReplay(req, res, options.deps, options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS);
-      if (req.method === 'GET' && url.pathname === '/v1/samples' && options.samples) return json(res, 200, options.samples());
-      if (req.method === 'GET' && options.serveDemo && url.pathname === '/demo/config.json') return json(res, 200, { data: options.demoData ?? 'mock' });
-      if (req.method === 'GET' && options.serveDemo) return await serveStatic(url.pathname, res);
+      // (A target that is no path, "//" or "/\", was the server's error, a 500, where the URL was read.)
+      let url: URL;
+      try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'The request\'s target is not a path' } }); }
+      if (req.method === 'OPTIONS' && at('preflight')) return void res.writeHead(204).end();
+      if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { status: 'ok' });
+      if (req.method === 'GET' && url.pathname === '/v1/openapi.json' && at('openapi')) return json(res, 200, openApiDocument());
+      if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight }), 'text/plain; version=0.0.4; charset=utf-8');
+      if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS });
+      if (req.method === 'POST' && url.pathname === '/v1/replay' && at('replay')) return await handleReplay(req, res, options.deps, options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS);
+      if (req.method === 'GET' && url.pathname === '/v1/samples' && options.samples && at('samples')) return json(res, 200, options.samples());
+      if (req.method === 'GET' && options.serveDemo && url.pathname === '/demo/config.json' && at('demo')) return json(res, 200, { data: options.demoData ?? 'mock' });
+      if (req.method === 'GET' && options.serveDemo && (!/^\/($|demo\/|dist\/)/.test(url.pathname) || at('demo'))) return await serveStatic(url.pathname, res);
       return json(res, 404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
     } catch (error) {
+      s.error = errorPlace(error, ROOT);
+      try { options.onError?.(error, { id, route: s.route }); } catch { /* as above */ }
       if (!res.headersSent) json(res, 500, { error: { code: 'INTERNAL', message: error instanceof Error ? error.message : 'Internal error' } });
     }
   });
@@ -87,7 +140,7 @@ export function createPreviewServer(options: ServerOptions) {
 async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limits: { latest: number; past: number }) {
   if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
   let body: { request?: unknown; context?: PreviewContext };
-  try { body = JSON.parse(await readBody(req)); } catch (error) {
+  try { body = JSON.parse(await readBody(req, res)); } catch (error) {
     if (error instanceof BodyTooLarge) res.setHeader('connection', 'close');
     return json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
   }
@@ -95,6 +148,7 @@ async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: De
   const context = sanitizeContext(body.context);
   try {
     const preview = await previewRequest(body.request as never, context, deps, { timeoutMs: context.block !== undefined ? limits.past : limits.latest });
+    note(res).preview = previewFacts(preview, { past: context.block !== undefined, trace: context.trace === true });
     return json(res, 200, preview);
   } catch (error) {
     if (error instanceof RequestError || (error as { code?: string })?.code === 'INVALID_REQUEST') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: (error as Error).message } });
@@ -109,7 +163,7 @@ const timedOut = (res: ServerResponse, error: PreviewTimeout, replay = false) =>
 async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limit: number) {
   if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
   let body: { chainId?: unknown; hash?: unknown; trace?: unknown };
-  try { body = JSON.parse(await readBody(req)); } catch (error) {
+  try { body = JSON.parse(await readBody(req, res)); } catch (error) {
     if (error instanceof BodyTooLarge) res.setHeader('connection', 'close');
     return json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
   }
@@ -121,7 +175,11 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
     let timer: ReturnType<typeof setTimeout> | undefined;
     const work = replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, timed ? withDeadline(deps, limit) : deps);
     const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(limit)), limit + DEADLINE_GRACE_MS); });
-    try { return json(res, 200, await Promise.race([work, up])); } finally { clearTimeout(timer); work.catch(() => { /* given up on, or thrown above */ }); }
+    try {
+      const replayed = await Promise.race([work, up]);
+      note(res).preview = previewFacts(replayed, { past: true, trace: body.trace === true });
+      return json(res, 200, replayed);
+    } finally { clearTimeout(timer); work.catch(() => { /* given up on, or thrown above */ }); }
   } catch (error) {
     if (error instanceof ReplayError) return json(res, REPLAY_STATUS[error.code], { error: { code: error.code, message: error.message } });
     if (error instanceof PreviewTimeout) return timedOut(res, error, true);
@@ -182,13 +240,13 @@ function sanitizeContext(raw: unknown): PreviewContext {
 
 class BodyTooLarge extends Error {}
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, res: ServerResponse): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0, tooLarge = false;
     req.on('data', (chunk: Buffer) => {
       if (tooLarge) return; // discard the rest, so the client still receives the 413
-      size += chunk.length;
+      note(res).requestBytes = size += chunk.length;
       if (size > MAX_BODY) { tooLarge = true; chunks.length = 0; reject(new BodyTooLarge(`Body exceeds ${MAX_BODY} bytes`)); return; }
       chunks.push(chunk);
     });
@@ -204,6 +262,7 @@ async function serveStatic(pathname: string, res: ServerResponse) {
   if (!file.startsWith(ROOT.endsWith(sep) ? ROOT : ROOT + sep)) return json(res, 404, { error: { code: 'NOT_FOUND', message: 'Not found' } });
   try {
     const content = await readFile(file);
+    note(res).responseBytes = content.length;
     res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store' }).end(content);
   } catch {
     json(res, 404, { error: { code: 'NOT_FOUND', message: path.startsWith('/dist/') ? 'Not built yet: run npm run build' : 'Not found' } });
@@ -211,7 +270,15 @@ async function serveStatic(pathname: string, res: ServerResponse) {
 }
 
 function json(res: ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+  // (Every error the server answers with is { error: { code, message } }: its code is the record's.)
+  const code = (body as { error?: { code?: unknown } } | null)?.error?.code;
+  if (typeof code === 'string') note(res).code = code;
+  text(res, status, JSON.stringify(body), 'application/json');
+}
+
+function text(res: ServerResponse, status: number, body: string, type: string) {
+  note(res).responseBytes = Buffer.byteLength(body);
+  res.writeHead(status, { 'content-type': type }).end(body);
 }
 
 /** Dependencies for live mode: Hyperliquid's public /info API and eth_simulateV1 against configured RPCs. */

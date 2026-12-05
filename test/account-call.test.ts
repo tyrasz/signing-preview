@@ -152,13 +152,13 @@ test('A call the acting account makes back into the sender’s own account is th
   assert.match(detail(fresh, 'Call 1') ?? '', /^Back in your own account \(0xa11c…0001\): /);
   // What is the sender's keeps saying "your"; the rest is the acting account's, and the note tells them apart.
   assert.match(fresh.decoding.notes.join(' '), /where a line says "you" or "your", that account is meant, not the one sending this \(but for what is marked as back in your own account, which is yours\)\./);
-  assert.ok(!all(fresh).includes('⁣'));
+  assert.ok(!all(fresh).includes('\u2063'));
   assert.equal(fresh.attention, 'danger');   // its own account's delegation, as before
   // An account that has code already: the same.
   const delegated = await send(back, codeOf(`0xef0100${DELEGATE.slice(2)}`));
   assert.ok(codes(delegated).includes('account_call_back_to_yours') && codes(delegated).includes('unlimited_approval'), codes(delegated).join());
   assert.ok(!delegated.warnings.some(w => /hands? calls on to another account/.test(w.message)));
-  assert.ok(!all(delegated).includes('⁣'));
+  assert.ok(!all(delegated).includes('\u2063'));
   // (A call handed on to a third account is still that account's.)
   const OTHER = '0x0000000000000000000000000000000000b0b0b0';
   const on = await send(encodeFunctionData({ abi: ACCOUNT, functionName: 'execute', args: [OTHER as Hex, 0n, inner] }), codeOf('0x'));

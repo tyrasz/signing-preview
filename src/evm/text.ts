@@ -10,7 +10,7 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 // C0/C1 control characters other than tab, newline and carriage return (ABI padding is \0).
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 // Characters that reorder or hide text, so what is shown may not be what is there.
-const HIDDEN = /[​-‏‪-‮⁠-⁤⁦-⁩﻿]/g;
+const HIDDEN = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 const SHOWN = 1000;
 
 /** The calldata as text, or null unless all of it is printable UTF-8 (at least 4 bytes). */

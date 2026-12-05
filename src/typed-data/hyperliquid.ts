@@ -6,6 +6,7 @@ import type { HyperliquidInfo, Network, SpotToken } from '../types.ts';
 import { describeMoreL1 } from './hyperliquid-admin.ts';
 import { checkUsdcAvailable, fundsCheck } from '../hyperliquid/checks.ts';
 import { big, domainChainId, str, type TypedAdapter, type TypedDecoded, type TypedEnv } from './common.ts';
+import { shown } from '../names.ts';
 
 const PREFIX = 'HyperliquidTransaction:';
 // Hyperliquid accepts nonces/timestamps within roughly (now - 2 days, now + 1 day).
@@ -281,9 +282,12 @@ export const hyperliquidUserSignedAdapter: TypedAdapter = async (data, env) => {
       return out('Convert your Hyperliquid account to a multi-sig', 'Changes who controls your Hyperliquid account.');
     }
   }
-  for (const [key, value] of Object.entries(m)) b.detail(key, str(value));
-  b.warn('caution', 'hl_unknown_action', `"${type}" is not a Hyperliquid action this previewer knows. All signed fields are listed; read them carefully.`);
-  return out(`Hyperliquid action: ${type}`, 'An unrecognised Hyperliquid user-signed action.', 'partial');
+  // The type and the fields' names are the request's words here, shown as such (src/names.ts). The decoder's name is
+  // this previewer's own, which a type it doesn't know isn't: it was `hyperliquid_` and whatever the request wrote.
+  const what = shown(type, 48) || 'unnamed';
+  for (const [key, value] of Object.entries(m)) b.detail(shown(key, 96) || 'unnamed', str(value));
+  b.warn('caution', 'hl_unknown_action', `"${what}" is not a Hyperliquid action this previewer knows. All signed fields are listed; read them carefully.`);
+  return { ...out(`Hyperliquid action: ${what}`, 'An unrecognised Hyperliquid user-signed action.', 'partial'), decoder: 'hyperliquid_unrecognised' };
 };
 
 /** L1 actions (orders, cancels, leverage, …): the wallet signs Agent { source, connectionId } only. */

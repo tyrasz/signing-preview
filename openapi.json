@@ -4,7 +4,7 @@
     "title": "signing-preview",
     "version": "0.1.0",
     "summary": "Human-readable previews of EVM and Hyperliquid signing requests.",
-    "description": "Send any EIP-1193 signing request (the `{ method, params }` object a dApp passes to `provider.request()`) and get back a plain-JSON preview that a wallet, extension or backend can show before the user signs.\n\nCovers Ethereum, Arbitrum One, HyperEVM and Hyperliquid HyperCore: transactions (`eth_sendTransaction`, `eth_signTransaction`), EIP-5792 batches (`wallet_sendCalls`), EIP-712 typed data (`eth_signTypedData_v4` / `_v3`), messages (`personal_sign`, `eth_sign`), and ERC-7715 permission requests (`wallet_requestExecutionPermissions`).\n\n`attention` is a display hint, not a security verdict: `none` does not mean \"safe\". Amounts with `basis: \"requested\"` come from the request itself; `simulated_events` and `simulated_state` come from a simulation of the latest block and can differ from the final result.",
+    "description": "Send any EIP-1193 signing request (the `{ method, params }` object a dApp passes to `provider.request()`) and get back a plain-JSON preview that a wallet, extension or backend can show before the user signs.\n\nCovers Ethereum, Arbitrum One, HyperEVM and Hyperliquid HyperCore: transactions (`eth_sendTransaction`, `eth_signTransaction`), EIP-5792 batches (`wallet_sendCalls`), EIP-712 typed data (`eth_signTypedData_v4` / `_v3`), messages (`personal_sign`, `eth_sign`), and ERC-7715 permission requests (`wallet_requestExecutionPermissions`).\n\n`attention` is a display hint, not a security verdict: `none` does not mean \"safe\". Amounts with `basis: \"requested\"` come from the request itself; `simulated_events` and `simulated_state` come from a simulation of the latest block and can differ from the final result.\n\nEvery answer carries an `x-request-id` header: an ID of the server's making for that request, which its operator's log has too (the log holds nothing of the request itself).",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -89,6 +89,11 @@
         "responses": {
           "200": {
             "description": "The preview.",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -308,6 +313,11 @@
         "responses": {
           "200": {
             "description": "The preview of what the transaction did.",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -398,6 +408,32 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/v1/metrics": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "operationId": "metrics",
+        "summary": "Counts of the requests answered (when the server is run with them)",
+        "description": "Served when the server is started with counts on (`SIGNING_PREVIEW_METRICS=1`, or `metrics: true`): requests by route, status and error code, how long previews and replays took, and what the previews were (kind, chain, attention, decoding, simulation outcome, warning codes). Nothing of any request is in them. The format is Prometheus's text format, version 0.0.4.",
+        "responses": {
+          "200": {
+            "description": "The counts since the server started.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "# HELP signing_preview_requests_total Requests answered, by route, status (0: the caller went away before one was sent) and error code.\n# TYPE signing_preview_requests_total counter\nsigning_preview_requests_total{route=\"preview\",status=\"200\"} 7\nsigning_preview_requests_total{route=\"preview\",status=\"400\",code=\"INVALID_REQUEST\"} 1\n"
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
           }
         }
       }
@@ -1668,6 +1704,15 @@
               "$ref": "#/components/schemas/Error"
             }
           }
+        }
+      }
+    },
+    "headers": {
+      "RequestId": {
+        "description": "An ID the server made for this request: what to quote to whoever runs the server. Every answer has one, errors included.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
         }
       }
     }

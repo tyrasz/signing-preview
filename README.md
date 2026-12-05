@@ -69,7 +69,10 @@ curl -s localhost:8787/v1/preview -H 'content-type: application/json' -d '{
 | `GET /v1/openapi.json` | The OpenAPI 3.1 document for this API. |
 | `POST /v1/replay` | Body `{ chainId, hash, trace? }` returns a `Preview` of a mined transaction, run again where it ran (see [Replaying a mined transaction](#replaying-a-mined-transaction)). `404 NOT_FOUND`, `409 PENDING`, `422 UNSUPPORTED` (the chain's own transactions), `503 UNAVAILABLE` (no RPC for the chain), `504 TIMEOUT` (not read and run within 120 seconds). A transaction, block or receipt the node didn't have is asked for once more a second later before it is said not to be there: a public node behind a load balancer can be a moment behind the newest block. |
 | `GET /v1/health` | Liveness check. |
+| `GET /v1/metrics` | Counts of the requests answered, in Prometheus's text format, when the server is started with them (`SIGNING_PREVIEW_METRICS=1`); `404` otherwise. See [Logs and counts](#logs-and-counts). |
 | `GET /v1/samples` | The demo's mock requests. |
+
+Every answer has an `x-request-id` header, an ID the server makes for the request (a page can read it: it is exposed to CORS). It is what to quote to whoever runs the server, whose log has it and nothing of the request ([Logs and counts](#logs-and-counts)).
 
 **OpenAPI.** [`openapi.json`](openapi.json) describes the whole API in OpenAPI 3.1: every request and response schema, error codes, and two live HyperEVM examples (a HyperLend borrow and a Kinetiq stake). Load it into Swagger UI, Postman or Insomnia, or generate types or clients from it. For TypeScript types (`components['schemas']['Preview']`, `paths['/v1/preview']`):
 
@@ -814,6 +817,9 @@ Live mode reads Hyperliquid's public `/info` API and simulates on any chain that
 | `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` | Don't call Sourcify, Etherscan, OpenChain or 4byte. The built-in signature list still works. |
 | `SIGNING_PREVIEW_PRICES=off` | No dollar values (otherwise Chainlink's feeds through the configured RPCs, and Hyperliquid's mid prices on HyperEVM). |
 | `SIGNING_PREVIEW_TIMEOUT_MS`, `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` | How long a preview may take before it answers with what it has (30000), and how long a replay or a preview on a past block may (120000). See [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do). |
+| `SIGNING_PREVIEW_LOG=json` | A line of JSON on stdout for each request answered: its route, status, time and, for a preview, what kind it was and how it went. Nothing of the request itself. See [Logs and counts](#logs-and-counts). |
+| `SIGNING_PREVIEW_LOG_ERRORS=1` | For each `500`, what was thrown, on stderr. Its message can quote the request. |
+| `SIGNING_PREVIEW_METRICS=1` | Counts of the requests answered at `GET /v1/metrics`. |
 | `SIGNING_PREVIEW_FORK_CACHE` | A file that keeps the HyperEVM simulator's caches (contract code, last values seen) across restarts. The CLI uses `~/.cache/signing-preview/fork-cache.json` unless set; `off` for none. |
 
 `liveDependencies()` was run against Ethereum, Arbitrum One and HyperEVM, with Sourcify, OpenChain and 4byte, on 2026-11-04. Token metadata, proxy detection, verified-ABI and signature decoding and simulation all worked. A first preview of an uncached contract took 0.4–1.8 s. The `/info` client is checked live by `npm run verify:live`.
@@ -824,6 +830,52 @@ Any RPC works if it supports `eth_simulateV1`, or `eth_call` with state override
 - HyperEVM: `https://rpc.hyperliquid.xyz/evm`
 
 Public endpoints can rate-limit or change without notice; use your own provider in production.
+
+## Logs and counts
+
+The server had neither: a `500`, a timeout or a chain whose node had stopped answering was seen by the caller alone. It can now say two things of the requests it answered, each off unless asked for, and neither holding what was asked. A previewer is shown what people are about to sign. What it keeps of that is how many requests there were, of what kinds, and how they went.
+
+**A record of each request**, when its answer has ended: `onRequest` of `createPreviewServer`, or `SIGNING_PREVIEW_LOG=json`, which writes each as a line on stdout.
+
+```json
+{"time":"2026-12-05T17:03:22.419Z","id":"75c61b3b-0203-4a24-8958-d538888454a7","route":"preview","httpMethod":"POST","status":200,"durationMs":2.1,"requestBytes":384,"responseBytes":1723,
+ "preview":{"method":"eth_sendTransaction","kind":"transaction","chain":"42161","attention":"info","decoding":"full","decoder":"hyperliquid_bridge2_deposit","simulation":"success","warnings":["legacy_bridge","deposit_credited_to_sender"]}}
+{"time":"2026-12-05T17:03:22.442Z","id":"f1d27192-d9d6-4daf-a009-904dc7f99003","route":"preview","httpMethod":"POST","status":400,"code":"INVALID_REQUEST","durationMs":0.6,"requestBytes":68,"responseBytes":96}
+```
+
+- `id` is the answer's `x-request-id` header. `route` is one of the server's own (`preview`, `replay`, `health`, `openapi`, `metrics`, `samples`, `demo`, `preflight`), or `other`: the path as it was sent is not kept.
+- `code` is the error's code where the answer was one. `status` is 0, with `aborted: true`, when the caller went away before there was an answer; `durationMs` is then the time until it did.
+- `preview` says what a preview was, in the previewer's words: the method where it is one that is previewed (`other` otherwise), a supported chain's ID (`other` for any other number, `hypercore` for Hyperliquid's own), the decoder's name, how the simulation went, the warnings' codes, `past` for one on a past block, `trace` where a trace was asked for, `calls` for how many calls a batch had.
+- A `500` has `error`: the error's kind and the places in this package's code it was thrown from (`{"name":"TypeError","at":["previewOf (src/preview.ts:157:3)", …]}`). Its message is not there, since a message can quote the request it was thrown over. `onError` is handed the error itself, and `SIGNING_PREVIEW_LOG_ERRORS=1` writes it to stderr, for whoever accepts that.
+
+**What is not in a record**: an address, an amount, calldata, a message, typed data, the page's origin, a name the request gives anything, the path or query as sent, a header, the caller's address or software. Who is calling is a reverse proxy's to log, where that is wanted; joined on `x-request-id`, which a proxy can log too, it says who asked for what kind of thing, so it is as well that it takes a decision to join them.
+
+**Counts** (`metrics: true`, or `SIGNING_PREVIEW_METRICS=1`), at `GET /v1/metrics` in Prometheus's text format, since the server started:
+
+| Metric | Labels | What it counts |
+|---|---|---|
+| `signing_preview_requests_total` | `route`, `status`, `code` | Requests answered. `status="504"` is a preview or replay that ran out of time, `status="500"` the server's own fault, `status="0"` a caller that went away. |
+| `signing_preview_request_duration_seconds` | `route` (`preview`, `replay`), `le` | A histogram of how long previews and replays took, from 5 ms to two minutes. |
+| `signing_preview_requests_in_flight`, `signing_preview_requests_aborted_total` | | Requests being answered now; requests whose caller went away first. |
+| `signing_preview_request_bytes_total`, `signing_preview_response_bytes_total` | | Bytes of bodies read and written. |
+| `signing_preview_previews_total` | `kind`, `chain` | Previews made. |
+| `signing_preview_preview_attention_total`, `…_decoding_total`, `…_simulation_total` | `attention`; `status`; `status` | The same previews by attention level, by how much was decoded, and by how the simulation went (`none`: there was none). `status="unavailable"` rising is a chain's node failing or slow. |
+| `signing_preview_preview_warnings_total` | `code` | Warnings given, by code. |
+
+The route is off by default because it is as open as the others: whoever can reach the server could read how much it is used. `RequestMetrics` (exported from `signing-preview/server`) keeps the same counts from `onRequest`'s records without the route: `const counts = new RequestMetrics(); createPreviewServer({ deps, onRequest: e => counts.record(e) })`, then `counts.text()`.
+
+What was checked (2026-12-05, `test/request-log.test.ts`):
+- Every sample request through the server: no value of the request (text of eight characters or more) is in its record, and no record has anything that reads as hex data. Requests made of marked values (an account, an origin, a message, a made-up method, a chain ID of no known chain, an application, type and field named by the request, a path, a query, headers): no mark is in the records or the counts.
+- One value in a preview was the request's and looked like the previewer's: a Hyperliquid action it didn't recognise was "decoded" by `hyperliquid_` and whatever the request called its type. It is `hyperliquid_unrecognised`, and the type and field names in its title and details are shown as the request's words are ([Names their owners chose](#names-their-owners-chose)). A decoder's name or a warning's code that isn't written as this previewer writes them is recorded as `other`.
+- Each label takes one of a fixed set of values, and the counts hold at most 512 of any (`other` past that), so no request can grow them.
+- 24,000 requests with values replaced by what they shouldn't be (the mutations of [hostile shapes](#what-one-request-can-make-the-previewer-do)) through a server recording and counting: each answered `200` or `400`, every value of every record one of the previewer's own (36 decoders, 81 warning codes, 5 chains and `other`), and the counts 150 lines at the end.
+- A log that throws doesn't fail the request. A request target that is no path (`GET //`) was a `500` ("Invalid URL") from where the URL was read: it is `400 INVALID_REQUEST`.
+
+What this doesn't do:
+- No counts of the chains' nodes or the lookup services themselves: a failing node shows as `unavailable` simulations and longer previews, not as its own error rate.
+- A preview goes on to its time limit after its caller has gone: the record says the caller left, and the work is not stopped.
+- The server has no access control and no rate limit of its own. It is made to sit behind what has them.
+- The counts are of this process, since it started: several processes are several sets of counts, for whatever scrapes them to add.
 
 ## Contract and token lookups
 
@@ -948,7 +1000,7 @@ What this does not do:
 - A domain's name is not compared with what the contract it names would say of itself (`eip712Domain()`, ERC-5267).
 - A function's name and its parameters' names, from a published source, are their author's as well: a function named `claimRewards` can do anything, and what it does is the simulation's to show.
 - The values of a message's fields are shown as they are signed, hidden characters and all: they are what is signed.
-- Names Hyperliquid's API gives its tokens are shown as it gives them.
+- Names Hyperliquid's API gives its tokens are shown as it gives them. (An action this previewer doesn't recognise has its type and field names from the request: those are shown as the request's words are.)
 
 ## What was verified, and what wasn't
 
@@ -1305,6 +1357,7 @@ src/replay.ts             a mined transaction run again where it ran, compared w
 contracts/                SimulationProbe.sol (compiled into src/probe-code.ts by npm run build:probe)
 src/interceptor.ts        dependency-free EIP-1193 wrapper
 src/server.ts             HTTP API + demo server (src/cli.ts starts it: npm start / npx signing-preview)
+src/request-log.ts        What the server records of a request (never its contents), and the counts at /v1/metrics
 openapi.json              OpenAPI 3.1 document for the HTTP API
 mocks/data.ts             mock market/account data and sample requests
 demo/                     demo dApp + wallet UI

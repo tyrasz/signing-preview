@@ -40,7 +40,7 @@ test('A text message: shown in full, with any value sent; hidden characters are 
   assert.equal(p.decoding.status, 'full');
   assert.deepEqual(p.assetChanges.map(c => [c.direction, c.amount, c.symbol]), [['out', '0.1', 'ETH']]);
   assert.ok(!codes(p).includes('unknown_function'));
-  const sneaky = await send(BOB, stringToHex('pay to 0x‮1234‬ now'));
+  const sneaky = await send(BOB, stringToHex('pay to 0x\u202e1234\u202c now'));
   assert.equal(detail(sneaky, 'Message'), 'pay to 0x1234 now');
   assert.ok(codes(sneaky).includes('hidden_characters'));
 });
