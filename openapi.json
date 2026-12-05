@@ -270,6 +270,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
           }
         }
       }
@@ -362,6 +365,9 @@
                 }
               }
             }
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
           }
         }
       }
@@ -1502,6 +1508,7 @@
                   "PENDING",
                   "UNSUPPORTED",
                   "UNAVAILABLE",
+                  "TIMEOUT",
                   "INTERNAL"
                 ]
               },
@@ -1615,6 +1622,16 @@
       },
       "TooLarge": {
         "description": "The body is larger than 256 KiB.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Timeout": {
+        "description": "The server's time for one request was up (`TIMEOUT`; 30 seconds for a preview, 120 for a replay or a preview on a past block, unless the server is set otherwise). A preview whose time is up says what it has, as a `200` with its simulation among what it couldn't do; this is the answer when even that wasn't ready. The request was not checked: show it as unchecked, never as safe.",
         "content": {
           "application/json": {
             "schema": {

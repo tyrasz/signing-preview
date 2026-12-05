@@ -405,6 +405,11 @@ export interface SimulationRequest {
    * HyperLend hToken a supply mints). Only simulators that read state rather than logs need them.
    */
   watch?: string[];
+  /**
+   * When this simulation is no longer waited for (epoch ms: a preview's deadline, src/deadline.ts). A simulator that
+   * computes stops there (the local EVM's run); one that asks a node may ignore it.
+   */
+  until?: number;
   /** The transaction's gas limit, gas price and EIP-2930 access list, when the request sets them (contracts can read gasleft() and tx.gasprice). */
   gas?: bigint;
   /**
@@ -785,4 +790,9 @@ export interface Dependencies {
   hyperliquid?: { mainnet?: HyperliquidInfo; testnet?: HyperliquidInfo };
   /** Dollar prices for balance changes (AssetChange.usd). Without it, amounts carry no dollar value. */
   prices?: PriceSource;
+  /**
+   * When this preview is no longer waited for (epoch ms: set by withDeadline, src/deadline.ts, which holds every
+   * dependency above to it). The previewer's own pauses, before it asks a node once more, end there too.
+   */
+  until?: number;
 }

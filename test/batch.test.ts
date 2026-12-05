@@ -329,9 +329,9 @@ test('What a node says in place of a simulation is said where it tells something
 
   // A node that is limiting requests: said, with what to do, where it was only "could not be simulated".
   const limited = (message: string) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, ...send, chainId: '0xa4b1' }] }, { now: NOW }, { tokens: new StaticTokenRegistry(), simulator: { simulate: async () => { throw new Error(message); } } });
-  assert.match((await limited('RPC HTTP 429: Too Many Requests')).warnings.find(w => w.code === 'simulation_unavailable')?.message ?? '', /could not be simulated, so balance changes are based on the decoded request only\. The chain's node is limiting requests \(a public RPC's limits\): try again in a moment, or use an RPC of your own\.$/);
+  assert.match((await limited('RPC HTTP 429: Too Many Requests')).warnings.find(w => w.code === 'simulation_unavailable')?.message ?? '', /could not be simulated, so balance changes are based on the decoded request only: what the code it runs would do was not checked\. The chain's node is limiting requests \(a public RPC's limits\): try again in a moment, or use an RPC of your own\.$/);
   assert.match((await limited('The operation was aborted due to timeout')).warnings.find(w => w.code === 'simulation_unavailable')?.message ?? '', /The chain's node didn't answer: try again in a moment\.$/);
-  assert.match((await limited('eth_simulateV1 failed: something else')).warnings.find(w => w.code === 'simulation_unavailable')?.message ?? '', /based on the decoded request only\.$/);
+  assert.match((await limited('eth_simulateV1 failed: something else')).warnings.find(w => w.code === 'simulation_unavailable')?.message ?? '', /based on the decoded request only: what the code it runs would do was not checked\.$/);
 
   // A batch of one call is that call: its simulation is the batch's.
   const one = await previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0xa4b1', from: ALICE, calls: [send] }] }, { now: NOW }, { tokens: new StaticTokenRegistry(), simulator: { simulate: async () => ({ status: 'success', source: 'mock', gasUsed: 46_000n, transfers: [] }) } });

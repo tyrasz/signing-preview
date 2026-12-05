@@ -20,5 +20,6 @@ const deps: Dependencies = mode === 'live' ? liveDependencies(env, { warmUp: tru
   : { tokens: new StaticTokenRegistry(), signatures: new ChainedSignatures([]), simulator: mockSimulator(), hyperliquid: { mainnet: mockHyperliquidInfo() }, rpc: mockHyperEvmRpc(), prices: mockPrices() };
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? '127.0.0.1';
-createPreviewServer({ deps, corsOrigin: process.env.CORS_ORIGIN ?? '*', samples: () => buildSamples(), serveDemo: true, demoData: mode })
+const limit = (name: string) => { const v = process.env[name]; return v !== undefined && /^\d+$/.test(v) ? { [name === 'SIGNING_PREVIEW_TIMEOUT_MS' ? 'previewTimeoutMs' : 'replayTimeoutMs']: Number(v) } : {}; };
+createPreviewServer({ deps, corsOrigin: process.env.CORS_ORIGIN ?? '*', samples: () => buildSamples(), serveDemo: true, demoData: mode, ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS') })
   .listen(port, host, () => console.log(`signing-preview (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`));

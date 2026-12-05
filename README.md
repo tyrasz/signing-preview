@@ -65,9 +65,9 @@ curl -s localhost:8787/v1/preview -H 'content-type: application/json' -d '{
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /v1/preview` | Body `{ request, context? }` returns a `Preview`. Malformed requests return `400 INVALID_REQUEST`. |
+| `POST /v1/preview` | Body `{ request, context? }` returns a `Preview`. Malformed requests return `400 INVALID_REQUEST`. A preview answers within 30 seconds with what it has by then (see [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do)); `504 TIMEOUT` if it can't even then: the request was not checked. |
 | `GET /v1/openapi.json` | The OpenAPI 3.1 document for this API. |
-| `POST /v1/replay` | Body `{ chainId, hash, trace? }` returns a `Preview` of a mined transaction, run again where it ran (see [Replaying a mined transaction](#replaying-a-mined-transaction)). `404 NOT_FOUND`, `409 PENDING`, `422 UNSUPPORTED` (the chain's own transactions), `503 UNAVAILABLE` (no RPC for the chain). A transaction, block or receipt the node didn't have is asked for once more a second later before it is said not to be there: a public node behind a load balancer can be a moment behind the newest block. |
+| `POST /v1/replay` | Body `{ chainId, hash, trace? }` returns a `Preview` of a mined transaction, run again where it ran (see [Replaying a mined transaction](#replaying-a-mined-transaction)). `404 NOT_FOUND`, `409 PENDING`, `422 UNSUPPORTED` (the chain's own transactions), `503 UNAVAILABLE` (no RPC for the chain), `504 TIMEOUT` (not read and run within 120 seconds). A transaction, block or receipt the node didn't have is asked for once more a second later before it is said not to be there: a public node behind a load balancer can be a moment behind the newest block. |
 | `GET /v1/health` | Liveness check. |
 | `GET /v1/samples` | The demo's mock requests. |
 
@@ -752,6 +752,14 @@ A preview is computed on one thread, the server's only one, so work a request ca
 
   A length no gas pays for is out of gas, as on the chain: the limits are on work that would be done.
 - **A call's run keeps 50,000 events and, traced, 20,000 calls of its own.** A loop of `LOG0` on 2^30 gas is 2.8 million events, a gigabyte held until the run ends; a loop of calls on 30 million gas is 230,000 of them, a third of a gigabyte of frames when traced (a preview shows 400). Past the first the local EVM has no answer, as above; past the second there is no trace ("No trace: the call makes over 20,000 calls of its own, more than are traced here."), and the simulation without one is as it was.
+- **A preview has a time of its own: 30 seconds, and 120 for a replay or a preview on a past block.** Each thing a preview waits for has a limit (8 seconds for a read of the node, 20 for a simulation, 20 for a run in the local EVM), but how many it waits for is the request's to decide (an operation with a paymaster and a batch behind it is a dozen simulations), and their sum had none.
+  - When the time is up, what the preview is waiting on is given up on and nothing more is asked: it answers with what it has, as it would had that part failed. A transfer whose simulation hadn't answered says "The transaction could not be simulated, so balance changes are based on the decoded request only: what the code it runs would do was not checked. The simulation hadn't finished when the preview's time (30 s) was up." A name not looked up is an address, a price not read is no dollar value.
+  - **That warning, `simulation_unavailable`, is a caution for a transaction that runs code** (calldata, or a contract's creation), whatever kept the simulation from answering: it was info, which read as nothing to see, and whoever wrote the code can see to it that it isn't run here (a contract that outlasts the time). For a plain send, whose value is all it moves, it stays info.
+  - The local EVM computes where everything else waits, so it is told: a simulation request carries the time until which it is waited for (`SimulationRequest.until`), and a run stops there as at its own limit (above).
+  - The previewer's own pauses end there too. Before it asks a failing node once more it waits 1.5 to 2 seconds, and a pause begun just before the deadline ran past it. With dependencies answering after random delays, a third of them with `HTTP 503`, and the deadline landing anywhere, 1 to 3 previews in 324 (each of them the sample UserOperation) were still pausing 1.5 seconds past their time; with the pauses cut, 1,944 previews in six such runs each answered within 15 ms of it.
+  - A preview still not done 1.5 seconds past its time is abandoned (none is known to be: this is for work that honours no deadline). The server then answers `504` with `TIMEOUT` ("No preview: … The request was not checked."), as it does for a replay that hasn't read its transaction and block in time: a replay has nothing to say without them.
+  - What is given up on is not waited for, and not all of it stops: a request already sent to a node ends at that request's own limit. It holds a socket until then, not the thread.
+  - `SIGNING_PREVIEW_TIMEOUT_MS` and `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` set the two (`previewTimeoutMs`, `replayTimeoutMs` of `createPreviewServer`). As a library, `previewRequest(request, context, deps, { timeoutMs })` has no limit unless given one, and `withDeadline(deps, ms)` is the same for dependencies used directly (`test/preview-deadline.test.ts`).
 
 ## Mock and live data
 
@@ -771,6 +779,7 @@ Live mode reads Hyperliquid's public `/info` API and simulates on any chain that
 | `SEPOLIA_RPC_URL` | Ethereum Sepolia, the testnet that runs each Ethereum fork before mainnet does (Glamsterdam since 2026-10-06): simulated like the other chains. |
 | `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` | Don't call Sourcify, Etherscan, OpenChain or 4byte. The built-in signature list still works. |
 | `SIGNING_PREVIEW_PRICES=off` | No dollar values (otherwise Chainlink's feeds through the configured RPCs, and Hyperliquid's mid prices on HyperEVM). |
+| `SIGNING_PREVIEW_TIMEOUT_MS`, `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` | How long a preview may take before it answers with what it has (30000), and how long a replay or a preview on a past block may (120000). See [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do). |
 | `SIGNING_PREVIEW_FORK_CACHE` | A file that keeps the HyperEVM simulator's caches (contract code, last values seen) across restarts. The CLI uses `~/.cache/signing-preview/fork-cache.json` unless set; `off` for none. |
 
 `liveDependencies()` was run against Ethereum, Arbitrum One and HyperEVM, with Sourcify, OpenChain and 4byte, on 2026-11-04. Token metadata, proxy detection, verified-ABI and signature decoding and simulation all worked. A first preview of an uncached contract took 0.4–1.8 s. The `/info` client is checked live by `npm run verify:live`.

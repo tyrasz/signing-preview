@@ -16,6 +16,7 @@ import { bytesToHex, concatHex, decodeAbiParameters, decodeFunctionData, decodeF
 import { p256 } from '@noble/curves/nist';
 import type { Dependencies, SimulationRequest, SimulationResult } from './types.ts';
 import { pinLatest, type BlockAt } from './block.ts';
+import { left, pause } from './deadline.ts';
 import { decodeRevert } from './simulation.ts';
 import { chainName, ecrecoverPrice } from './chains.ts';
 import { KERNEL_ENABLE_FIELDS, KERNEL_V3_IMPLEMENTATIONS, readTypedWeighted } from './typed-data/kernel-enable.ts';
@@ -457,7 +458,7 @@ async function bundlersFrom(deps: Dependencies, chainId: number, entryPoint: str
         const read = (s: bigint) => rpc.call(chainId, 'eth_getLogs', [{ address: entryPoint, topics: query.topics, fromBlock: `0x${(end > s ? end - s : 0n).toString(16)}`, toBlock: `0x${end.toString(16)}` }]) as Promise<{ transactionHash: string; data: string }[]>;
         let logs: { transactionHash: string; data: string }[];
         try {
-          logs = await read(span).catch(async e => { if (capped(e)) throw e; await new Promise(r => setTimeout(r, 500)); return read(span); });
+          logs = await read(span).catch(async e => { if (capped(e)) throw e; await pause(500, deps); return read(span); });
         } catch (e) {
           if (!capped(e)) { refused = true; if (page) break; continue; }
           // The node named its cap: query within it. If that is no narrower than what we just asked, stop.
@@ -3112,7 +3113,7 @@ export async function stubFor(c: StubContext, delegate?: string, initCode?: Hex)
     } };
     const stubs = await stubForOnce({ ...c, deps: { ...c.deps, rpc } }, delegate, initCode);
     if (!failed.length) return stubs;
-    if (attempt === 0) { await new Promise(r => setTimeout(r, STUB_RETRY_MS)); continue; }
+    if (attempt === 0) { await pause(STUB_RETRY_MS, c.deps); continue; }
     const why = `the chain's node failed ${failed.length === 1 ? 'a read' : `${failed.length} reads`} of the account's state that the stand-in is made from (${failed[0].slice(0, 80)}), asked twice`;
     return stubs.map(x => ({ ...x, unsure: true, why: x.why ? `${x.why}; and ${why}` : why }));
   }
@@ -3478,7 +3479,7 @@ const NODE_RETRY_MS = 2000;
  * A run, asked once more after a passing failure of the node; a NodeFailure if it still fails, or if it failed
  * otherwise (a simulator that can't run calls in sequence isn't a failure: rethrown as it is).
  */
-async function patiently<T>(run: () => Promise<T>): Promise<T> {
+async function patiently<T>(run: () => Promise<T>, deps?: Dependencies): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try { return await run(); } catch (e) {
       if (e instanceof NodeFailure && !e.passing) throw e;
@@ -3486,7 +3487,7 @@ async function patiently<T>(run: () => Promise<T>): Promise<T> {
       const message = e instanceof Error ? e.message : String(e);
       const passing = e instanceof NodeFailure || PASSING_FAILURE.test(message) || (e instanceof Error && /TimeoutError|AbortError/.test(e.name));
       if (!passing || attempt >= 1) throw e instanceof NodeFailure ? e : new NodeFailure(message, passing);
-      await new Promise(r => setTimeout(r, NODE_RETRY_MS));
+      await pause(NODE_RETRY_MS, deps);
     }
   }
 }
@@ -3603,7 +3604,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   const fee = await baseFee(deps, op.chainId);
   // The first run waits for the lookup 1.5 s at most (then runs as a made-up bundler); a refusal waits for all of it.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const soon = await Promise.race([bundlers, new Promise<string[]>(r => { timer = setTimeout(() => r([]), 1500); (timer as { unref?: () => void }).unref?.(); })]);
+  const soon = await Promise.race([bundlers, new Promise<string[]>(r => { timer = setTimeout(() => r([]), left(1500, deps)); (timer as { unref?: () => void }).unref?.(); })]);
   clearTimeout(timer);
   const madeUp = madeUpBundler(), looks = bundlerLooks();
   const first = soon[0] ?? madeUp;
@@ -3722,7 +3723,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
       // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
       ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true } }),
       ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true }])),
-      ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version));
+      ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version), deps);
   // A run after the first (as another bundler). One the node failed says nothing of that bundler, so the first run's
   // rejection can't be said to stand: kept (`failed`), and thrown once no other bundler gets the operation further
   // (the preview then says the node failed it, not that bundlers would reject it). A failure that can pass (the
@@ -3751,7 +3752,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     if (paymaster && lateLookup && ran && !paymasterRefused(ran) && !origin?.bundler && !known) {
       lateLookup = false;
       let late: ReturnType<typeof setTimeout> | undefined;
-      const found = await Promise.race([bundlers.catch(() => [] as string[]), new Promise<string[]>(r => { late = setTimeout(() => r([]), LATE_LOOKUP_MS); (late as { unref?: () => void }).unref?.(); })]);
+      const found = await Promise.race([bundlers.catch(() => [] as string[]), new Promise<string[]>(r => { late = setTimeout(() => r([]), left(LATE_LOOKUP_MS, deps)); (late as { unref?: () => void }).unref?.(); })]);
       clearTimeout(late);
       if (found.length && found[0] !== first) {
         const again = await another(found[0], recover).catch(() => null);

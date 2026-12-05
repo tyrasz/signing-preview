@@ -6,6 +6,7 @@ import { expectedGasPrice } from './evm/tx-checks.ts';
 import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './block.ts';
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
 import { addUsdValues } from './prices.ts';
+import { DEADLINE_GRACE_MS, PreviewTimeout, withDeadline } from './deadline.ts';
 import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
@@ -52,8 +53,21 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 /**
  * Turns any EIP-1193 signing request into a human-readable Preview.
  * Throws RequestError (code INVALID_REQUEST) when the request is malformed.
+ *
+ * With `options.timeoutMs`, within that time: when it is up, what the preview was waiting on is given up on
+ * (withDeadline, src/deadline.ts) and the preview says what it has, a simulation among what it couldn't do. One
+ * that still isn't ready DEADLINE_GRACE_MS later is not given: PreviewTimeout.
  */
-export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}): Promise<Preview> {
+export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number } = {}): Promise<Preview> {
+  const ms = options.timeoutMs;
+  if (ms === undefined || !(ms > 0) || !Number.isFinite(ms)) return previewInTime(request, context, deps);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = previewInTime(request, context, withDeadline(deps, ms));
+  const up = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new PreviewTimeout(ms)), ms + DEADLINE_GRACE_MS); });
+  try { return await Promise.race([work, up]); } finally { clearTimeout(timer); work.catch(() => { /* given up on, or already thrown above */ }); }
+}
+
+async function previewInTime(request: SigningRequest, context: PreviewContext, deps: Dependencies): Promise<Preview> {
   // A past block named for the simulation (PreviewContext.block) is read once, by whichever simulation needs it first.
   let ctx = context;
   // State the caller sets for the simulation: checked once, here.

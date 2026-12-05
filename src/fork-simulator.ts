@@ -523,7 +523,7 @@ type Watch = { events: number };
  * the entry is switched to an asynchronous one, and the next JUMPDEST or gas function, whichever comes first, waits
  * and switches it back.)
  */
-function watchRun(evm: EVM, source: StateSource, budgetMs: number, tooMuch: (what: string) => Error): Watch {
+function watchRun(evm: EVM, source: StateSource, tooMuch: (what: string) => Error): Watch {
   type Frame = { gasLeft: bigint; stack: { peek(n: number): bigint[] } };
   type Entry = { opcodeInfo: object; opHandler: (frame: Frame, common: unknown) => unknown; gasHandler?: (frame: Frame, gas: bigint, common: unknown) => bigint | Promise<bigint> };
   const map = (evm as unknown as { _opcodeMap: Entry[] })._opcodeMap;
@@ -542,7 +542,7 @@ function watchRun(evm: EVM, source: StateSource, budgetMs: number, tooMuch: (wha
   const look = (gas: bigint): boolean => {
     ceil = gas; floor = gas - WATCH_GAS;
     const now = Date.now();
-    if (now > source.deadline) throw new ForkTimeout(`the simulation needed more than ${budgetMs} ms`);
+    if (now > source.deadline) throw new ForkTimeout(`the simulation needed more than ${source.budgetMs} ms`);
     return due = now - source.yielded >= YIELD_MS;
   };
   // (Opcodes this fork doesn't have share one entry, INVALID's, which has no gas function.)
@@ -852,8 +852,10 @@ class StateSource {
   readonly chainId: number;
   /** When the runs over this state last let the event loop turn (watchRun). */
   yielded = Date.now();
-  constructor(chainId: number, url: string, block: string, fetchImpl: typeof fetch, batchSize: number, concurrency: number, deadline: number) {
-    this.chainId = chainId; this.url = url; this.block = block; this.fetchImpl = fetchImpl; this.batchSize = batchSize; this.concurrency = concurrency; this.deadline = deadline;
+  /** How long the simulation over this state was given, to its deadline. */
+  readonly budgetMs: number;
+  constructor(chainId: number, url: string, block: string, fetchImpl: typeof fetch, batchSize: number, concurrency: number, deadline: number, budgetMs = Math.max(0, Math.round(deadline - Date.now()))) {
+    this.chainId = chainId; this.url = url; this.block = block; this.fetchImpl = fetchImpl; this.batchSize = batchSize; this.concurrency = concurrency; this.deadline = deadline; this.budgetMs = budgetMs;
   }
 
   /** The header of block `tag` (with the same retries as state reads). */
@@ -2199,11 +2201,14 @@ export class ForkSimulator implements Simulator {
       const all = await this.simulateBatch([...earlier.map(r => ({ ...r, at, trace: false })), ...reqs.map(r => ({ ...r, at }))], { timeoutMs: options?.timeoutMs, reportedFrom: earlier.length });
       return all && all.slice(earlier.length);
     }
-    const started = Date.now(), deadline = started + Math.max(this.opts.timeoutMs, options?.timeoutMs ?? 0);
+    // (Or when whoever asked stops waiting, SimulationRequest.until: a preview's own deadline.)
+    const started = Date.now(), until = reqs.reduce((least, r) => Math.min(least, r.until ?? Infinity), Infinity);
+    const deadline = Math.min(started + Math.max(this.opts.timeoutMs, options?.timeoutMs ?? 0), until);
+    if (started >= until) throw new ForkTimeout('the simulation was asked for after its time was up');
     // The requests' own block (SimulationRequest.at), else this simulator's (a replay's), else the latest.
     const at = reqs[0].at;
     const tag = at?.block ?? this.opts.block?.(chainId) ?? 'latest';
-    const source = new StateSource(chainId, url, tag, this.opts.fetchImpl, this.opts.batchSize, this.opts.concurrency, deadline);
+    const source = new StateSource(chainId, url, tag, this.opts.fetchImpl, this.opts.batchSize, this.opts.concurrency, deadline, Math.round(deadline - started));
     source.historic = !!at?.required;
     source.coldRead = profile.storageGas?.coldRead ?? 2_100;
     source.metered = new Set(profile.revertsKeepGas ?? []);
@@ -2377,7 +2382,7 @@ export class ForkSimulator implements Simulator {
       const misses = newMisses();
       const state = new LazyState(source, misses, { common });
       const evm = await createEVM({ common, stateManager: state, ...storagePricing(profile) });
-      watchRun(evm, source, this.opts.timeoutMs, what => new Error(what));
+      watchRun(evm, source, what => new Error(what));
       try { await state.getAccount(block.header.coinbase); } catch { /* see below */ }
       for (const [to, data] of reads) {
         try { await viewCall(evm, source, misses, to, data, block, memo); } catch { /* a read the calls' runs will make, and say why it fails */ }
@@ -2447,7 +2452,7 @@ export class ForkSimulator implements Simulator {
         for (const t of run.tokens) { tokens.add(t); this.seen.get(key)?.add(t); }
         for (const a of run.approvals) approvals.set(approvalKey(a), a);
       }
-      if (Date.now() > deadline) throw new ForkTimeout(`the simulation needed more than ${this.opts.timeoutMs} ms`);
+      if (Date.now() > deadline) throw new ForkTimeout(`the simulation needed more than ${source.budgetMs} ms`);
       if (misses && missCount(misses)) await source.fetch(misses);
     }
   }
@@ -2694,7 +2699,7 @@ export class ForkSimulator implements Simulator {
     });
     const precompiles = [...scaled, ...guarded, ...others];
     const evm: EVM = await createEVM({ common, stateManager: state, customPrecompiles: precompiles, blockchain, ...storagePricing(profile) });
-    const counted = watchRun(evm, source, this.opts.timeoutMs, tooMuch);
+    const counted = watchRun(evm, source, tooMuch);
     // (What the calls before touched, for the empty accounts among them that the next call's start removes, EIP-161.)
     const journal = evm.journal as unknown as { touched: Set<string> };
     if (resume) journal.touched = new Set(resume.touched);
@@ -3079,7 +3084,7 @@ export class ForkSimulator implements Simulator {
       if (!pre) {
         const preState = new LazyState(source, misses, { common });
         pre = await createEVM({ common, stateManager: preState, customPrecompiles: precompiles, blockchain, ...storagePricing(profile) });
-        watchRun(pre, source, this.opts.timeoutMs, tooMuch);
+        watchRun(pre, source, tooMuch);
         if (ownAa.length) pre.events!.on('beforeMessage', baseAaHook(origins, pre));
         // (Base's tokens run their references here too: see standInFor.)
         if (chainId === BASE) pre.events!.on('beforeMessage', async (m: { to?: Address; _codeAddress?: Address; code?: unknown }, next?: () => void) => {

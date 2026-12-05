@@ -381,8 +381,14 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     simulation = { status: 'unavailable', source: 'simulator', error: outcome.error };
     // (With why, where it is the node's doing and passes: a public RPC limiting requests, or not answering.)
     const why = /\b429\b|rate limit|too many requests/i.test(outcome.error) ? " The chain's node is limiting requests (a public RPC's limits): try again in a moment, or use an RPC of your own."
+      : /the preview's time \(/.test(outcome.error) ? ` The simulation hadn't finished when ${outcome.error.replace(/ before this finished$/, '')}.`
       : /timed? ?out|timeout|aborted|fetch failed|ECONN|ENOTFOUND|socket/i.test(outcome.error) ? " The chain's node didn't answer: try again in a moment." : '';
-    b.warn('info', 'simulation_unavailable', `The transaction could not be simulated, so balance changes are based on the decoded request only.${why}`);
+    // A call that runs code (calldata, or a contract's creation) and wasn't run is unchecked, and says so at caution:
+    // whoever wrote the code can also see to it that it isn't run here (a contract that outlasts the simulation's
+    // time), and "could not be simulated" at info read as nothing to see. A plain send runs no code of the sender's
+    // choosing, and what it moves is its value.
+    const runsCode = !tx.to || (tx.data !== undefined && tx.data !== '0x');
+    b.warn(runsCode ? 'caution' : 'info', 'simulation_unavailable', `The transaction could not be simulated, so balance changes are based on the decoded request only${runsCode ? ': what the code it runs would do was not checked' : ''}.${why}`);
   } else if (outcome?.result) {
     // A null result means this simulator does not cover the call: show the decoded request only.
     let sim = outcome.result;

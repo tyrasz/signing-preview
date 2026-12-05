@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { previewRequest } from './preview.ts';
+import { DEADLINE_GRACE_MS, PreviewTimeout, withDeadline } from './deadline.ts';
 import { ReplayError, replayTransaction } from './replay.ts';
 import { RequestError } from './evm/transaction.ts';
 import { EVM_RPCS, StaticTokenRegistry } from './chains.ts';
@@ -40,7 +41,19 @@ export interface ServerOptions {
   serveDemo?: boolean;
   /** What the demo page says its previews are made from (served at /demo/config.json). Default "mock". */
   demoData?: 'mock' | 'live';
+  /**
+   * How long a preview may take (ms; default PREVIEW_TIMEOUT_MS, 0 for no limit): when it is up, the preview says
+   * what it has (previewRequest's `timeoutMs`), and one that still can't is answered `504 TIMEOUT`. A preview on a
+   * past block (context.block), whose state is fetched as the transaction runs, has `replayTimeoutMs`, as has
+   * /v1/replay (default REPLAY_TIMEOUT_MS), which is answered `504 TIMEOUT` when it is up.
+   */
+  previewTimeoutMs?: number;
+  replayTimeoutMs?: number;
 }
+/** How long a preview may take unless the server is told otherwise: most are ready within two seconds. */
+export const PREVIEW_TIMEOUT_MS = 30_000;
+/** ...and a replay, or a preview on a past block. */
+export const REPLAY_TIMEOUT_MS = 120_000;
 
 export function createPreviewServer(options: ServerOptions) {
   const cors = options.corsOrigin ?? '*';
@@ -54,8 +67,8 @@ export function createPreviewServer(options: ServerOptions) {
       if (req.method === 'OPTIONS') return void res.writeHead(204).end();
       if (req.method === 'GET' && url.pathname === '/v1/health') return json(res, 200, { status: 'ok' });
       if (req.method === 'GET' && url.pathname === '/v1/openapi.json') return json(res, 200, openApiDocument());
-      if (req.method === 'POST' && url.pathname === '/v1/preview') return await handlePreview(req, res, options.deps);
-      if (req.method === 'POST' && url.pathname === '/v1/replay') return await handleReplay(req, res, options.deps);
+      if (req.method === 'POST' && url.pathname === '/v1/preview') return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS });
+      if (req.method === 'POST' && url.pathname === '/v1/replay') return await handleReplay(req, res, options.deps, options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS);
       if (req.method === 'GET' && url.pathname === '/v1/samples' && options.samples) return json(res, 200, options.samples());
       if (req.method === 'GET' && options.serveDemo && url.pathname === '/demo/config.json') return json(res, 200, { data: options.demoData ?? 'mock' });
       if (req.method === 'GET' && options.serveDemo) return await serveStatic(url.pathname, res);
@@ -66,7 +79,7 @@ export function createPreviewServer(options: ServerOptions) {
   });
 }
 
-async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: Dependencies) {
+async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limits: { latest: number; past: number }) {
   if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
   let body: { request?: unknown; context?: PreviewContext };
   try { body = JSON.parse(await readBody(req)); } catch (error) {
@@ -76,16 +89,19 @@ async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: De
   if (!body || typeof body !== 'object' || !body.request) return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { request: { method, params }, context? }' } });
   const context = sanitizeContext(body.context);
   try {
-    const preview = await previewRequest(body.request as never, context, deps);
+    const preview = await previewRequest(body.request as never, context, deps, { timeoutMs: context.block !== undefined ? limits.past : limits.latest });
     return json(res, 200, preview);
   } catch (error) {
     if (error instanceof RequestError || (error as { code?: string })?.code === 'INVALID_REQUEST') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: (error as Error).message } });
+    if (error instanceof PreviewTimeout) return timedOut(res, error);
     throw error;
   }
 }
+/** `504`: the request was not previewed, which is not a preview of it. A caller shows it as unchecked. */
+const timedOut = (res: ServerResponse, error: PreviewTimeout, replay = false) => json(res, 504, { error: { code: 'TIMEOUT', message: replay ? `No replay: ${error.message.replace("the preview's time", 'its time')}.` : `No preview: ${error.message}. The request was not checked.` } });
 
 /** POST /v1/replay { chainId, hash, trace? }: a mined transaction run again where it ran, as a preview (src/replay.ts). */
-async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dependencies) {
+async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limit: number) {
   if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
   let body: { chainId?: unknown; hash?: unknown; trace?: unknown };
   try { body = JSON.parse(await readBody(req)); } catch (error) {
@@ -94,9 +110,16 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
   }
   if (!body || typeof body !== 'object') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { chainId, hash, trace? }' } });
   try {
-    return json(res, 200, await replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, deps));
+    // (A replay reads a block and runs what was mined before the transaction: held to its time as a whole. What it
+    // was waiting on is given up on then, and the local EVM's runs stop.)
+    const timed = limit > 0 && Number.isFinite(limit);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const work = replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, timed ? withDeadline(deps, limit) : deps);
+    const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(limit)), limit + DEADLINE_GRACE_MS); });
+    try { return json(res, 200, await Promise.race([work, up])); } finally { clearTimeout(timer); work.catch(() => { /* given up on, or thrown above */ }); }
   } catch (error) {
     if (error instanceof ReplayError) return json(res, REPLAY_STATUS[error.code], { error: { code: error.code, message: error.message } });
+    if (error instanceof PreviewTimeout) return timedOut(res, error, true);
     throw error;
   }
 }

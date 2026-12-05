@@ -3,6 +3,7 @@
 // node's eth_simulateV1 and a local EVM that traces it), or that looks back at a past block, names the block instead:
 // the block whose state it starts from, and the header of the block it runs in.
 import type { Hex } from 'viem';
+import { pause } from './deadline.ts';
 import type { RpcClient } from './rpc.ts';
 
 /** The block to simulate on top of (a number in hex, or a tag) and the simulated block's header. */
@@ -121,10 +122,10 @@ export async function stateBefore(client: RpcClient, chainId: number, block: str
  * Asked for up to six times, over two seconds: behind Sepolia's public RPC some backends lack the method, and three
  * tries in a row had reached only those.
  */
-export async function blockAccessList(client: RpcClient, chainId: number, block: string): Promise<unknown[] | undefined> {
+export async function blockAccessList(client: RpcClient, chainId: number, block: string, deps?: { until?: number }): Promise<unknown[] | undefined> {
   let list: unknown;
   for (let attempt = 0; attempt < 6 && !Array.isArray(list); attempt++) {
-    if (attempt) await new Promise(r => setTimeout(r, 150 * attempt));
+    if (attempt) await pause(150 * attempt, deps);
     list = await client.call(chainId, 'eth_getBlockAccessListByBlockNumber', [block]).catch(() => undefined);
   }
   return Array.isArray(list) ? list : undefined;

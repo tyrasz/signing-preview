@@ -10,6 +10,7 @@ import { recoverAuthorizationAddress } from 'viem/utils';
 import { appliedSignature } from './authorization.ts';
 import { accessListChanges, afterParent, blobBaseFeeAfter, blockAccessList, headerOf, keepsToBlock, LATEST_ONLY, type BlockAt, type RpcHeader } from './block.ts';
 import { chainName, CHAINS, OP_STACK } from './chains.ts';
+import { pause } from './deadline.ts';
 import { formatUnits } from './format.ts';
 import { previewRequest } from './preview.ts';
 import type { Dependencies, Preview, PreviewContext, ReplayContext, SimulationRequest } from './types.ts';
@@ -150,12 +151,13 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   const rpc = deps.rpc;
   if (!rpc?.has(chainId) || !deps.simulator) throw new ReplayError('UNAVAILABLE', `No RPC is configured for ${chainName(chainId)}, so its transactions can't be replayed.`);
   const read = async <T>(method: string, params: unknown[]): Promise<T> => {
-    try { return await rpc.call(chainId, method, params) as T; } catch (e) { throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node didn't answer ${method}: ${e instanceof Error ? e.message : String(e)}`); }
+    // (Given up on at the replay's own deadline, src/deadline.ts: said as that, not as the node's silence.)
+    try { return await rpc.call(chainId, method, params) as T; } catch (e) { if (e instanceof Error && e.name === 'PreviewTimeout') throw e; throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node didn't answer ${method}: ${e instanceof Error ? e.message : String(e)}`); }
   };
   // A public node is often several behind a load balancer, one of them a moment behind the others: a transaction
   // just mined, or its block or receipt, is asked for once more before it is said not to be there (two replays in 18
   // at Arbitrum One's tip were told there was no such transaction).
-  const again = () => new Promise(r => setTimeout(r, REREAD_MS));
+  const again = () => pause(REREAD_MS, deps);
   const tx = await read<RpcTx | null>('eth_getTransactionByHash', [hash]) ?? await again().then(() => read<RpcTx | null>('eth_getTransactionByHash', [hash]));
   if (!tx) throw new ReplayError('NOT_FOUND', `No transaction ${hash} on ${chainName(chainId)}.`);
   if (!tx.blockNumber) throw new ReplayError('PENDING', 'The transaction isn\'t mined yet: there is nothing to replay. Preview it as a request instead.');
@@ -186,7 +188,7 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   // access list, EIP-7928), so the state the transaction met is read, exactly, whatever came before it. Otherwise,
   // and where the node doesn't serve the list, the block's earlier transactions are run first, as they ran: with
   // their own gas limits and prices (the chain's own left out, except an OP Stack block's L1 info deposit).
-  const accessList = block.blockAccessListHash !== undefined ? await blockAccessList(rpc, chainId, tx.blockNumber) : undefined;
+  const accessList = block.blockAccessListHash !== undefined ? await blockAccessList(rpc, chainId, tx.blockNumber, deps) : undefined;
   const state = accessList && accessListChanges(accessList, 0, index);
   // The list also has what the transaction itself changed (its own entry): a trace is checked against it.
   const own = state && accessList && accessListChanges(accessList, index + 1, index + 1);
