@@ -1,4 +1,4 @@
-import { attentionOf, formatUnits, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
+import { attentionOf, formatUnits, MAX_UINT256, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { CHAINS, chainName, HYPERLIQUID } from '../chains.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, PreviewTrace, ReplayInfo, SimulationRequest, SimulationResult, SimulationSummary } from '../types.ts';
 import { blockText, namedBlock, pinLatest, type BlockAt, type Pinned } from '../block.ts';
@@ -93,11 +93,24 @@ export class RequestError extends Error {
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const HEX = /^0x([0-9a-fA-F]{2})*$/;
 
+/**
+ * A transaction's number. None is wider than 256 bits (a value is at most that, and gas, fees, nonce and chain ID
+ * less), and one that is isn't read: a `value` of 250,000 digits came back as a preview with megabytes of digits
+ * in it. Zeros before the number don't count.
+ */
 function quantity(value: unknown, field: string): bigint {
   if (value === undefined || value === null || value === '') return 0n;
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
-  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) return BigInt(value);
-  if (typeof value === 'string' && /^\d+$/.test(value)) return BigInt(value);
+  if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {
+    const digits = value.slice(2).replace(/^0+/, '');
+    if (digits.length > 64) throw new RequestError(`${field} is wider than 256 bits`);
+    return BigInt(`0x${digits || '0'}`);
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    const digits = value.replace(/^0+/, '');
+    if (digits.length > 78 || (digits.length === 78 && BigInt(digits) > MAX_UINT256)) throw new RequestError(`${field} is wider than 256 bits`);
+    return BigInt(digits || '0');
+  }
   throw new RequestError(`${field} must be a hex or decimal quantity`);
 }
 

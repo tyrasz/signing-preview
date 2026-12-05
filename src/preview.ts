@@ -10,7 +10,7 @@ import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
 import { simulatedCoreActions } from './evm/hyperliquid.ts';
-import { parseTypedData, typedDataDigest, type TypedAdapter } from './typed-data/common.ts';
+import { domainChainId, malformedTypes, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
 import { hyperliquidL1Adapter, hyperliquidUserSignedAdapter } from './typed-data/hyperliquid.ts';
 import { genericTypedDataAdapter, permitAdapter } from './typed-data/permit.ts';
 import { eip3009Adapter } from './typed-data/eip3009.ts';
@@ -157,6 +157,22 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   let data;
   try { data = parseTypedData(raw); } catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error)); }
   const env = { deps, context, signer: typeof signer === 'string' && ADDRESS.test(signer) ? signer.toLowerCase() : null, now: context.now ?? Date.now() };
+  // Types that declare a field twice are not followed down the message by anything (malformedTypes says why): the
+  // request is shown as what it is, with nothing read from it but its domain.
+  const malformed = malformedTypes(data);
+  if (malformed) {
+    const b = new PreviewBuilder(), chainId = domainChainId(data), brief = (text: string) => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
+    if (data.domain.name) b.detail('Application', brief(str(data.domain.name)));
+    if (data.domain.verifyingContract) b.detail('Contract', brief(str(data.domain.verifyingContract)));
+    if (chainId !== null) b.detail('Chain', chainName(chainId), String(chainId));
+    b.warn('danger', 'typed_data_malformed', `This message's types are not well formed: ${malformed}. No struct has two fields of one name, so what a signature over this would be taken to mean can't be shown, and none of its contents are.`);
+    if (env.signer && context.account && env.signer !== context.account.toLowerCase()) b.warn('danger', 'signer_mismatch', `The request asks ${env.signer} to sign, but the connected account is ${context.account}.`);
+    return {
+      schema: 'signing-preview/1', method, kind: 'typed_data', network: chainId !== null ? { kind: 'evm', chainId, name: chainName(chainId) } : null,
+      title: `Sign ${brief(data.primaryType)} (types not well formed)`, summary: 'A structured (EIP-712) signature request whose types cannot be followed.', details: b.details, assetChanges: [], warnings: b.warnings, attention: attentionOf(b.warnings),
+      decoding: { status: 'opaque', decoder: 'eip712_malformed', notes: b.notes },
+    };
+  }
   // A Biconomy MEE 3 supertransaction (src/supertransaction.ts), previewed with the operations it covers.
   const superTx = await previewTypedSupertransaction(method, data, env.signer, context, deps);
   if (superTx) return superTx;
@@ -167,9 +183,9 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   }
   const d = result!;
   if (env.signer && context.account && env.signer !== context.account.toLowerCase()) d.b.warn('danger', 'signer_mismatch', `The request asks ${env.signer} to sign, but the connected account is ${context.account}.`);
-  const digest = typedDataDigest(data);
-  if (digest) d.b.detail('EIP-712 digest', digest);
-  else d.b.note('The EIP-712 digest could not be computed; the types may be malformed.');
+  const hashed = typedDataDigestOrWhy(data);
+  if (hashed.digest) d.b.detail('EIP-712 digest', hashed.digest);
+  else d.b.note(`The EIP-712 digest could not be computed: ${hashed.why}.`);
   return {
     schema: 'signing-preview/1', method, kind: 'typed_data', network: d.network,
     title: d.title, summary: d.summary, details: d.b.details, assetChanges: d.assetChanges ?? [], ...(d.approvals?.length && { approvals: d.approvals }), warnings: d.b.warnings, attention: attentionOf(d.b.warnings),

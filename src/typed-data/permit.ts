@@ -195,18 +195,23 @@ export const genericTypedDataAdapter: TypedAdapter = async (data: TypedData, env
   if (chainId !== null) b.detail('Chain', chainName(chainId), String(chainId));
   // (Sixty fields are shown. The rest are counted, and said to be signed unseen: "all fields are shown" was said of
   // a message whose fields past the sixtieth weren't.)
+  // (And the count stops at COUNTED: a message needn't have the fields its types declare, and one of 4,000 structs
+  // each given as `{}`, of a type declaring 4,000 fields, was 16 million fields to count in a quarter-megabyte request.)
+  const COUNTED = 10_000;
   let shown = 0, left = 0;
   const walk = (prefix: string, type: string, value: unknown, depth: number) => {
+    if (left >= COUNTED) return;
     const struct = data.types[type.replace(/\[\d*\]$/, '')];
-    if (Array.isArray(value)) value.forEach((v, i) => walk(`${prefix}[${i}]`, type.replace(/\[\d*\]$/, ''), v, depth + 1));
-    else if (struct && value && typeof value === 'object' && depth < 4) for (const f of struct) walk(prefix ? `${prefix}.${f.name}` : f.name, f.type, (value as Record<string, unknown>)[f.name], depth + 1);
+    if (Array.isArray(value)) { for (let i = 0; i < value.length && left < COUNTED; i++) walk(`${prefix}[${i}]`, type.replace(/\[\d*\]$/, ''), value[i], depth + 1); }
+    else if (struct && value && typeof value === 'object' && depth < 4) for (const f of struct) walk(prefix ? `${prefix}.${f.name}` : f.name, f.type, Object.hasOwn(value, f.name) ? (value as Record<string, unknown>)[f.name] : undefined, depth + 1);
     else if (b.details.length < 60) { b.detail(prefix, str(value)); shown++; }
     else left++;
   };
   walk('', data.primaryType, data.message, 0);
+  const more = left >= COUNTED ? `over ${COUNTED.toLocaleString('en-US')}` : String(left);
   if (env.context.chainId && chainId !== null && chainId !== env.context.chainId) b.warn('caution', 'chain_mismatch', `The signature is for ${chainName(chainId)}, but the wallet is on ${chainName(env.context.chainId)}.`);
-  if (left) b.detail('More fields', String(left));
-  b.warn('caution', 'unknown_typed_data', `"${data.primaryType}" from ${str(data.domain.name) || 'an unnamed application'} is not a recognised format. ${left ? `Its first ${shown} fields are shown as signed, and ${left} more are signed with them that aren't shown here: what those authorise can't be seen` : 'All fields are shown as signed'}; make sure you understand what they authorise.`);
+  if (left) b.detail('More fields', more);
+  b.warn('caution', 'unknown_typed_data', `"${data.primaryType}" from ${str(data.domain.name) || 'an unnamed application'} is not a recognised format. ${left ? `Its first ${shown} fields are shown as signed, and ${more} more are signed with them that aren't shown here: what those authorise can't be seen` : 'All fields are shown as signed'}; make sure you understand what they authorise.`);
   return { title: `Sign ${data.primaryType}${data.domain.name ? ` for ${str(data.domain.name)}` : ''}`, summary: 'A structured (EIP-712) signature request in a format this previewer does not interpret.', decoder: 'eip712_generic', status: 'partial', b,
     network: chainId !== null ? { kind: 'evm', chainId, name: chainName(chainId) } : null };
 };

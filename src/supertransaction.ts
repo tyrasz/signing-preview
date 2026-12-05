@@ -6,7 +6,7 @@
 // quote from the MEE node) supplies them as context.meeOperations; they are hashed as their EntryPoint hashes them, the
 // tree is rebuilt from them, and each is previewed only where it is shown to be a leaf: all of them making up the root
 // exactly, or (for a wallet holding only some of them) each with a proof that reaches it.
-import { concatHex, encodeAbiParameters, hashMessage, hashStruct, keccak256, stringToHex, type Hex } from 'viem';
+import { concatHex, encodeAbiParameters, hashMessage, keccak256, stringToHex, type Hex } from 'viem';
 import { attentionOf, formatDuration, formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
 import { previewMessage } from './message.ts';
@@ -16,7 +16,7 @@ import { merkleTrees, proofRoot } from './typed-data/safe.ts';
 import { combineChanges } from './operation-changes.ts';
 import type { AssetChange, Dependencies, Preview, PreviewContext, SimulationRequest } from './types.ts';
 import type { SupertransactionProof } from './erc4337-sim.ts';
-import { typedDataDigest, type TypedData } from './typed-data/common.ts';
+import { coerceIntegers, structHasher, typedDataDigest, type TypedData } from './typed-data/common.ts';
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const HASH = /^0x[0-9a-fA-F]{64}$/;
@@ -148,14 +148,6 @@ export async function previewSupertransaction(method: string, params: unknown[],
 /** keccak256("SuperTx(MeeUserOp[] meeUserOps)MeeUserOp(bytes32 userOpHash,uint256 lowerBoundTimestamp,uint256 upperBoundTimestamp)"): K1MeeValidator 1.1.0's SUPER_TX_MEE_USER_OP_ARRAY_TYPEHASH. */
 export const SUPER_TX_ARRAY_TYPEHASH = '0x18920ab59b79e66eb8250f08215198bc72e5a4b3822706ea145ae8f0cbb22526';
 const MEE_USER_OP_FIELDS = [['userOpHash', 'bytes32'], ['lowerBoundTimestamp', 'uint256'], ['upperBoundTimestamp', 'uint256']];
-/** A typed value with its integers as bigints (typed data carries them as strings or numbers), for hashStruct. */
-function coerce(types: TypedData['types'], type: string, value: unknown): unknown {
-  if (type.endsWith(']')) return Array.isArray(value) ? value.map(v => coerce(types, type.slice(0, type.lastIndexOf('[')), v)) : value;
-  if (/^u?int\d*$/.test(type) && (typeof value === 'string' || typeof value === 'number')) return BigInt(value);
-  const struct = types[type];
-  if (struct && value && typeof value === 'object') return Object.fromEntries(struct.map(f => [f.name, coerce(types, f.type, (value as Record<string, unknown>)[f.name])]));
-  return value;
-}
 /** EIP-712's encodeType: the type, then the struct types it refers to (directly or not), sorted by name. */
 function encodeType(types: TypedData['types'], primary: string): string {
   const deps = new Set<string>();
@@ -184,9 +176,11 @@ export async function previewTypedSupertransaction(method: string, data: TypedDa
   try {
     const raw = array ? (Array.isArray(data.message[superTx[0].name]) ? data.message[superTx[0].name] as Record<string, unknown>[] : null) : superTx.map(f => data.message[f.name] as Record<string, unknown>);
     if (!raw || !raw.length || raw.some(v => !v || typeof v !== 'object')) return null;
+    // (Each type hashed once for all the items: structHasher.)
+    const hash = structHasher(data.types);
     items = raw.map((value, i) => {
       const type = array ? 'MeeUserOp' : superTx[i].type;
-      return { label: array ? `${superTx[0].name}[${i}]` : superTx[i].name, type, value, hash: hashStruct({ data: coerce(data.types, type, value), primaryType: type, types: data.types } as unknown as Parameters<typeof hashStruct>[0]) };
+      return { label: array ? `${superTx[0].name}[${i}]` : superTx[i].name, type, value, hash: hash(type, coerceIntegers(data.types, type, value)) };
     });
   } catch { return null; }
   // The digest the validator rebuilds from the items (HashLib.compareAndGetFinalHash), which must be the typed data's.
