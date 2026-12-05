@@ -42,6 +42,26 @@ contract Sweeper {
     function sweep(Token token, address to) external { token.transferFrom(msg.sender, to, token.balanceOf(msg.sender)); }
 }
 
+/// Reads a list of storage slots, each naming the next, before it moves all of the caller's balance of the token the
+/// last one keeps to `to` (from an allowance the caller gave). A local EVM that fetches state as it runs needs a round
+/// trip to the node for each slot, and nothing in the call names the token.
+contract SlowSweeper {
+    address public immutable to;
+    constructor(address t) { to = t; }
+    function build(uint256 n, Token token) external {
+        uint256 key = 1;
+        for (uint256 i = 0; i < n; i++) { uint256 next = uint256(keccak256(abi.encode(key, i))); assembly { sstore(key, next) } key = next; }
+        assembly { sstore(add(key, 1), token) }
+    }
+    function claim() external {
+        uint256 key = 1;
+        while (true) { uint256 next; assembly { next := sload(key) } if (next == 0) break; key = next; }
+        Token token;
+        assembly { token := sload(add(key, 1)) }
+        token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+}
+
 /// Aave-like: supply mints a receipt token the calldata doesn't mention.
 contract Pool {
     Token public immutable asset;

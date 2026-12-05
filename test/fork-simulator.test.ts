@@ -313,6 +313,81 @@ test('When the fork simulator runs out of budget, the probe reads the tokens it 
   assert.deepEqual(blind[1].transfers.filter(t => t.asset === hUsdc), []);
 });
 
+test('A run that couldn’t see all a call does is a caution: the probe’s answer, or a bare eth_call’s, for calls that run a contract’s code', async () => {
+  // A contract that reads 150 storage slots, each naming the next, before it takes all the caller's GOLD (from an
+  // allowance given earlier). The local EVM learns of one slot a round from a node that takes 10 ms a request, and
+  // is past its budget long before it reaches the transfer; nothing in the call names the token, so the probe can't
+  // know to read it. That was shown as "success", no balance change, attention "none" (2026-12-03).
+  const gold = await chain.deploy('Token', 'string,uint8', ['GOLD', 6]);
+  const sweeper = await chain.deploy('SlowSweeper', 'address', [BOB]);
+  await chain.exec(gold, call('mint', [USER, 100_000_000n]));
+  await chain.exec(gold, call('approve', [sweeper, MAX]), USER);
+  await chain.exec(sweeper, encodeFunctionData({ abi: parseAbi(['function build(uint256,address)']), functionName: 'build', args: [150n, gold as Hex] }));
+  const slow = (async (u: string, init: RequestInit) => { await new Promise(r => setTimeout(r, 10)); return chain.fetchImpl(u, init); }) as typeof fetch;
+  const withGold = new StaticTokenRegistry({ 999: [{ address: gold, symbol: 'GOLD', decimals: 6, name: 'Gold' }] });
+  const claim = (simulator: RpcSimulator) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: USER, to: sweeper, data: call('claim'), chainId: '0x3e7' }] }, { now: NOW }, { tokens: withGold, simulator });
+  clearForkCaches();
+  const hurried = await claim(new RpcSimulator({ 999: URL_ }, { fetchImpl: slow, fork: fork({ fetchImpl: slow }), forkBudgetMs: 100 }));
+  assert.equal(hurried.simulation?.status, 'success');
+  assert.match(hurried.simulation!.source, /state-override probe/);
+  assert.deepEqual(changes(hurried), []);
+  assert.equal(hurried.attention, 'caution');
+  const said = hurried.warnings.find(w => w.code === 'simulation_partial')!;
+  assert.equal(said.severity, 'caution');
+  assert.match(said.message, /couldn't see everything this request does.*local EVM that runs it in full hadn't finished.*native coin and 0 tokens only.*A token it doesn't name could leave the account.*Previewed again/);
+  // Given the time, the local EVM runs it through: the loss is shown, and nothing is left unseen to warn of.
+  clearForkCaches();
+  const full = await claim(new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, fork: fork(), forkBudgetMs: 60_000 }));
+  assert.match(full.simulation!.source, /local EVM/);
+  assert.deepEqual(changes(full), [['out', '100', 'GOLD', 'simulated_state']]);
+  assert.ok(!codes(full).includes('simulation_partial'));
+
+  // The results say it themselves (SimulationResult.partial), with what became of the local EVM's run.
+  const stuck = { covers: () => true, simulate: async () => null, simulateBatch: () => new Promise<never>(() => {}), discovered: () => [] };
+  const failing = { ...stuck, simulateBatch: () => Promise.reject(new Error('no state')) };
+  const req = { chainId: 999, from: USER, to: sweeper, data: call('claim'), value: 0n };
+  const probe = (f: object | undefined, r: SimulationRequest | SimulationRequest[] = req) => { const s = new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, ...(f && { fork: f as never }), forkBudgetMs: 30 }); return Array.isArray(r) ? s.simulateBatch(r) : s.simulate(r); };
+  assert.deepEqual(((await probe(stuck)) as SimulationResult).partial, { localEvm: 'pending' });
+  assert.deepEqual(((await probe(failing)) as SimulationResult).partial, { localEvm: 'failed' });
+  assert.deepEqual(((await probe(undefined)) as SimulationResult).partial, {});
+  // Not of calls that run no code (the coin sent to a plain account: there is nothing more to see), nor of one that fails.
+  const plain = (await probe(stuck, { chainId: 999, from: USER, to: BOB, data: '0x', value: 5n })) as SimulationResult;
+  assert.equal(plain.basis, 'state');
+  assert.equal(plain.partial, undefined);
+  const failed = (await probe(stuck, { chainId: 999, from: USER, to: reverter, data: call('fail'), value: 0n })) as SimulationResult;
+  assert.equal(failed.status, 'reverted');
+  assert.equal(failed.partial, undefined);
+  // In a batch, of every call once one of them runs code (a later call may be to what an earlier one deployed).
+  const two = (await probe(stuck, [{ chainId: 999, from: USER, to: BOB, data: '0x', value: 5n }, req])) as SimulationResult[];
+  assert.deepEqual(two.map(r => r.partial), [{ localEvm: 'pending' }, { localEvm: 'pending' }]);
+  assert.deepEqual(((await probe(stuck, [{ chainId: 999, from: USER, to: BOB, data: '0x', value: 5n }, { chainId: 999, from: USER, to: BOB, data: '0x', value: 6n }])) as SimulationResult[]).map(r => r.partial), [undefined, undefined]);
+
+  // Nor of a call made straight to one of the chain's well-known tokens (here HyperEVM's WHYPE, on a chain of its
+  // own): what is read of the token is what such a call does.
+  const other = await testChain(), WHYPE = '0x5555555555555555555555555555555555555555';
+  await other.putCode(WHYPE, `0x${compiled('Token').evm.deployedBytecode.object}`);
+  await other.exec(WHYPE, call('mint', [USER, 5n * E]));
+  await other.setBalance(USER, E);
+  const wellKnown = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: other.fetchImpl, fork: stuck as never, forkBudgetMs: 30 }).simulate({ chainId: 999, from: USER, to: WHYPE, data: call('transfer', [BOB, E]), value: 0n }))!;
+  assert.deepEqual([wellKnown.basis, wellKnown.transfers.map(t => [t.asset, t.raw]), wellKnown.partial], ['state', [[WHYPE, E]], undefined]);
+  // (With code of the caller's choosing put at it, the call is one into that code.)
+  const swapped = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: other.fetchImpl }).simulate({ chainId: 999, from: USER, to: WHYPE, data: call('transfer', [BOB, E]), value: 0n, stateOverrides: { [WHYPE]: { code: `0x${compiled('Token').evm.deployedBytecode.object}` } } }))!;
+  assert.deepEqual([swapped.status, swapped.partial], ['success', {}]);
+
+  // A contract that takes no caller with code fails under the probe, which runs as code at the sender: a bare
+  // eth_call says the call succeeds, and nothing of what it moves. That is a caution too (here the claim pays 1 USDC).
+  const through = (simulator: RpcSimulator, to: string, data: Hex, value = 0n) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: USER, to, data, value: toHex(value), chainId: '0x3e7' }] }, { now: NOW }, { tokens, simulator });
+  const unseen = await through(new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, fork: stuck as never, forkBudgetMs: 30 }), eoaOnly, call('claim'));
+  assert.equal(unseen.simulation?.status, 'success');
+  assert.deepEqual(changes(unseen), []);
+  assert.equal(unseen.attention, 'caution');
+  assert.match(unseen.warnings.find(w => w.code === 'simulation_partial')!.message, /the calls were only checked to succeed: what they move wasn't measured/);
+  // And a plain transfer the probe answers for carries none: what it shows is all there is.
+  const sent = await through(new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, fork: stuck as never, forkBudgetMs: 30 }), BOB, '0x', E);
+  assert.deepEqual(changes(sent), [['out', '1', 'HYPE', 'simulated_state']]);
+  assert.ok(!codes(sent).includes('simulation_partial'));
+});
+
 test('A call trace: every call in order, with its kind, its own events, why one failed, and the state changed', async () => {
   const target = await chain.deploy('TraceTarget'), lib = await chain.deploy('TraceLib'), noisy = await chain.deploy('Noisy');
   await chain.exec(usdc, call('mint', [target, 100n]));

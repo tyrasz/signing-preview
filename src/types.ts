@@ -603,6 +603,15 @@ export interface SimulationResult {
   basis?: 'logs' | 'state' | 'fork';
   /** basis 'state': how many tokens' balances were read. */
   tokensRead?: number;
+  /**
+   * Set where the calls run a contract's code and the run couldn't see all they do: balances were read only for the
+   * tokens known beforehand (basis 'state', the eth_call probe), or the calls were only checked to succeed
+   * (`limited`). A token the request doesn't name could have moved unseen, and a preview that shows such a result
+   * says so with a caution ('simulation_partial'). `localEvm`: what became of the local EVM's run of the calls, where
+   * one is set up for the chain: still going when this answer was given ('pending': asked again, it has likely
+   * finished), or failed.
+   */
+  partial?: { localEvm?: 'pending' | 'failed' };
   /** A caveat to show with the preview. */
   note?: string;
   /** What the call returned (or its revert data), when the simulator reports it. */

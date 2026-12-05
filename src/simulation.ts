@@ -275,6 +275,16 @@ const READ_GAS_ROOM = 200_000n;
 const DA_FULL = /DA footprint exceeds/i;
 /** OP Stack's L1Block predeploy, the slot holding its daFootprintGasScalar, and the scalar's getter. */
 const L1_BLOCK = '0x4200000000000000000000000000000000000015', L1_BLOCK_DA_SLOT = `0x${'0'.repeat(63)}8`, DA_FOOTPRINT_GAS_SCALAR = '0xfe3d5710';
+
+/**
+ * The results of a run that can't see all a call does (the eth_call probe reads the balances of the tokens it knows
+ * of; a bare eth_call says only whether the call succeeds), marked so where the calls run a contract's code
+ * (SimulationResult.partial). `localEvm`: what became of the local EVM's run of them, where there is one.
+ */
+function partialOf(results: SimulationResult[], runsCode: boolean, localEvm?: 'pending' | 'failed'): SimulationResult[] {
+  return runsCode ? results.map(r => (r.status === 'success' && (r.basis === 'state' || r.limited) ? { ...r, partial: { ...(localEvm && { localEvm }) } } : r)) : results;
+}
+
 /** The L1-attributes deposit's call (Jovian): 178 bytes of packed fields, the DA footprint scalar the last two. */
 const SET_L1_BLOCK_VALUES_JOVIAN = '0x3db6be2b';
 
@@ -751,9 +761,14 @@ export class RpcSimulator implements Simulator {
   private async withoutSimulateV1(url: string, chainId: number, reqs: SimulationRequest[]): Promise<SimulationResult[]> {
     // Calls that must run first (a replay's earlier transactions) need a simulator that runs several in one block.
     if (reqs[0]?.at?.before?.length && !this.fork?.covers(chainId)) throw new Error("This chain's node has no eth_simulateV1 and no local EVM is set up for it, so the block's earlier transactions can't be run before this one.");
-    if (!this.fork?.covers(chainId)) return this.probeOrCall(url, chainId, reqs);
+    // What the probe or a bare eth_call answers of calls that run a contract's code isn't all they do, and its
+    // answer says so (SimulationResult.partial): asked for a call into a contract that walked 400 storage slots
+    // before taking the sender's whole balance of a token, the local EVM was past its budget and the probe, which had
+    // no way to know of the token, answered "success" with no balance change (2026-12-03).
+    if (!this.fork?.covers(chainId)) { const code = this.runsCode(url, chainId, reqs); return partialOf(await this.probeOrCall(url, chainId, reqs), await code); }
     const forked = this.fork.simulateBatch(reqs);
-    forked.catch(() => { /* a late failure only means the probe's answer stood */ });
+    let localEvm: 'pending' | 'failed' = 'pending';
+    forked.catch(() => { localEvm = 'failed'; /* a late failure only means the probe's answer stood */ });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const first = await Promise.race([forked.then(r => ({ r }), () => null), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), this.forkBudgetMs); })]);
     clearTimeout(timer);
@@ -761,7 +776,8 @@ export class RpcSimulator implements Simulator {
     // The probe answers; the tokens the fork run has seen so far are worth reading too. If the fork run, which
     // carries on, finishes while the probe is still out, its fuller answer is taken instead.
     const hints = this.fork.discovered?.(reqs) ?? [];
-    const probed = this.probeOrCall(url, chainId, hints.length ? reqs.map(r => ({ ...r, watch: [...new Set([...(r.watch ?? []), ...hints])] })) : reqs);
+    const code = this.runsCode(url, chainId, reqs);
+    const probed = this.probeOrCall(url, chainId, hints.length ? reqs.map(r => ({ ...r, watch: [...new Set([...(r.watch ?? []), ...hints])] })) : reqs).then(async rs => partialOf(rs, await code, localEvm));
     probed.catch(() => { /* the fork's answer may still come */ });
     // A batch the probe can't run (an RPC with no state overrides: HyperEVM's) has only the local EVM to run it:
     // its answer is waited for, to its own time limit. Past the budget above, a batch there came back with only its
@@ -769,6 +785,22 @@ export class RpcSimulator implements Simulator {
     const answer = probed.catch(e => (e instanceof BatchSimulationUnsupported ? forked.then(r => r ?? Promise.reject(e), () => Promise.reject(e)) : Promise.reject(e)));
     answer.catch(() => { /* the fork's answer may still come */ });
     return Promise.race([answer, forked.then(r => r ?? answer, () => answer)]);
+  }
+
+  /**
+   * Whether the calls run a contract's code that could do more than is read of it: one's target has code, as the
+   * node says or the request's own state overrides put there, or one creates a contract (a later call may then be to
+   * what an earlier one deployed, so it is said of them together). Taken to, where the node doesn't say.
+   * Not a call made straight to one of the chain's well-known tokens (wrapping the coin, a transfer, an approval):
+   * the token's own balance and allowances are read, and such a token moves no other.
+   */
+  private async runsCode(url: string, chainId: number, reqs: SimulationRequest[]): Promise<boolean> {
+    if (reqs.some(r => !r.to || Object.entries(r.stateOverrides ?? {}).some(([a, o]) => a.toLowerCase() === r.to!.toLowerCase() && typeof o.code === 'string' && o.code !== '0x'))) return true;
+    const known = new Set(builtinTokens(chainId).map(t => t.address)), tag = this.at(chainId, reqs).tag;
+    try {
+      const codes = await Promise.all([...new Set(reqs.map(r => r.to!.toLowerCase()))].filter(to => !known.has(to)).map(to => this.post(url, 'eth_getCode', [to, tag])));
+      return codes.some(c => c.result !== '0x');
+    } catch { return true; }
   }
 
   /** The probe's answer, or eth_call's where the probe can't run. */

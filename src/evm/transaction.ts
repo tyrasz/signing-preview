@@ -348,7 +348,9 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
           // (What it does for the account that acts in the sender's place, and for those handed calls, counts as
           // what it does for the sender: by the runs' events, the balances read being the sender's.)
           const changed = [tx.from, ...(subject ? [subject.from] : []), ...actors].some(account => effectOf(again!, account) !== effectOf(first, account));
-          if (again && !again.limited && !again.refused && changed && !(again.stateReadError && !first.stateReadError)) {
+          // (Nor one that saw less than the first: the probe's answer after the local EVM's, whose run this time
+          // went over its budget. What it lacks would read as what the price changed.)
+          if (again && !again.limited && !again.refused && changed && !(again.stateReadError && !first.stateReadError) && !(again.partial && !first.partial)) {
             outcome = { result: again };
             ran = [...pending, priced];
             b.note(pricedNote('transaction', price));
@@ -675,6 +677,18 @@ export function simulationNote(sim: Pick<SimulationResult, 'basis' | 'tokensRead
   if (sim.balancesRead) return 'Simulated at the latest block. Balance changes were read from the state before and after, for every token the transaction\'s events or calldata mention; the final result can differ if state changes before inclusion.';
   // (Where the node didn't answer the reads of balances after the run, which would have given them, its answer.)
   return `Simulated balance changes are derived from transfer events at the latest block${sim.stateReadError ? ` (the balances couldn't be read after it: ${sim.stateReadError})` : ''}; the final result can differ if state changes before inclusion.`;
+}
+
+/**
+ * What a preview says where a simulation couldn't see all that calls running a contract's code do
+ * (SimulationResult.partial): of the results it was given that are so.
+ */
+export function partialWarning(partial: readonly Pick<SimulationResult, 'basis' | 'tokensRead' | 'partial'>[]): string {
+  const read = partial.every(r => r.basis === 'state') ? Math.max(0, ...partial.map(r => r.tokensRead ?? 0)) : undefined;
+  const localEvm = partial.some(r => r.partial?.localEvm === 'pending') ? 'pending' : partial.some(r => r.partial?.localEvm === 'failed') ? 'failed' : undefined;
+  const why = `This chain's node can't simulate a transaction itself${localEvm === 'pending' ? ", and the local EVM that runs it in full hadn't finished when this preview was made" : localEvm === 'failed' ? ", and the local EVM that runs it in full couldn't" : ''}`;
+  const seen = read !== undefined ? `balances were read before and after for the native coin and ${read} token${read === 1 ? '' : 's'} only (those the request names and this chain's well-known ones)` : "the calls were only checked to succeed: what they move wasn't measured";
+  return `The simulation couldn't see everything this request does. ${why}, so ${seen}. A token it doesn't name could leave the account without showing here (taken through an approval given earlier, say).${localEvm === 'pending' ? ' Previewed again, the full run has likely finished.' : ''}`;
 }
 
 /** For results measured from balances (SimulationProbe) rather than logs. */

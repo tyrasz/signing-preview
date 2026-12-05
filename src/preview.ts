@@ -1,7 +1,7 @@
 import { attentionOf, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
-import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Warning } from './types.ts';
-import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning } from './evm/transaction.ts';
+import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Simulator, Warning } from './types.ts';
+import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning } from './evm/transaction.ts';
 import { expectedGasPrice } from './evm/tx-checks.ts';
 import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './block.ts';
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
@@ -62,7 +62,15 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
     try { parseBlock(context.block); } catch (e) { throw new RequestError(`context: ${(e as Error).message}`); }
     ctx = { ...ctx, pinned: new Map<number, Promise<Pinned>>() };
   }
-  const preview = await previewOf(request, ctx, deps);
+  // Runs that couldn't see all the calls do (SimulationResult.partial), whichever part of the preview asked for them.
+  const partial: SimulationResult[] = [];
+  const preview = await previewOf(request, ctx, deps.simulator ? { ...deps, simulator: notingPartial(deps.simulator, partial) } : deps);
+  // Said once, at caution, whatever the preview made of them: a run that came back "success" with nothing moved,
+  // from a simulator that couldn't have seen a token the request doesn't name move, is not a preview of no change.
+  if (partial.length && !preview.warnings.some(w => w.code === 'simulation_partial')) {
+    preview.warnings.push({ severity: 'caution', code: 'simulation_partial', message: partialWarning(partial) });
+    if (preview.attention === 'none' || preview.attention === 'info') preview.attention = 'caution';
+  }
   // Prices as of then: a replay's block, or the block named.
   let when = context.replay?.when;
   if (ctx.pinned) {
@@ -77,6 +85,23 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
   if (ctx.stateOverrides && (preview.kind === 'typed_data' || preview.kind === 'message') && !preview.warnings.some(w => w.code === 'state_overridden')) preview.decoding.notes.push('State overrides (context.stateOverrides) apply to what a preview simulates (transactions, batches, and the UserOperations, SafeOps and Safe transactions a signature authorizes), and nothing in this request was simulated with them: it was previewed against the chain\'s own state.');
   // What the balance changes are worth (now, or then), where the dependencies have prices (src/prices.ts).
   return addUsdValues(preview, deps, when);
+}
+
+/**
+ * The simulator, with every result it gives that is marked as not having seen all its calls do
+ * (SimulationResult.partial) kept in `partial`. Whatever asks it (a transaction's preview, a batch's, the runs a
+ * signature's preview makes) is given the results as they are.
+ */
+function notingPartial(simulator: Simulator, partial: SimulationResult[]): Simulator {
+  const note = <T extends SimulationResult | SimulationResult[] | null>(r: T): T => { for (const x of Array.isArray(r) ? r : r ? [r] : []) if (x?.partial && x.status === 'success') partial.push(x); return r; };
+  const noted = new Set<string | symbol>(['simulate', 'simulateBatch', 'trace']);
+  return new Proxy(simulator, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown;
+      if (typeof value !== 'function') return value;
+      return noted.has(key) ? async (...args: unknown[]) => note(await (value as (...a: unknown[]) => Promise<SimulationResult | SimulationResult[] | null>).apply(target, args)) : value.bind(target);
+    },
+  });
 }
 
 async function previewOf(request: SigningRequest, context: PreviewContext, deps: Dependencies): Promise<Preview> {
