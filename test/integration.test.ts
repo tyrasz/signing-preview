@@ -83,7 +83,9 @@ test('Interceptor shows an explicit fallback when the preview service fails', as
   let shown;
   const provider = withSigningPreview(wallet, { preview: async () => { throw new Error('offline'); }, confirm: async p => { shown = p; return false; } });
   await assert.rejects(provider.request({ method: 'personal_sign', params: ['0x68656c6c6f', ALICE] }));
-  assert.equal((shown as unknown as { warnings: { code: string }[] }).warnings[0].code, 'preview_unavailable');
+  // (At danger: a request that wasn't checked, test/interceptor.test.ts.)
+  assert.deepEqual((shown as unknown as { attention: string; warnings: { code: string; severity: string }[] }).warnings.map(w => [w.code, w.severity]), [['preview_unavailable', 'danger']]);
+  assert.equal((shown as unknown as { attention: string }).attention, 'danger');
 });
 
 test('HTTP API: a UserOperation supplied in the context decodes the hash being signed', async () => {
@@ -153,7 +155,7 @@ test('HTTP API: operations an app can add to eth_sign that can’t be hashed don
   const provider = withSigningPreview(wallet, { preview: async () => { throw new Error('offline'); }, confirm: async p => { shown = p as never; return false; } });
   await assert.rejects(provider.request({ method: 'eth_sign', params: [ALICE, hash] }));
   assert.equal(shown?.attention, 'danger');
-  assert.deepEqual(shown?.warnings.map(w => [w.code, w.severity]), [['preview_unavailable', 'caution'], ['eth_sign', 'danger']]);
+  assert.deepEqual(shown?.warnings.map(w => [w.code, w.severity]), [['preview_unavailable', 'danger'], ['eth_sign', 'danger']]);
 });
 
 test('HTTP API: the Safe operations behind a multi-chain root, supplied in the context, are checked against it', async () => {

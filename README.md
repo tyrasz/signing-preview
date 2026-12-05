@@ -87,7 +87,7 @@ The document is hand-written and tested against the code:
 
 CORS defaults to `*`, so pages, extensions (`chrome-extension://…`) and apps can all call it. Set `CORS_ORIGIN` to restrict it. The API never signs anything. Its outbound calls go only to the RPC and Hyperliquid URLs configured on the server; callers can't supply URLs.
 
-**2. EIP-1193 interceptor (browser, no dependencies).** Wrap whichever provider you have: `window.ethereum`, an EIP-6963 provider, or a WalletConnect provider. Every signing request is previewed, and the request is only forwarded to the wallet if `confirm` resolves `true`. A rejection throws the standard EIP-1193 `4001` error, and other methods pass through untouched.
+**2. EIP-1193 interceptor (browser, no dependencies).** Wrap whichever provider you have: `window.ethereum`, an EIP-6963 provider, or a WalletConnect provider. Every signing request is previewed, and the request is only forwarded to the wallet if `confirm` resolves `true`. A rejection throws the standard EIP-1193 `4001` error, and other methods pass through.
 
 ```js
 import { withSigningPreview, remotePreview } from './dist/interceptor.js';
@@ -99,7 +99,21 @@ const provider = withSigningPreview(window.ethereum, {
 // Hand `provider` to viem/ethers/wagmi as usual.
 ```
 
-The interceptor fills in `chainId` and `account` with the non-prompting `eth_chainId` and `eth_accounts` calls. If the preview service fails, `confirm` still receives an explicit "Preview unavailable" preview (for `eth_sign`, with its blind-signing **danger**, which a failed preview doesn't lessen); the request is never forwarded silently.
+The interceptor fills in `chainId` and `account` with the non-prompting `eth_chainId` and `eth_accounts` calls. It is written for a caller that means to get round it (`test/interceptor.test.ts`):
+
+- **A request that couldn't be previewed is shown as not checked, at danger.** `confirm` receives a "Preview unavailable" preview whose warning (`preview_unavailable`) says why none was made. The request is never forwarded silently, and it is still the user's to sign.
+  - It was a caution. But whoever asks for a signature chooses the request, and with it most of what decides whether a preview can be made. An unlimited approval with 150 kB of zeros after its arguments, which the token ignores, is over the service's size limit (`413`), and was shown as "Check the raw request carefully" where the same approval without them is shown with its warnings. A request can as well be slow enough to run out of time (`504`), or malformed in a way a wallet forgives (`400`).
+  - A failure says nothing about its request, so it is shown as no less than the worst a preview could have said, whatever failed: the service down is not checked either.
+  - `remotePreview` waits 35 seconds (`timeoutMs`), longer than the service takes to answer with what it has (30), and takes nothing but a preview for one: an error status, an empty object, an error page are each a reason shown.
+- **What the wallet gets is what was previewed.** A request is read once, when it arrives, into JSON, and the preview and the wallet are each given a copy parsed from it.
+  - The object a caller passes is the caller's: its `params` can be changed while the dialog is open, and a `method` behind a getter can answer "eth_chainId" when the wrapper reads it and "eth_sendTransaction" when the wallet does. Both went through.
+  - A request whose `method` isn't a string among its own fields is refused (`-32600`), as are signing params that aren't JSON (`-32602`): a wallet is sent JSON, so a number goes as a hex string.
+- **`send` and `sendAsync` are previewed as `request` is**, in each form wallets still answer: `send(method, params)`, `send(payload, callback)`, `sendAsync(payload, callback)`. They reached the wallet unpreviewed. Several requests at once with one that signs among them are refused.
+- **The wrapper is an object of its own, and hands on the provider's members by name.** `request`, `send` and `sendAsync`; its events and connection (`on`, `removeListener`, `enable`, `connect`…: `PASSED_MEMBERS`); and its plain values (`isMetaMask`, `chainId`).
+  - Its other functions and objects are not on the wrapper unless named: `expose: ['session', 'accounts']`, or `expose: 'all'` where the code holding the wrapper is your own. Any of them can be another way to send a request, as MetaMask's `_rpcRequest`, WalletConnect's `signer` and a `providers` array of other wallets are. The wrapper was a transparent `Proxy`, and each of those was on it.
+  - The provider itself isn't reachable through it either. An emitter calls a listener with itself as `this`, and `on` returns it: here both are the wrapper. The wrapper's prototype is `Object`'s, where the provider's had its `request`.
+- **The wallet's chain is asked again before the request is sent on**, and the request is refused (`4901`) if it changed while the dialog was open. A transaction that names no chain goes to whichever the wallet is on when it arrives, and a page can have the wallet switch meanwhile.
+- **What it doesn't do.** It previews the methods it is given (`methods`; unless set, the nine this previewer reads): a wallet's other prompts, `wallet_addEthereumChain` or a Snap's own methods, pass through. And it is a wrapper, not a hold on the wallet: a page that has the provider some other way (a `window.ethereum` left in place, an EIP-6963 announcement of it) asks it directly. Whoever wraps a provider for a page it doesn't trust gives the page the wrapper and nothing else.
 
 **3. In-process library.** For a wallet, extension or backend that runs the previewer itself, without the API. The package ships compiled ES modules with TypeScript declarations:
 
