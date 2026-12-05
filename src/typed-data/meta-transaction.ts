@@ -25,7 +25,7 @@ import type { Tx } from '../evm/common.ts';
 import { noTrace, tracePreviews } from '../evm/trace.ts';
 import type { SimulationRequest, SimulationResult } from '../types.ts';
 import { FAILS, TX_DETAILS, TX_ONLY } from './delegation.ts';
-import { str, type TypedAdapter, type TypedData, type TypedDecoded, type TypedEnv } from './common.ts';
+import { str, type TypedAdapter, type TypedData, type TypedDecoded, type TypedEnv, domainName, domainVersion } from './common.ts';
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const NATIVE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
@@ -162,7 +162,7 @@ export const metaTransactionAdapter: TypedAdapter = async (data, env) => {
   if (gelato && !relay) b.warn('caution', 'meta_tx_unknown_relay', `${shortAddress(r.forwarder)} isn't one of Gelato's relays, though the request is shaped like theirs: whoever runs that contract decides what it does with your signature.`);
   // Each of Gelato's relays takes one kind of request, signed under its own name: another can't be used there.
   if (relay && relay.kind !== r.kind) b.warn('info', 'meta_tx_wrong_relay', `${relay.name} doesn't take ${data.primaryType} requests, so the signature can't be used there.`);
-  else if (relay && (str(data.domain.name) !== relay.name || str(data.domain.version) !== '1')) b.warn('info', 'meta_tx_wrong_relay', `It is signed under the name "${str(data.domain.name)}" (version "${str(data.domain.version)}"), but ${relay.name} checks signatures under its own name, version "1": it can't be used there.`);
+  else if (relay && (str(data.domain.name) !== relay.name || str(data.domain.version) !== '1')) b.warn('info', 'meta_tx_wrong_relay', `It is signed under the name "${domainName(data)}" (version "${domainVersion(data)}"), but ${relay.name} checks signatures under its own name, version "1": it can't be used there.`);
   // The forwarder checks the signature is from the account it names: one signed by another account does nothing.
   if (env.signer && !sameAddress(env.signer, r.from)) b.warn('caution', 'meta_tx_other_account', `It is a call as ${shortAddress(r.from)}, but ${shortAddress(env.signer)} is asked to sign it: the forwarder takes only ${shortAddress(r.from)}'s own signature.`);
   const signedChain = typedChain(data);

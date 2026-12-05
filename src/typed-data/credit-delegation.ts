@@ -1,7 +1,7 @@
 import { formatTimestamp, isUnlimited, PreviewBuilder, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
 import { delegationTarget } from '../evm/hyperlend.ts';
-import { big, domainChainId, str, type TypedAdapter } from './common.ts';
+import { big, domainChainId, str, type TypedAdapter, domainName } from './common.ts';
 
 /**
  * Aave-style DelegationWithSig (HyperLend debt tokens use the exact Aave typehash): a signature that grants credit
@@ -16,10 +16,10 @@ export const creditDelegationTypedAdapter: TypedAdapter = async (data, env) => {
   const b = new PreviewBuilder();
   const d = chainId !== null
     ? await delegationTarget({ deps: env.deps, context: env.context }, chainId, debtToken, b)
-    : { protocol: 'a lending market', debtName: str(data.domain.name), symbol: 'the underlying token', format: (raw: bigint) => `${raw} base units` };
+    : { protocol: 'a lending market', debtName: domainName(data), symbol: 'the underlying token', format: (raw: bigint) => `${raw} base units` };
   const m = data.message;
   const delegatee = str(m.delegatee), value = big(m.value), deadline = big(m.deadline);
-  b.detail('Debt token', `${str(data.domain.name) || d.debtName} (${debtToken})`, debtToken).detail('Delegatee', delegatee)
+  b.detail('Debt token', `${domainName(data) || d.debtName} (${debtToken})`, debtToken).detail('Delegatee', delegatee)
     .detail('Borrowing allowance', value === null ? str(m.value) : value === 0n ? 'none (revoke)' : isUnlimited(value) ? 'unlimited' : d.format(value), value?.toString())
     .detail('Signature valid until', deadline === null ? str(m.deadline) : deadline >= 1n << 47n ? 'never expires' : formatTimestamp(Number(deadline) * 1000))
     .detail('Nonce', str(m.nonce));

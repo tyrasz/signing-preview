@@ -437,9 +437,10 @@ test('A call trace: every call in order, with its kind, its own events, why one 
   assert.equal(calls.length, 7);
   assert.deepEqual(calls.map(c => c.depth), [0, 1, 1, 1, 1, 1, 1]);
   assert.equal(calls[0].fromLabel, 'you');
-  assert.deepEqual([calls[1].label, calls[1].function, calls[1].named, calls[1].text], ['USDC', 'transfer(address,uint256)', 'standard', `USDC.transfer(${BOB}, 5)`]);
+  // (A token that calls itself USDC from an address that isn't USDC's is labelled as that, here as in the changes.)
+  assert.deepEqual([calls[1].label, calls[1].function, calls[1].named, calls[1].text], ['USDC look-alike', 'transfer(address,uint256)', 'standard', `USDC look-alike.transfer(${BOB}, 5)`]);
   assert.deepEqual(calls[1].args, [{ name: 'to', type: 'address', value: BOB }, { name: 'amount', type: 'uint256', value: '5' }]);
-  assert.deepEqual(calls[1].events!.map(e => [e.index, e.label, e.name, e.args!.map(a => a.value).join(' ')]), [[1, 'USDC', 'Transfer', `${target} ${BOB} 5`]]);
+  assert.deepEqual(calls[1].events!.map(e => [e.index, e.label, e.name, e.args!.map(a => a.value).join(' ')]), [[1, 'USDC look-alike', 'Transfer', `${target} ${BOB} 5`]]);
   assert.match(calls[2].text!, /failed: after an event$/);
   assert.deepEqual([calls[4].function, calls[4].returns], ['balanceOf(address)', [{ type: 'uint256', value: '5' }]]);
   assert.match(calls[5].text!, /with 0\.000000000000000007 HYPE$/);

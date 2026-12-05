@@ -1254,7 +1254,8 @@ test('A whole operation’s trace: the EntryPoint’s run of it, from validation
   const to = (a: string, selector: string) => t.calls.filter(c => c.to === a && c.selector === selector);
   assert.equal(to(account, '0x19822f7c').length, 1, 'validateUserOp');
   const transfer = t.calls.find(c => c.to === usdc && c.function === 'transfer(address,uint256)')!;
-  assert.deepEqual([transfer.from, transfer.label, transfer.args!.map(a => a.value)], [account, 'USDC', [BOB, '50000000']]);
+  // (The test chain's token calls itself USDC and isn't at USDC's address: labelled as that.)
+  assert.deepEqual([transfer.from, transfer.label, transfer.args!.map(a => a.value)], [account, 'USDC look-alike', [BOB, '50000000']]);
   assert.deepEqual(transfer.events!.map(e => e.name), ['Transfer']);
   // The stand-in for the signature shows as the call it is: ecrecover, asked by the account during validation.
   assert.ok(t.calls.some(c => c.to === '0x0000000000000000000000000000000000000001' && c.from === account));

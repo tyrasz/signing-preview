@@ -1,5 +1,6 @@
 import { attentionOf, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
+import { presentable, shown } from './names.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Simulator, Warning } from './types.ts';
 import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, quantity, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning, inspectedWarning } from './evm/transaction.ts';
 import { expectedGasPrice } from './evm/tx-checks.ts';
@@ -11,7 +12,7 @@ import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
 import { simulatedCoreActions } from './evm/hyperliquid.ts';
-import { domainChainId, malformedTypes, mismatch, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
+import { domainChainId, domainName, malformedTypes, mismatch, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
 import { hyperliquidL1Adapter, hyperliquidUserSignedAdapter } from './typed-data/hyperliquid.ts';
 import { genericTypedDataAdapter, permitAdapter } from './typed-data/permit.ts';
 import { eip3009Adapter } from './typed-data/eip3009.ts';
@@ -79,6 +80,8 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   if (given(context.chainId) && !(typeof context.chainId === 'number' && Number.isSafeInteger(context.chainId))) throw new RequestError('context.chainId must be a chain ID, a whole number');
   if (given(context.now) && !(typeof context.now === 'number' && Number.isFinite(context.now))) throw new RequestError('context.now must be a time, a number');
   if (given(context.origin) && typeof context.origin !== 'string') throw new RequestError('context.origin must be text');
+  // Names others chose (a token's symbol, a contract's name) are read fit to show: src/names.ts.
+  deps = presentable(deps);
   // A past block named for the simulation (PreviewContext.block) is read once, by whichever simulation needs it first.
   let ctx = context;
   // State the caller sets for the simulation: checked once, here.
@@ -190,14 +193,14 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   const malformed = malformedTypes(data);
   if (malformed) {
     const b = new PreviewBuilder(), chainId = domainChainId(data), brief = (text: string) => (text.length > 80 ? `${text.slice(0, 80)}…` : text);
-    if (data.domain.name) b.detail('Application', brief(str(data.domain.name)));
+    if (domainName(data)) b.detail('Application (self-named)', domainName(data));
     if (data.domain.verifyingContract) b.detail('Contract', brief(str(data.domain.verifyingContract)));
     if (chainId !== null) b.detail('Chain', chainName(chainId), String(chainId));
     b.warn('danger', 'typed_data_malformed', `This message's types are not well formed: ${malformed}. No struct has two fields of one name, so what a signature over this would be taken to mean can't be shown, and none of its contents are.`);
     if (env.signer && context.account && env.signer !== context.account.toLowerCase()) b.warn('danger', 'signer_mismatch', `The request asks ${env.signer} to sign, but the connected account is ${context.account}.`);
     return {
       schema: 'signing-preview/1', method, kind: 'typed_data', network: chainId !== null ? { kind: 'evm', chainId, name: chainName(chainId) } : null,
-      title: `Sign ${brief(data.primaryType)} (types not well formed)`, summary: 'A structured (EIP-712) signature request whose types cannot be followed.', details: b.details, assetChanges: [], warnings: b.warnings, attention: attentionOf(b.warnings),
+      title: `Sign ${shown(data.primaryType, 80) || 'typed data'} (types not well formed)`, summary: 'A structured (EIP-712) signature request whose types cannot be followed.', details: b.details, assetChanges: [], warnings: b.warnings, attention: attentionOf(b.warnings),
       decoding: { status: 'opaque', decoder: 'eip712_malformed', notes: b.notes },
     };
   }

@@ -208,8 +208,9 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
   if (delegation) {
     const own = delegation.ownDelegate, nothingElse = tx.value === 0n && tx.data === '0x';
     if (own && nothingElse) {
-      title = `Delegate your account to ${own.name ?? shortAddress(own.address)} (EIP-7702)`;
-      summary = `Sets your account's code to delegate to ${own.address}${own.name ? ` (${own.name})` : ''}: that contract's code will run as your account.`;
+      // By its address: the name its source gives it is its author's to choose, and this hands the account over.
+      title = `Delegate your account to ${shortAddress(own.address)} (EIP-7702)`;
+      summary = `Sets your account's code to delegate to ${own.address}${own.name ? ` (named ${own.name} in its published source)` : ''}: that contract's code will run as your account.`;
     } else if (delegation.ownRevoke && nothingElse) {
       title = "Remove your account's EIP-7702 delegation";
       summary = 'Clears the code your account delegates to, so it becomes a plain account again.';

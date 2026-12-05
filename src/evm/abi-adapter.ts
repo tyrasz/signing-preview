@@ -1,3 +1,4 @@
+import { contractNameWarnings } from './contract-names.ts';
 import { decodeFunctionData, encodeFunctionData, parseAbiItem, toFunctionSelector, toFunctionSignature, type Abi, type AbiFunction, type AbiParameter, type Hex } from 'viem';
 import { formatUnits, isUnlimited, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import type { SignatureCandidate, TokenInfo } from '../types.ts';
@@ -164,6 +165,7 @@ export const abiAdapter: Adapter = async (tx, env) => {
   const builtIn = guess?.tier === 0;
   b.detail('ABI source', basis === 'verified' ? contract!.source : builtIn ? 'built-in list of common functions (unverified for this contract)' : `${guess?.source ? guess.source + ' ' : 'public '}signature database (unverified)`);
   if (tokenSelf) tokenSourceWarnings(b, tx.chainId, tokenSelf);
+  contractNameWarnings(b, tx.chainId, tx.to, contract);
   if (tx.value > 0n) b.detail('Value sent', nativeAmount(tx.chainId, tx.value), tx.value.toString());
   await renderArgs(b, env, tx, call.fn.inputs, call.args);
 

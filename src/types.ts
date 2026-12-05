@@ -337,6 +337,11 @@ export interface TokenInfo {
    * 'onchain' means the token contract reported it about itself, which anyone can fake.
    */
   source?: 'builtin' | 'tokenlist' | 'onchain' | 'user';
+  /**
+   * The symbol as it was read had characters that don't show, or that turn the text around them right to left:
+   * `symbol` is without them (src/names.ts).
+   */
+  hidden?: boolean;
 }
 
 export interface TokenRegistry {

@@ -19,7 +19,7 @@ import { chainName } from '../chains.ts';
 import { STUB_SIGNATURE } from '../erc4337-sim.ts';
 import { HASH_ENTRY_POINTS, readOperation, userOpHash } from '../userop-hash.ts';
 import { describeOperation, paymasterOf } from './user-operation.ts';
-import { big, domainChainId, str, typedDataDigest, type TypedAdapter } from './common.ts';
+import { big, domainChainId, str, typedDataDigest, type TypedAdapter, domainName, domainVersion } from './common.ts';
 
 const TYPE = 'CircleSingleOwner7702AccountUserOp', SHAPE = 'bytes32 userOpHash,address delegate,uint48 validUntil';
 const NAME = 'Circle_SingleOwner7702Account', VERSION = '1.0.0';
@@ -50,7 +50,7 @@ export const circle7702OperationAdapter: TypedAdapter = async (data, env) => {
     else if (validUntil < now && !b.warnings.some(w => w.code === 'userop_expired')) b.warn('caution', 'circle7702_expired', `The signature is good until ${formatTimestamp(Number(validUntil) * 1000)}, which has passed: the EntryPoint refuses an operation after the time its account names.`);
     // More than a year off: the operation can be sent at any time until then.
     else if (validUntil > now + 366n * 86_400n) b.warn('info', 'circle7702_long_lived', `The signature stays good until ${validUntil > 253_402_300_799n ? 'a time that will not come' : formatTimestamp(Number(validUntil) * 1000)}: whoever holds it can send the operation at any time before then (Circle's own name a week).`);
-    if (str(data.domain.name) !== NAME || str(data.domain.version) !== VERSION) b.warn('caution', 'circle7702_other_domain', `The message's domain is "${str(data.domain.name)}" ${str(data.domain.version)}, where Circle's account hashes "${NAME}" ${VERSION}: its code doesn't take this signature.`);
+    if (str(data.domain.name) !== NAME || str(data.domain.version) !== VERSION) b.warn('caution', 'circle7702_other_domain', `The message's domain is "${domainName(data)}" ${domainVersion(data)}, where Circle's account hashes "${NAME}" ${VERSION}: its code doesn't take this signature.`);
     if (env.signer && !sameAddress(env.signer, account)) b.warn('caution', 'circle7702_other_account', `The message is for the account ${account}, and ${env.signer} is asked to sign it. Circle's account for EIP-7702 takes only its own key's signature, so this one authorizes nothing there.`);
     // The code the account runs now: the signature is bound to the address it names.
     let runs: string | null | undefined;

@@ -1,8 +1,9 @@
+import { shown as named } from '../names.ts';
 import { formatDuration, formatTimestamp, formatUnits, isUnlimited, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { chainName, PERMIT2 } from '../chains.ts';
 import { tokenSourceWarnings } from '../evm/common.ts';
 import type { TokenInfo } from '../types.ts';
-import { big, domainChainId, str, type TypedAdapter, type TypedDecoded, type TypedEnv, type TypedData } from './common.ts';
+import { big, domainChainId, str, type TypedAdapter, type TypedDecoded, type TypedEnv, type TypedData, domainName } from './common.ts';
 import { canMoveNow } from './exposure.ts';
 import { isRelayWitness, relayCalls } from './relay.ts';
 import { settlerSwap, settlerWitness } from './settler.ts';
@@ -58,7 +59,7 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
   // deadline)): approval of one NFT, signed by its owner (ownerOf(tokenId)); no owner or value in the message.
   if (data.primaryType === 'Permit' && m.spender !== undefined && m.tokenId !== undefined && m.value === undefined && m.allowed === undefined) {
     const collection = str(data.domain.verifyingContract), spender = str(m.spender), id = big(m.tokenId);
-    b.detail('Collection', `${str(data.domain.name) || 'unnamed'} (${collection})`, collection).detail('Token ID', String(id ?? str(m.tokenId))).detail('Spender', spender);
+    b.detail('Collection', `${domainName(data) || 'unnamed'} (${collection})`, collection).detail('Token ID', String(id ?? str(m.tokenId))).detail('Spender', spender);
     deadline(b, env, 'Signature valid until', m.deadline);
     const owner = id !== null ? (await words(env, chainId, collection, `0x6352211e${w(id.toString(16))}`))?.[0] : undefined;
     const ownerAddress = owner !== undefined ? `0x${owner.toString(16).padStart(40, '0')}` : undefined;
@@ -66,7 +67,7 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
     if (ownerAddress && env.signer && !sameAddress(ownerAddress, env.signer)) b.warn('info', 'nft_permit_not_owner', `${shortAddress(ownerAddress)} owns this NFT, not ${shortAddress(env.signer)}: the permit works only if the signer is approved for it.`);
     b.warn('caution', 'nft_permit', `${shortAddress(spender)} will be able to transfer this NFT out of your wallet${/uniswap v3 positions/i.test(str(data.domain.name)) ? ': for a Uniswap position, all the liquidity and fees in it' : ''}. The collection's name comes from the signing domain.`);
     offChainNote();
-    return result(`Allow ${shortAddress(spender)} to transfer ${str(data.domain.name) || shortAddress(collection)} #${id ?? str(m.tokenId)}`, `Signs a gasless approval (ERC-721 permit) letting ${shortAddress(spender)} transfer one NFT of yours.`, 'erc721_permit', 'full');
+    return result(`Allow ${shortAddress(spender)} to transfer ${domainName(data) || shortAddress(collection)} #${id ?? str(m.tokenId)}`, `Signs a gasless approval (ERC-721 permit) letting ${shortAddress(spender)} transfer one NFT of yours.`, 'erc721_permit', 'full');
   }
 
   if (data.primaryType === 'Permit' && (m.spender !== undefined)) {
@@ -76,7 +77,7 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
     const spender = str(m.spender);
     const daiStyle = m.allowed !== undefined;
     const value = daiStyle ? (m.allowed === true || m.allowed === 'true' ? (1n << 256n) - 1n : 0n) : big(m.value);
-    b.detail('Token', info ? `${info.symbol} (${tokenAddress})` : `${str(data.domain.name)} (${tokenAddress})`, tokenAddress)
+    b.detail('Token', info ? `${info.symbol} (${tokenAddress})` : `${domainName(data)} (${tokenAddress})`, tokenAddress)
       .detail('Owner', str(m.owner ?? m.holder)).detail('Spender', spender).detail('Allowance', amountText(value, info, tokenAddress), value?.toString());
     deadline(b, env, 'Signature valid until', m.deadline ?? m.expiry);
     if (value !== null && isUnlimited(value)) b.warn('caution', 'unlimited_permit', `${shortAddress(spender)} will be able to move all of this token from your wallet.`);
@@ -190,8 +191,11 @@ async function uniswapXOrder(witness: unknown, env: TypedEnv, chainId: number | 
 export const genericTypedDataAdapter: TypedAdapter = async (data: TypedData, env) => {
   const chainId = domainChainId(data);
   const b = new PreviewBuilder();
-  if (data.domain.name) b.detail('Application', str(data.domain.name));
-  if (data.domain.verifyingContract) b.detail('Contract', str(data.domain.verifyingContract));
+  // The application is who the request says it is from, and the kind of message what it calls it: its own words,
+  // shown as that (in quotes, and said to be the request's).
+  const app = domainName(data), kind = named(data.primaryType) || 'typed data';
+  if (app) b.detail('Application (self-named)', app);
+  if (data.domain.verifyingContract) b.detail('Contract', named(str(data.domain.verifyingContract), 80));
   if (chainId !== null) b.detail('Chain', chainName(chainId), String(chainId));
   // (Sixty fields are shown. The rest are counted, and said to be signed unseen: "all fields are shown" was said of
   // a message whose fields past the sixtieth weren't.)
@@ -204,14 +208,14 @@ export const genericTypedDataAdapter: TypedAdapter = async (data: TypedData, env
     const struct = data.types[type.replace(/\[\d*\]$/, '')];
     if (Array.isArray(value)) { for (let i = 0; i < value.length && left < COUNTED; i++) walk(`${prefix}[${i}]`, type.replace(/\[\d*\]$/, ''), value[i], depth + 1); }
     else if (struct && value && typeof value === 'object' && depth < 4) for (const f of struct) walk(prefix ? `${prefix}.${f.name}` : f.name, f.type, Object.hasOwn(value, f.name) ? (value as Record<string, unknown>)[f.name] : undefined, depth + 1);
-    else if (b.details.length < 60) { b.detail(prefix, str(value)); shown++; }
+    else if (b.details.length < 60) { b.detail(named(prefix, 96) || '(unnamed field)', str(value)); shown++; }
     else left++;
   };
   walk('', data.primaryType, data.message, 0);
   const more = left >= COUNTED ? `over ${COUNTED.toLocaleString('en-US')}` : String(left);
   if (env.context.chainId && chainId !== null && chainId !== env.context.chainId) b.warn('caution', 'chain_mismatch', `The signature is for ${chainName(chainId)}, but the wallet is on ${chainName(env.context.chainId)}.`);
   if (left) b.detail('More fields', more);
-  b.warn('caution', 'unknown_typed_data', `"${data.primaryType}" from ${str(data.domain.name) || 'an unnamed application'} is not a recognised format. ${left ? `Its first ${shown} fields are shown as signed, and ${more} more are signed with them that aren't shown here: what those authorise can't be seen` : 'All fields are shown as signed'}; make sure you understand what they authorise.`);
-  return { title: `Sign ${data.primaryType}${data.domain.name ? ` for ${str(data.domain.name)}` : ''}`, summary: 'A structured (EIP-712) signature request in a format this previewer does not interpret.', decoder: 'eip712_generic', status: 'partial', b,
+  b.warn('caution', 'unknown_typed_data', `"${kind}" from ${app ? `an application the request names "${app}"` : 'an unnamed application'} is not a recognised format. ${app ? 'The name is the request\'s own word: any page can ask for a signature under any name. ' : ''}${left ? `Its first ${shown} fields are shown as signed, and ${more} more are signed with them that aren't shown here: what those authorise can't be seen` : 'All fields are shown as signed'}; make sure you understand what they authorise.`);
+  return { title: `Sign ${kind}${app ? ` for "${app}"` : ''}`, summary: 'A structured (EIP-712) signature request in a format this previewer does not interpret.', decoder: 'eip712_generic', status: 'partial', b,
     network: chainId !== null ? { kind: 'evm', chainId, name: chainName(chainId) } : null };
 };

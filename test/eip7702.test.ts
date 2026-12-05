@@ -22,10 +22,12 @@ const send = (tx: Record<string, unknown>, d: Dependencies = deps) =>
 
 test('An unsigned authorization asks the wallet to delegate your account: danger, with the delegate named', async () => {
   const p = await send({ to: ALICE, authorizationList: [{ address: DELEGATE, chainId: '0x1', nonce: '0x5' }] }, { ...deps, abis });
-  assert.equal(p.title, 'Delegate your account to EIP7702StatelessDeleGator (EIP-7702)');
+  // By its address: the name is what the delegate's published source calls it, which is its author's to choose.
+  assert.equal(p.title, 'Delegate your account to 0x63c0…e32b (EIP-7702)');
+  assert.match(p.summary, /^Sets your account's code to delegate to 0x63c0\w+ \(named EIP7702StatelessDeleGator in its published source\): /i);
   assert.equal(p.attention, 'danger');
   assert.ok(codes(p).includes('eip7702_delegation'));
-  assert.equal(detail(p, 'EIP-7702 delegation'), `your account → ${DELEGATE} (EIP7702StatelessDeleGator), on Ethereum`);
+  assert.equal(detail(p, 'EIP-7702 delegation'), `your account → ${DELEGATE} (named EIP7702StatelessDeleGator in its published source), on Ethereum`);
   // Unverified delegate, valid on every chain, alongside a real call: the call keeps its title.
   const transfer = encodeFunctionData({ abi: parseAbi(['function transfer(address,uint256)']), args: [BOB, 1_000_000n] });
   const q = await send({ to: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', data: transfer, authorizationList: [{ contractAddress: DELEGATE, chainId: 0, nonce: 0 }] });

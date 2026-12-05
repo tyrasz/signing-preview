@@ -199,7 +199,7 @@ test('A field declared twice: nothing follows such types down the message', asyn
   const w = p.warnings.find(x => x.code === 'typed_data_malformed')!;
   assert.equal(w.severity, 'danger');
   assert.match(w.message, /the type "A0" declares the field "a" twice/);
-  assert.equal(detail(p, 'Application'), 'Twice');
+  assert.equal(detail(p, 'Application (self-named)'), 'Twice');
   assert.equal(p.network?.kind === 'evm' && p.network.chainId, 8453);
   assert.equal(detail(p, 'EIP-712 digest'), undefined);
   // A permit with its spender declared twice is not read as a permit.

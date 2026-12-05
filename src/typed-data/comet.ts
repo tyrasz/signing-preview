@@ -9,7 +9,7 @@
 // withdrawInternal), until revoked. Compound's app asks for it for its Bulker.
 import { PreviewBuilder, formatTimestamp, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
-import { big, domainChainId, str, type TypedAdapter } from './common.ts';
+import { big, domainChainId, str, type TypedAdapter, domainName } from './common.ts';
 import { callWords, pad } from './exposure.ts';
 import { keyAccount, signedTrue } from './morpho.ts';
 
@@ -25,7 +25,7 @@ export const cometAuthorizationAdapter: TypedAdapter = async (data, env) => {
   if (!ADDRESS.test(owner) || !ADDRESS.test(manager) || nonce === null || expiry === null) return null;
   const chainId = domainChainId(data);
   const network = chainId !== null ? { kind: 'evm' as const, chainId, name: chainName(chainId) } : null;
-  const market = str(data.domain.verifyingContract).toLowerCase(), name = str(data.domain.name);
+  const market = str(data.domain.verifyingContract).toLowerCase(), name = domainName(data);
   const b = new PreviewBuilder();
   b.detail('Market', `${name || 'unnamed'} (${market})`, market).detail('Account', owner).detail(grant ? 'Manager' : 'Manager removed', manager)
     .detail('Nonce', nonce.toString()).detail('Valid until', expiry >= 1n << 40n ? 'no deadline' : formatTimestamp(Number(expiry) * 1000), expiry.toString());

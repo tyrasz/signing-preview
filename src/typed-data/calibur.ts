@@ -25,7 +25,7 @@ import { normalizeTransaction, previewTransaction } from '../evm/transaction.ts'
 import { caliburAdmin, CALIBUR_CODES } from '../evm/smart-account.ts';
 import type { ApprovalChange, AssetChange, Preview } from '../types.ts';
 import { FAILS, TX_DETAILS, TX_ONLY } from './delegation.ts';
-import { big, domainChainId, str, type TypedAdapter } from './common.ts';
+import { big, domainChainId, str, type TypedAdapter, domainName, domainVersion } from './common.ts';
 
 const SIGNED = 'BatchedCall batchedCall,uint256 nonce,bytes32 keyHash,address executor,uint256 deadline', BATCHED = 'Call[] calls,bool revertOnFailure', CALL = 'address to,uint256 value,bytes data';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/, BYTES = /^0x([0-9a-fA-F]{2})*$/, WORD = /^0x[0-9a-fA-F]{64}$/, ZERO = /^0x0{40}$/;
@@ -72,7 +72,7 @@ export const caliburSignedBatchAdapter: TypedAdapter = async (data, env) => {
   // digest is over the fields the domain has: without its chain, it isn't one Calibur computes.)
   const domainType = shape('EIP712Domain'), misshapen = domainType !== undefined && domainType !== 'string name,string version,uint256 chainId,address verifyingContract,bytes32 salt';
   const chainless = domainType === undefined && (data.domain.chainId === undefined || data.domain.chainId === null);
-  if (!named || !code || others.length || misshapen || chainless) b.warn('caution', 'calibur_domain', `It is signed under ${!code ? 'a domain with no salt' : others.length ? `a domain that also has ${others.map(o => `"${o}"`).join(', ')}` : misshapen ? `a domain whose fields aren't Calibur's (${domainType})` : chainless ? 'a domain that names no chain' : `the name "${str(data.domain.name)}" (version "${str(data.domain.version)}")`}: Calibur checks signatures under "Calibur", version "1.0.0", the chain, the account and a salt that names its code, so an account that runs it doesn't take this one. What else would take it isn't known.`);
+  if (!named || !code || others.length || misshapen || chainless) b.warn('caution', 'calibur_domain', `It is signed under ${!code ? 'a domain with no salt' : others.length ? `a domain that also has ${others.map(o => `"${o}"`).join(', ')}` : misshapen ? `a domain whose fields aren't Calibur's (${domainType})` : chainless ? 'a domain that names no chain' : `the name "${domainName(data)}" (version "${domainVersion(data)}")`}: Calibur checks signatures under "Calibur", version "1.0.0", the chain, the account and a salt that names its code, so an account that runs it doesn't take this one. What else would take it isn't known.`);
   else if (!known) b.warn('caution', 'calibur_unknown_code', `Its salt names ${shortAddress(code)} as the account's code, which isn't a Calibur this format was read from: the request is shaped like Calibur's signed batches, but what code takes this signature, and what it does with it, isn't known.`);
   if (never || distant) b.warn('caution', 'calibur_no_deadline', `${never ? 'It has no deadline' : beyond ? 'Its deadline is a time that will not come' : `Its deadline is ${(deadline - now) / (365n * 86400n)} year${(deadline - now) / (365n * 86400n) === 1n ? '' : 's'} away (${when})`}: ${anyone ? 'whoever holds it' : shortAddress(executor)} can submit it at any time${never || beyond ? '' : ' until then'}, until its nonce is used or you invalidate it.`);
   else if (deadline < now) b.warn('info', 'calibur_expired', 'Its deadline has passed: Calibur refuses it.');

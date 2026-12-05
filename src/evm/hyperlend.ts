@@ -10,8 +10,14 @@ import type { AssetChange, TokenInfo } from '../types.ts';
 import { decoded, tokenInfo, tokenSourceWarnings, type Adapter, type AdapterEnv, type Tx } from './common.ts';
 import { read } from './onchain.ts';
 
-export const HYPERLEND: Record<number, { pool: string; addressesProvider: string }> = {
-  999: { pool: '0x00a89d7a5a02160f20150ebea7a2b5e4879a1a8b', addressesProvider: '0x72c98246a98bfe64022a3190e7710e157497170c' },
+/**
+ * `gateway`: the WrappedTokenGateway HyperLend's documentation lists (docs.hyperlend.finance, contract addresses,
+ * read 2026-12-05). On the chain that day: its getWETHAddress() is WHYPE, WHYPE's allowance from it to the Pool is
+ * unlimited, and its owner is the Timelock the documentation lists. (It has no POOL(): the gateway keeps its pool
+ * where nothing reads it. Its source is not on Sourcify.)
+ */
+export const HYPERLEND: Record<number, { pool: string; addressesProvider: string; gateway?: string }> = {
+  999: { pool: '0x00a89d7a5a02160f20150ebea7a2b5e4879a1a8b', addressesProvider: '0x72c98246a98bfe64022a3190e7710e157497170c', gateway: '0x49558c794ea2ac8974c9f27886ddfaa951e99171' },
 };
 
 const POOL_ABI = parseAbi([
@@ -237,8 +243,11 @@ export const hyperlendPoolAdapter: Adapter = async (tx, env) => {
 
 /**
  * WrappedTokenGatewayV3: native HYPE in and out of HyperLend. Any contract can claim to be a gateway, so it is
- * trusted only when its verified source (Sourcify/Etherscan) is a WrappedTokenGateway pointing at the HyperLend
- * Pool; otherwise sending HYPE to it gets a caution.
+ * HyperLend's only at HyperLend's address (HYPERLEND[chain].gateway); sending HYPE to any other gets a caution.
+ *
+ * It was taken for HyperLend's when its published source was named WrappedTokenGateway and its POOL() was the
+ * Pool, or couldn't be read: a name and an answer of the contract's own, which anyone's contract can give. And
+ * HyperLend's own gateway has no POOL() and no source on Sourcify, so it was the one cautioned.
  */
 export const hyperlendGatewayAdapter: Adapter = async (tx, env) => {
   if (!tx.to) return null;
@@ -250,14 +259,10 @@ export const hyperlendGatewayAdapter: Adapter = async (tx, env) => {
   const native = CHAINS[tx.chainId]?.nativeSymbol ?? 'HYPE';
   const fmt = (raw: bigint) => isUnlimited(raw) ? `all your ${native}` : `${formatUnits(raw, 18)} ${native}`;
   const short = (raw: bigint) => isUnlimited(raw) ? `all your ${native}` : `${compactUnits(raw, 18)} ${native}`;
-  let verified = false;
-  try {
-    const abi = await env.deps.abis?.resolve(tx.chainId, tx.to);
-    const pool = await read<string>(env, tx.chainId, tx.to, 'function POOL() view returns (address)');
-    verified = !!abi?.verified && /WrappedTokenGateway/i.test(abi.name ?? '') && (!pool || sameAddress(pool, m.pool));
-  } catch { verified = false; }
-  b.detail('Protocol', `HyperLend native ${native} gateway (${tx.to})`, tx.to);
-  if (!verified) b.warn('caution', 'unverified_gateway', `This contract says it routes ${native} into HyperLend's Pool, but its source is not verified as HyperLend's WrappedTokenGateway. Use the gateway linked from HyperLend's app.`);
+  const gateway = HYPERLEND[tx.chainId]?.gateway;
+  const verified = !!gateway && sameAddress(tx.to, gateway);
+  b.detail('Protocol', verified ? `HyperLend native ${native} gateway (${tx.to})` : `A contract called as HyperLend's native ${native} gateway (${tx.to})`, tx.to);
+  if (!verified) b.warn('caution', 'unverified_gateway', `This contract is called as a gateway that routes ${native} into HyperLend's Pool, but it is not HyperLend's WrappedTokenGateway${gateway ? ` (${gateway})` : ''}, whatever its source is named. Use the gateway linked from HyperLend's app.`);
   const changes: AssetChange[] = [];
   const change = (direction: 'in' | 'out', raw: bigint) => { if (!isUnlimited(raw)) changes.push({ direction, account: tx.from, amount: formatUnits(raw, 18), symbol: native, raw: raw.toString(), asset: 'native', basis: 'requested' }); };
   const fn = call.functionName;

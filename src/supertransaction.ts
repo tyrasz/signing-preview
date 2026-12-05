@@ -6,6 +6,7 @@
 // quote from the MEE node) supplies them as context.meeOperations; they are hashed as their EntryPoint hashes them, the
 // tree is rebuilt from them, and each is previewed only where it is shown to be a leaf: all of them making up the root
 // exactly, or (for a wallet holding only some of them) each with a proof that reaches it.
+import { shown } from './names.ts';
 import { concatHex, encodeAbiParameters, hashMessage, keccak256, stringToHex, type Hex } from 'viem';
 import { attentionOf, formatDuration, formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
@@ -243,7 +244,7 @@ export async function previewTypedSupertransaction(method: string, data: TypedDa
   const network = context.chainId ? { kind: 'evm' as const, chainId: context.chainId, name: chainName(context.chainId) } : ops[0] ? { kind: 'evm' as const, chainId: ops[0].chainId, name: chainName(ops[0].chainId) } : null;
   b.detail('Supertransaction', `${items.length} item${items.length === 1 ? '' : 's'}${others.length ? `, ${others.length} of them not operations` : ''}, under the domain "${data.domain.name}"`, outerTypeHash);
   b.note("This is an off-chain signature; it costs no gas now. Biconomy's MEE node submits each operation in the supertransaction on its chain, with the supertransaction's items and the signature (K1MeeValidator 1.1.0's simple mode), which the account's validator checks over this typed data, its own item among the items.");
-  b.warn('info', 'mee_supertransaction_domain', `Its EIP-712 domain is only a name ("${data.domain.name}": no chain, no account), so the signature is the same for every account of the signer's with that name, on every chain: each operation's hash is what binds it to its account, chain and EntryPoint. Every operation listed here can run, where its account's validator takes this signer's signature.`);
+  b.warn('info', 'mee_supertransaction_domain', `Its EIP-712 domain is only a name ("${shown(data.domain.name)}": no chain, no account), so the signature is the same for every account of the signer's with that name, on every chain: each operation's hash is what binds it to its account, chain and EntryPoint. Every operation listed here can run, where its account's validator takes this signer's signature.`);
   if (data.domain.name !== 'Nexus') b.warn('caution', 'mee_supertransaction_domain_name', `The domain's name is "${data.domain.name}": Biconomy Nexus accounts name themselves "Nexus", and their validator rebuilds the domain from the account's own name, so a Nexus account doesn't take this signature.`);
   const count = (n: number) => `${n} operation${n === 1 ? '' : 's'}`;
   if (!unshown.length && !others.length && ops.length) b.warn('info', 'mee_supertransaction_verified', `The wallet supplied the ${count(ops.length)} this supertransaction covers, on ${chains.map(chainName).join(', ')}, and ${ops.length === 1 ? 'its hash is its only item' : 'their hashes are its items exactly'}: the signature authorizes ${ops.length === 1 ? 'it' : 'these'} and nothing else. ${ops.length === 1 ? 'It' : 'Each'} can run once submitted with the items (by Biconomy's MEE node, or anyone else holding this signature and the operation), within its time bounds.`);

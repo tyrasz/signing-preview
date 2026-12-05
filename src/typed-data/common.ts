@@ -1,5 +1,6 @@
 import { concatHex, encodeAbiParameters, getTypesForEIP712Domain, keccak256, toHex, validateTypedData, type Hex } from 'viem';
 import type { PreviewBuilder } from '../format.ts';
+import { shown } from '../names.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Network, PreviewContext } from '../types.ts';
 
 export interface TypedField { name: string; type: string }
@@ -257,6 +258,15 @@ export function domainChainId(data: TypedData): number | null {
   const id = big(data.domain.chainId);
   return id === null ? null : Number(id);
 }
+
+/**
+ * The name a request to sign gives its application (its domain's `name`), fit to show; '' when it gives none. It
+ * is the request's own word: any page can ask for a signature under any name, so what shows it says whose word it
+ * is, or shows it beside the address the signature is for. (Compared, it is compared as signed: `domain.name`.)
+ */
+export const domainName = (data: { domain: Record<string, unknown> }): string => shown(str(data.domain.name));
+/** A domain's version, fit to show. */
+export const domainVersion = (data: { domain: Record<string, unknown> }): string => shown(str(data.domain.version), 32);
 
 export function str(value: unknown): string {
   if (value === null || value === undefined) return '';

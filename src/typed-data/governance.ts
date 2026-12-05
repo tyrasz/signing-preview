@@ -5,7 +5,7 @@
 // ExtendedBallot with a reason and params. Support: 0 against, 1 for, 2 abstain. None moves funds.
 import { PreviewBuilder, formatTimestamp, shortAddress } from '../format.ts';
 import { chainName } from '../chains.ts';
-import { big, domainChainId, str, type TypedAdapter } from './common.ts';
+import { big, domainChainId, str, type TypedAdapter, domainName } from './common.ts';
 import { callWords, pad } from './exposure.ts';
 
 const DELEGATION = 'address delegatee,uint256 nonce,uint256 expiry';
@@ -22,7 +22,7 @@ export const governanceAdapter: TypedAdapter = async (data, env) => {
   if (!kind) return null;
   const chainId = domainChainId(data);
   const network = chainId !== null ? { kind: 'evm' as const, chainId, name: chainName(chainId) } : null;
-  const contract = str(data.domain.verifyingContract).toLowerCase(), name = str(data.domain.name);
+  const contract = str(data.domain.verifyingContract).toLowerCase(), name = domainName(data);
   const m = data.message;
   const b = new PreviewBuilder();
   let info: { symbol: string } | undefined;

@@ -1,6 +1,6 @@
 import { formatUnits, PreviewBuilder } from '../format.ts';
 import type { AssetChange, Dependencies, PreviewContext, TokenInfo } from '../types.ts';
-import { impersonatedToken } from '../tokens.ts';
+import { impersonatedNative, impersonatedToken } from '../tokens.ts';
 import { CHAINS } from '../chains.ts';
 
 export interface Tx {
@@ -112,15 +112,21 @@ export function selectorOf(data: string): string | null {
 
 /**
  * Warnings about where a token's name came from. On-chain metadata is self-reported; a token copying a curated
- * symbol from a different address is almost always a fake; non-ASCII symbols can be homoglyph look-alikes.
+ * symbol from a different address is almost always a fake, as is one named as the chain's own coin; non-ASCII
+ * symbols can be homoglyph look-alikes, and a symbol can be a sentence about itself.
  */
 export function tokenSourceWarnings(b: PreviewBuilder, chainId: number, info: TokenInfo | undefined) {
   if (!info) return;
-  const fake = impersonatedToken(chainId, info);
+  const chain = CHAINS[chainId]?.name ?? `chain ${chainId}`;
+  const fake = impersonatedToken(chainId, info), coin = fake ? null : impersonatedNative(chainId, info);
   if (fake) {
-    b.warn('danger', 'token_impersonation', `This token calls itself ${info.symbol}, but it is not the real ${fake.symbol} on ${CHAINS[chainId]?.name ?? `chain ${chainId}`} (${fake.address}). It is very likely a fake.`);
+    b.warn('danger', 'token_impersonation', `This token calls itself ${info.symbol}, but it is not the real ${fake.symbol} on ${chain} (${fake.address}). It is very likely a fake.`);
+  } else if (coin) {
+    b.warn('danger', 'token_impersonation', `This token calls itself ${info.symbol}, but ${coin} is ${chain}'s own coin, which is no token: the contract at ${info.address} is something else under its name. It is very likely a fake.`);
   } else if (info.source === 'onchain') {
     b.warn('info', 'token_metadata_unverified', `The name "${info.symbol}" and decimals were read from the token contract itself; anyone can deploy a token with any name.`);
   }
+  if (info.hidden) b.warn('caution', 'token_symbol_hidden', `This token's symbol is written with characters that don't show, or that turn the text around them right to left. They are left out here: its letters are "${info.symbol}", whatever it looks like elsewhere.`);
   if (/[^\x20-\x7e]/.test(info.symbol)) b.warn('caution', 'token_symbol_lookalike', `The symbol "${info.symbol}" contains non-ASCII characters, which can be used to imitate well-known tokens.`);
+  if (/\s/.test(info.symbol) && info.source !== 'builtin' && info.source !== 'tokenlist') b.warn('caution', 'token_symbol_phrase', `This token's symbol is a phrase ("${info.symbol}"), where a symbol is a word: it is the token's own text about itself, and no one else's.`);
 }

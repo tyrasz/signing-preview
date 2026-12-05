@@ -1,5 +1,5 @@
 import { decodeAbiParameters, hexToString, type Hex } from 'viem';
-import { builtinTokens } from './chains.ts';
+import { builtinTokens, CHAINS } from './chains.ts';
 import { isRpcError, TtlCache, type RpcClient } from './rpc.ts';
 import type { TokenInfo, TokenRegistry } from './types.ts';
 
@@ -110,16 +110,62 @@ export class ChainedTokenRegistry implements TokenRegistry {
   }
 }
 
-// Look-alike characters common in token symbols (USD₮0) count as the letter they imitate.
-const normalise = (s: string) => s.replace(/₮/g, 'T').toUpperCase().replace(/[^A-Z0-9]/g, '');
+/**
+ * Letters and signs drawn as a Latin capital is, by the capital they are taken for. Not all there are: the ones
+ * symbols are forged with (Cyrillic and Greek, whose capitals are mostly Latin's), and the ones real symbols are
+ * written with (USD\u20AE0). A symbol in letters that aren't here is still not ASCII, which is a caution of its own
+ * (token_symbol_lookalike): being here is what makes a copy of a known symbol a danger.
+ */
+const LOOKALIKES: Record<string, string> = {
+  // Cyrillic capitals (the small letters are made capitals first)
+  '\u0410': 'A', '\u0412': 'B', '\u0415': 'E', '\u0405': 'S', '\u0406': 'I', '\u0408': 'J', '\u041A': 'K', '\u041C': 'M', '\u041D': 'H', '\u041E': 'O', '\u0420': 'P', '\u0421': 'C', '\u0422': 'T', '\u0423': 'Y', '\u0425': 'X', '\u04AE': 'Y', '\u04C0': 'I', '\u0500': 'D', '\u051A': 'Q', '\u051C': 'W',
+  // Greek capitals
+  '\u0391': 'A', '\u0392': 'B', '\u0395': 'E', '\u0396': 'Z', '\u0397': 'H', '\u0399': 'I', '\u039A': 'K', '\u039C': 'M', '\u039D': 'N', '\u039F': 'O', '\u03A1': 'P', '\u03A4': 'T', '\u03A5': 'Y', '\u03A7': 'X', '\u03F9': 'C', '\u037F': 'J',
+  // Armenian capitals
+  '\u054D': 'U', '\u0555': 'O', '\u054F': 'S',
+  // Lisu (the Fraser alphabet, drawn from Latin capitals)
+  '\uA4D0': 'B', '\uA4D1': 'P', '\uA4D3': 'D', '\uA4D4': 'T', '\uA4D6': 'G', '\uA4D7': 'K', '\uA4D9': 'J', '\uA4DA': 'C', '\uA4DC': 'Z', '\uA4DD': 'F', '\uA4DF': 'M', '\uA4E0': 'N', '\uA4E1': 'L', '\uA4E2': 'S', '\uA4E3': 'R', '\uA4E6': 'V', '\uA4E7': 'H', '\uA4EA': 'W', '\uA4EB': 'X', '\uA4EC': 'Y', '\uA4EE': 'A', '\uA4F0': 'E', '\uA4F2': 'I', '\uA4F3': 'O', '\uA4F4': 'U',
+  // Signs and letters with a stroke: tugrik, bitcoin, eth, D and L with strokes, O with a stroke
+  '\u20AE': 'T', '\u20BF': 'B', '\u00D0': 'D', '\u0110': 'D', '\u00D8': 'O', '\u0141': 'L',
+};
+/** Small Greek letters taken for a Latin letter other than the one their capital is taken for: nu, upsilon, omega, eta. */
+const SMALL: Record<string, string> = { '\u03BD': 'v', '\u03C5': 'u', '\u03C9': 'w', '\u03B7': 'n' };
+
+/**
+ * A symbol as the eye takes it, in Latin capitals and digits: written wide or in a mathematical alphabet (NFKD),
+ * with its accents off, each look-alike as the letter it imitates, and nothing else kept.
+ */
+const normalise = (s: string) => Array.from(s.normalize('NFKD').replace(/\p{M}/gu, '').replace(/[\u03BD\u03C5\u03C9\u03B7]/g, c => SMALL[c]).toUpperCase(), c => LOOKALIKES[c] ?? c).join('').replace(/[^A-Z0-9]/g, '');
+
+/** What a symbol can be taken for: the whole of it and, where it is a phrase, each of its words ("USDC (verified)"). */
+const readings = (symbol: string) => [normalise(symbol), ...(/\s/.test(symbol.trim()) ? symbol.split(/\s+/).map(normalise).filter(w => w.length >= 3) : [])].filter(Boolean);
+
+const trusted = (info: TokenInfo) => info.source === 'builtin' || info.source === 'tokenlist';
 
 /**
  * A token whose self-reported (on-chain) symbol copies a curated token on the same chain, from a different
- * address, is very likely a fake (common in airdrop and address-poisoning scams).
+ * address, is very likely a fake (common in airdrop and address-poisoning scams). A copy in another alphabet's
+ * letters (a Cyrillic \u0421 for the C of USDC) or among other words ("USDC (verified)") is a copy.
  */
 export function impersonatedToken(chainId: number, info: TokenInfo): TokenInfo | null {
-  if (info.source === 'builtin' || info.source === 'tokenlist') return null;
-  const sym = normalise(info.symbol);
-  if (!sym) return null;
-  return builtinTokens(chainId).find(t => normalise(t.symbol) === sym && t.address !== info.address.toLowerCase()) ?? null;
+  if (trusted(info)) return null;
+  const read = readings(info.symbol);
+  if (!read.length) return null;
+  return builtinTokens(chainId).find(t => read.includes(normalise(t.symbol)) && t.address !== info.address.toLowerCase()) ?? null;
+}
+
+/**
+ * Where a chain's own coin is also a token contract: Polygon's POL, at an address of the chain's own (it answers
+ * symbol() with "POL": read 2026-12-05).
+ */
+const NATIVE_AS_TOKEN: Record<number, string> = { 137: '0x0000000000000000000000000000000000001010' };
+
+/**
+ * The chain's own coin, where a token contract calls itself by its symbol ("ETH" on Ethereum): the coin is no
+ * token, so nothing at an address is it. null where the symbol isn't the coin's.
+ */
+export function impersonatedNative(chainId: number, info: TokenInfo): string | null {
+  const native = CHAINS[chainId]?.nativeSymbol;
+  if (!native || trusted(info) || NATIVE_AS_TOKEN[chainId] === info.address.toLowerCase()) return null;
+  return normalise(info.symbol) === normalise(native) ? native : null;
 }

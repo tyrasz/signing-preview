@@ -7,6 +7,7 @@ import { ChainedTokenRegistry, OnchainTokenRegistry } from '../src/tokens.ts';
 import { ContractAbiResolver, StaticAbiSource } from '../src/abi.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 import { knownError } from '../src/errors.ts';
+import { HYPERLEND } from '../src/evm/hyperlend.ts';
 import type { RpcClient } from '../src/rpc.ts';
 import type { Dependencies } from '../src/types.ts';
 import { ALICE, BOB } from '../mocks/data.ts';
@@ -196,17 +197,27 @@ test('Credit delegation is danger, as a transaction and as a signature; revocati
   assert.equal(sig.decoding.decoder, 'credit_delegation_signature');
 });
 
-test('HyperLend native-HYPE gateway: trusted only when verified and pointing at the Pool', async () => {
-  const GW = '0x00000000000000000000000000000000000e7000';
+test("HyperLend native-HYPE gateway: HyperLend's at HyperLend's address, whatever another calls itself", async () => {
+  const GW = '0x00000000000000000000000000000000000e7000', REAL = HYPERLEND[999].gateway!;
+  assert.equal(REAL, '0x49558c794ea2ac8974c9f27886ddfaa951e99171');
   const GA = parseAbi(['function depositETH(address,address,uint16) payable']);
   const data = encodeFunctionData({ abi: GA, functionName: 'depositETH', args: [POOL, ALICE, 0] });
-  const rpc = lendRpc({ [`${GW}:${sel('POOL()')}`]: addr(POOL) });
-  const verified = new ContractAbiResolver({ sources: [new StaticAbiSource({ [`999:${GW}`]: { abi: GA, name: 'WrappedTokenGatewayV3' } })] });
-  const ok = await send(GW, data, { tokens: new StaticTokenRegistry(), rpc, abis: verified }, 5n * E);
+  // HyperLend's own: no POOL() to read (it has none) and no published source here, and it is the gateway.
+  const ok = await send(REAL, data, { tokens: new StaticTokenRegistry(), rpc: lendRpc() }, 5n * E);
   assert.equal(ok.title, 'Supply 5 HYPE to HyperLend');
   assert.ok(!codes(ok).includes('unverified_gateway'));
-  const unknown = await send(GW, data, { tokens: new StaticTokenRegistry(), rpc }, 5n * E);
-  assert.ok(codes(unknown).includes('unverified_gateway'));
+  assert.equal(detail(ok, 'Protocol'), `HyperLend native HYPE gateway (${REAL})`);
+  // Another contract whose published source is named WrappedTokenGatewayV3 and whose POOL() answers with the Pool:
+  // both its own word. (It was taken for the gateway, with no caution.)
+  const rpc = lendRpc({ [`${GW}:${sel('POOL()')}`]: addr(POOL) });
+  const named = new ContractAbiResolver({ sources: [new StaticAbiSource({ [`999:${GW}`]: { abi: GA, name: 'WrappedTokenGatewayV3' } })] });
+  for (const deps of [{ tokens: new StaticTokenRegistry(), rpc, abis: named }, { tokens: new StaticTokenRegistry(), rpc }]) {
+    const other = await send(GW, data, deps, 5n * E);
+    const w = other.warnings.find(x => x.code === 'unverified_gateway');
+    assert.equal(w?.severity, 'caution');
+    assert.match(w!.message, /is not HyperLend's WrappedTokenGateway \(0x49558c794ea2ac8974c9f27886ddfaa951e99171\), whatever its source is named/);
+    assert.equal(detail(other, 'Protocol'), `A contract called as HyperLend's native HYPE gateway (${GW})`);
+  }
 });
 
 // --- HyperEVM infrastructure ------------------------------------------------------------------------------------

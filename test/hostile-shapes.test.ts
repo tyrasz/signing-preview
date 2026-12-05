@@ -66,11 +66,11 @@ test('What is not a number, a message or an instance of its types is the request
   assert.equal((await previewRequest({ method: 'personal_sign', params: [ALICE, `0x${'41'.repeat(8)}`, 'password'] } as never, { now: NOW }, mockDeps())).kind, 'message');
 
   // A Permit2 message that is a list, not the struct its types describe: the adapter that reads it as one trips
-  // on it. It is shown as plain typed data, with why it has no digest. (No signature over it means anything.)
+  // on it. It is shown as plain typed data, under the name it gives itself, with why it has no digest. (No signature over it means anything.)
   const permit = sample('eth-permit2'), data = typedOf(permit);
   (data as { message: unknown }).message = [data.message, '2037'];
   const p = await run({ ...permit, request: { ...permit.request, params: [permit.request.params[0], JSON.stringify(data)] } });
-  assert.deepEqual([p.title, p.kind, p.attention], ['Sign PermitSingle for Permit2', 'typed_data', 'caution']);
+  assert.deepEqual([p.title, p.kind, p.attention], ['Sign PermitSingle for "Permit2"', 'typed_data', 'caution']);
   assert.ok(p.decoding.notes.includes('The EIP-712 digest could not be computed: the message is not an object (its type, "PermitSingle", is a struct).'), JSON.stringify(p.decoding.notes));
 
   // An action supplied with a Hyperliquid L1 signature that can't be hashed (its nonce no whole number) is not the

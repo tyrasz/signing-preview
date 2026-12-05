@@ -6,6 +6,7 @@
 // for the contracts called most, a few at a time); from a built-in list of standard functions and events (ERC-20,
 // ERC-721, WETH, Uniswap pools); and from the signature databases, by selector alone, which is a guess and marked so.
 // What can't be named keeps its selector and raw data.
+import { impersonatedNative, impersonatedToken } from '../tokens.ts';
 import { decodeEventLog, decodeFunctionData, decodeFunctionResult, parseAbi, parseAbiItem, toEventSelector, toFunctionSelector, toFunctionSignature, type Abi, type AbiEvent, type AbiFunction, type AbiParameter, type Hex } from 'viem';
 import { builtinTokens, CHAINS } from '../chains.ts';
 import { NEXT_BLOCK } from '../block.ts';
@@ -205,7 +206,8 @@ export async function describeTrace(root: TraceCall, stateChanges: StateChange[]
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const info = await Promise.race([deps.tokens!.get(chainId, address), new Promise<undefined>(r => { timer = setTimeout(() => r(undefined), ABI_TIMEOUT_MS); (timer as { unref?: () => void }).unref?.(); })]);
-        if (info?.symbol) tokens.set(address, info.symbol);
+        // (A token that gives itself a known token's symbol, or the chain's own coin's, is labelled as not it.)
+        if (info?.symbol) tokens.set(address, impersonatedToken(chainId, info) || impersonatedNative(chainId, info) ? `${info.symbol} look-alike` : info.symbol);
       } catch { /* unnamed */ } finally { clearTimeout(timer); }
     }));
   }

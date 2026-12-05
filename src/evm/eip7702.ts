@@ -59,7 +59,7 @@ export interface DelegationEffects {
   ownDelegate?: { address: string; name?: string };
   /** The sender's own delegation is cleared. */
   ownRevoke: boolean;
-  /** Clause for the summary, e.g. "delegates your account to 0x63c0…32b (EIP7702StatelessDeleGator)". */
+  /** Clause for the summary, e.g. "delegates your account to 0x63c0…32b (named EIP7702StatelessDeleGator in its source)". */
   clause: string;
   /**
    * The code each authority will have once the authorizations apply (the 0xef0100 delegation designator, or none
@@ -105,7 +105,9 @@ export async function delegationEffects(tx: Tx, deps: Dependencies, b: PreviewBu
       continue;
     }
     const name = await verifiedName(deps, a.chainId || tx.chainId, a.address);
-    const target = `${a.address}${name ? ` (${name})` : ''}`;
+    // (The name is what the delegate's published source calls it, its author's choice: said to be that, after the
+    // address, which is what the account is handed to.)
+    const target = `${a.address}${name ? ` (named ${name} in its published source)` : ''}`;
     b.detail('EIP-7702 delegation', `${yours ? 'your account' : authority} → ${target}, ${where}`, a.address);
     if (yours) {
       ownDelegate = { address: a.address, name };
@@ -113,7 +115,7 @@ export async function delegationEffects(tx: Tx, deps: Dependencies, b: PreviewBu
     } else {
       b.warn('info', 'eip7702_sponsored', `This submits an EIP-7702 authorization signed by ${authority}. It delegates that account to ${target}, not yours.`);
     }
-    clauses.push(`delegates ${account} to ${shortAddress(a.address)}${name ? ` (${name})` : ''} (EIP-7702)`);
+    clauses.push(`delegates ${account} to ${shortAddress(a.address)}${name ? ` (named ${name} in its source)` : ''} (EIP-7702)`);
   }
   return clauses.length ? { ownDelegate, ownRevoke, clause: clauses.join('; '), codeOverrides } : null;
 }

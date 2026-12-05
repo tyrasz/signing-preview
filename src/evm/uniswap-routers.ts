@@ -1,6 +1,7 @@
 // Uniswap's routers before the Universal Router, still used directly and by many dApps: V2 Router02, V3 SwapRouter
 // and SwapRouter02 (V3 and V2 swaps, multicall with unwrap/sweep). Only Uniswap's own deployments get a headline: a
 // lookalike contract with the same function names could do anything.
+import { contractNameWarnings } from './contract-names.ts';
 import { decodeFunctionData, parseAbi, toFunctionSelector, type Hex } from 'viem';
 import { formatUnits, PreviewBuilder, sameAddress, shortAddress, utcDate } from '../format.ts';
 import { CHAINS } from '../chains.ts';
@@ -12,7 +13,7 @@ import { v3Path, wrappedNative } from './universal-router.ts';
  * factory() one of the factories the chain's official Universal Router (deploy-addresses) has in its code, and its
  * WETH9() the chain's wrapped native token.
  */
-const ROUTERS: Record<string, { name: string; chains: number[]; kind: 'v2' | 'v3' | 'v3-02' }> = {
+export const ROUTERS: Record<string, { name: string; chains: number[]; kind: 'v2' | 'v3' | 'v3-02' }> = {
   '0x7a250d5630b4cf539739df2c5dacb4c659f2488d': { name: 'Uniswap V2 Router02', chains: [1], kind: 'v2' },
   '0x4752ba5dbc23f44d87826276bf6fd6b1c372ad24': { name: 'Uniswap V2 Router02', chains: [42161, 8453, 56], kind: 'v2' },
   '0x4a7b5da61326a6379179b40d00f57e5bbdc962c2': { name: 'Uniswap V2 Router02', chains: [10], kind: 'v2' },
@@ -140,6 +141,8 @@ export const uniswapForkAdapter: Adapter = async (tx, env) => {
     const verified = !!contract?.verified && (contract.abi as { type?: string; name?: string; inputs?: unknown[] }[]).some(f => { try { return f.type === 'function' && toFunctionSelector(f as never) === selector; } catch { return false; } });
     const name = verified ? contract!.name ?? shortAddress(tx.to) : `a Uniswap-style router (${shortAddress(tx.to)})`;
     const d = await describe(tx, env, { name, kind }, parsed, !verified);
+    // (Read by its shape, under the name its own source gives it: said to be that.)
+    if (verified) contractNameWarnings(d.b, tx.chainId, tx.to, contract);
     return d;
   }
   return null;
