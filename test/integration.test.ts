@@ -24,7 +24,7 @@ test('HTTP API previews requests, allows any origin and rejects bad input', asyn
     assert.equal(bad.status, 400);
     assert.equal((await bad.json()).error.code, 'INVALID_REQUEST');
 
-    const big = await fetch(`${url}/v1/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'x'.repeat(300 * 1024) }).catch(() => null);
+    const big = await fetch(`${url}/v1/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: 'x'.repeat(400 * 1024) }).catch(() => null);
     assert.ok(big === null || big.status === 413);
 
     const preflight = await fetch(`${url}/v1/preview`, { method: 'OPTIONS' });

@@ -67,7 +67,7 @@ test('Every sample request, sent through the HTTP server, returns a response tha
     assert.equal(notJson.status, 400); isError(await notJson.json(), '400 invalid JSON');
     const media = await fetch(`${base}/v1/preview`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' });
     assert.equal(media.status, 415); isError(await media.json(), '415');
-    const big = await fetch(`${base}/v1/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request: { method: 'personal_sign', params: ['x'.repeat(300_000)] } }) });
+    const big = await fetch(`${base}/v1/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ request: { method: 'personal_sign', params: ['x'.repeat(400_000)] } }) });
     assert.equal(big.status, 413); isError(await big.json(), '413');
     const missing = await fetch(`${base}/v1/nope`);
     assert.equal(missing.status, 404); isError(await missing.json(), '404');

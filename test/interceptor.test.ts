@@ -68,11 +68,11 @@ test('A request no preview could be made of is shown as not checked, at danger, 
       assert.notEqual(p.title, 'Preview unavailable');
       assert.ok(p.warnings.some(x => x.code === 'unlimited_approval'), JSON.stringify(p.warnings.map(x => x.code)));
     }
-    // The same approval with 300 kB of zeros after it, which the token ignores and the service refuses unread. The
+    // The same approval with 400 kB of zeros after it, which the token ignores and the service refuses unread. The
     // page chose that: it was a caution ("Check the raw request carefully"), under any request it liked.
-    const padded = await unchecked(real, { method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: approve(EVIL, 150_000), chainId: '0xa4b1' }] }, /HTTP 413: Body exceeds 262144 bytes|couldn't be reached/);
-    // (Of 300 kB, the dialog is given the start.)
-    assert.match(padded.details[0].value, /^\[\{"from":"0xa11ce.*… \(the first 4,000 of 300,2\d\d characters\)$/);
+    const padded = await unchecked(real, { method: 'eth_sendTransaction', params: [{ from: ALICE, to: USDC, data: approve(EVIL, 200_000), chainId: '0xa4b1' }] }, /HTTP 413: Body exceeds 327680 bytes|couldn't be reached/);
+    // (Of 400 kB, the dialog is given the start.)
+    assert.match(padded.details[0].value, /^\[\{"from":"0xa11ce.*… \(the first 4,000 of 400,2\d\d characters\)$/);
     assert.ok(padded.details[0].value.length < 4100);
     // One the service can't read as a request.
     await unchecked(real, { method: 'eth_sendTransaction', params: [tx({ value: `0x1${'0'.repeat(70)}` })] }, /\(HTTP 400: .*wider than 256 bits/);

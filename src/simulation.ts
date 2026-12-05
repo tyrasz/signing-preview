@@ -1,7 +1,6 @@
 import { decodeAbiParameters, decodeErrorResult, encodeAbiParameters, keccak256, parseAbi, stringToBytes, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { recoverAuthorizationAddress } from 'viem/utils';
-import { appliedSignature } from './authorization.ts';
+import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2 } from './chains.ts';
 import { knownError } from './errors.ts';
 import { NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
@@ -112,10 +111,10 @@ async function simulateV1Overrides(reqs: SimulationRequest[], state?: StateChang
   if (reqs.some(r => r.unsignedAuthorizations?.length)) all[UNSIGNED_STAND_IN.address] = { ...UNSIGNED_STAND_IN.state };
   for (const r of reqs) for (const a of r.authorizationList ?? []) {
     try {
-      if (!appliedSignature(a)) continue;
-      const authority = await recoverAuthorizationAddress({ authorization: { address: a.address as Hex, chainId: Number(a.chainId), nonce: Number(a.nonce) }, signature: { r: a.r as Hex, s: a.s as Hex, yParity: Number(a.yParity) } });
-      const own = all[authority.toLowerCase()];
-      if (own) { delete own.code; if (!Object.keys(own).length) delete all[authority.toLowerCase()]; }
+      const authority = await authorityOf(a);
+      if (!authority) continue;
+      const own = all[authority];
+      if (own) { delete own.code; if (!Object.keys(own).length) delete all[authority]; }
     } catch { /* unreadable: the chain skips it, and so does the override */ }
   }
   // Beneath them, what the simulated block had already changed (BlockAt.state: a replay's earlier transactions).

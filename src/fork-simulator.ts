@@ -19,8 +19,7 @@ import { Account, bigIntToBytes, bytesToHex, createAddressFromString, hexToBytes
 import { decodeAbiParameters, encodeAbiParameters, keccak256 } from 'viem';
 import { createHash } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
-import { recoverAuthorizationAddress } from 'viem/utils';
-import { appliedSignature } from './authorization.ts';
+import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2, PRECOMPILE_SCALE } from './chains.ts';
 import { headerAfter, NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates } from './simulation-probe.ts';
@@ -2041,10 +2040,8 @@ interface Authorization { authority: string | null; address: string; chainId: bi
 async function authorizationsOf(req: SimulationRequest): Promise<Authorization[]> {
   const out: Authorization[] = [];
   for (const a of req.authorizationList ?? []) {
-    let authority: string | null = null;
-    try {
-      if (appliedSignature(a)) authority = (await recoverAuthorizationAddress({ authorization: { address: a.address as Hex, chainId: Number(a.chainId), nonce: Number(a.nonce) }, signature: { r: a.r as Hex, s: a.s as Hex, yParity: Number(a.yParity) } })).toLowerCase();
-    } catch { /* the chain skips it */ }
+    // (Null where the chain skips it. Recovered once for a preview, not once more here: src/authorization.ts.)
+    const authority = await authorityOf(a);
     out.push({ authority, address: hexOf(a.address), chainId: BigInt(a.chainId), nonce: BigInt(a.nonce) });
   }
   for (const a of req.unsignedAuthorizations ?? []) out.push({ authority: hexOf(req.from), address: hexOf(a.address), chainId: BigInt(a.chainId) });

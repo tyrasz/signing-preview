@@ -28,7 +28,12 @@ export function openApiDocument(): Record<string, unknown> {
   openapi ??= readFileSync(join(ROOT, 'openapi.json'), 'utf8');
   return JSON.parse(openapi);
 }
-const MAX_BODY = 256 * 1024;
+/**
+ * The most a request's body may be. The largest transaction a node takes is 128 kB (four 32 kB slots of its pool;
+ * 131,072 bytes is also the most initcode a creation may have under Amsterdam's rules), which is 262 kB as the hex of a
+ * request: this holds one with its context. (It was 256 kB, which such a transaction was a few hundred bytes over.)
+ */
+const MAX_BODY = 320 * 1024;
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.map': 'application/json' };
 
 export interface ServerOptions {
