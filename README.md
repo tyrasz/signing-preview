@@ -733,6 +733,25 @@ A preview is computed on one thread, the server's only one, so work a request ca
   - It is the same digest: the specification's example, every kind of field (integers as numbers, decimal and hex strings; signed ones; `bytes`, `bytesN`, strings; arrays of structs, fixed and nested; recursive types; a domain with no declared type), 150 generated sets of types with messages, and values that don't fit their types (no digest from either), each compared with viem's (`test/request-bounds.test.ts`).
   - The type strings themselves are bounded at a million characters for one digest. Types that refer each to the next in a chain have type strings of the square of their number between them, which nothing hashes in less: 700 chained types have no digest ("its types' type strings … run past 1,000,000 characters"). Seaport's order types, the 24-level bulk order among them, come to 1,323.
 - Calldata whose nested arrays all point at one place (an "ABI bomb": 8 kB that decodes to 656 billion elements) was already refused by the decoder, in 10 ms.
+- **A run in the local EVM stops at the simulation's time limit, and the process serves what else it has while it runs.** The limit (20 seconds unless set) used to be looked at between a simulation's runs and its reads of the chain, never while code ran, and a request names its own gas: `JUMPDEST PUSH1 0 JUMP` on 1.2 billion gas ran for 59 seconds, in which the server answered nothing, its health check included.
+  - A run now looks at the clock each time it has used 50,000 more gas, and before every call and create. Past the limit it stops, and the local EVM has no answer: the node's stands where the node simulates, and on a chain it doesn't (HyperEVM) an `eth_call` says whether the transaction goes through, with `simulation_partial` (**caution**) for what that can't see. Every 20 ms the run waits for the event loop to come round. The same request is stopped at its limit (3,002 ms of 3,000), and a timer set for every 5 ms was never more than 37 ms late while it ran.
+  - By gas, not by steps or times round a loop, so that it holds however the work is cut. 3,400 hashes of 64 kB written one after another with no loop; a loop whose body is 24,000 steps; memory grown 8 kB at a time, which this EVM copies whole each time; `ecrecover` (3,000 gas, 4 ms) round and round: each is stopped at the limit, with the timer at most 51 ms late (`test/run-bounds.test.ts`).
+  - What it costs an ordinary run is within what the measurement varies by: a read using 2.8 million gas took 1.06–1.14 s against 1.02–1.18 s, and the tightest loop there is, on 30 million gas, 1.37–1.47 s against 1.24–1.51 s. (A listener on the EVM's steps would do the same at forty times the run's length.) And it runs what it ran: 90 Ethereum transactions (blocks 26,564,591–26,564,630, 2026-12-05) replayed in the local EVM after the change came out as their receipts, gas to the unit (`npm run accuracy`).
+- **A call is run on 2^30 gas at most** (1,073,741,824: several times any of these chains' blocks), whatever its request names. Gas is what bounds a run's memory: memory costs gas by the square of its size, which is 23 MB at 2^30 and three terabytes at the 2^64 a request can name. A call that runs out there says so: "out of gas (on 1,073,741,824 gas, the most the local EVM runs a call on: the request names more)".
+- **One step does a third of a second of work at most.** Nothing interrupts a single opcode or a single call to a precompile, and in JavaScript some of those are long. Past these the run isn't one the local EVM does, and what answers is as for a run out of time, above:
+
+  | One | At most | Measured |
+  |---|---|---|
+  | `KECCAK256` | 4 MB of memory | 0.16 s (all the memory 2^30 gas buys, 23 MB: 0.93 s). 30 million gas holds 3.9 MB |
+  | SHA-256, RIPEMD-160 | 4 MB | 0.06 s, 0.14 s |
+  | BLAKE2 compression (`0x09`) | 200,000 rounds | 0.08 s (a gas a round: 10 million rounds, 4 s). Every use of it names 12 |
+  | Pairing check, alt_bn128 (`0x08`) | 64 pairs | 0.31 s. A Groth16 proof checks 4 |
+  | Modular exponentiation (`0x05`) | 1,024-byte numbers | 0.36 s. Osaka's EIP-7823 refuses longer on the chain itself |
+  | BLS12-381 multiplication of many points (`0x0c`, `0x0e`) | 128 points in G1, 48 in G2 | 0.25 s, 0.29 s |
+  | BLS12-381 pairing check (`0x0f`) | 64 pairs | 0.26 s |
+
+  A length no gas pays for is out of gas, as on the chain: the limits are on work that would be done.
+- **A call's run keeps 50,000 events and, traced, 20,000 calls of its own.** A loop of `LOG0` on 2^30 gas is 2.8 million events, a gigabyte held until the run ends; a loop of calls on 30 million gas is 230,000 of them, a third of a gigabyte of frames when traced (a preview shows 400). Past the first the local EVM has no answer, as above; past the second there is no trace ("No trace: the call makes over 20,000 calls of its own, more than are traced here."), and the simulation without one is as it was.
 
 ## Mock and live data
 

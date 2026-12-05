@@ -465,6 +465,155 @@ export class ForkTimeout extends Error {
 }
 
 const GAS = 30_000_000n;
+/**
+ * The most gas a call is run on here, whatever its request names: 2^30, several times any block's limit on these
+ * chains (Arbitrum's header names 2^50, which no transaction gets: its node gives one 32 million). A request can name
+ * any number, and gas is what bounds a run's memory as well as its time: memory costs gas by the square of its size,
+ * which at 2^30 gas is 23 MB and at 2^64 is three terabytes, asked of the process in one allocation.
+ */
+export const LOCAL_GAS_CEILING = 1n << 30n;
+/** How long a run goes on before it lets the event loop turn (watchRun). */
+const YIELD_MS = 20;
+/** How much gas a run uses between two looks at the clock (watchRun). */
+const WATCH_GAS = 50_000n;
+/**
+ * The most memory one KECCAK256 hashes here, and one call to the SHA-256 or RIPEMD-160 precompile: 4 MB, which is
+ * 0.16 seconds of this EVM's Keccak and what 33 million gas of memory holds (a call on 30 million can't reach it).
+ */
+const HASHED_AT_ONCE = 4n << 20n;
+/** The most events one call's run keeps (a transfer's costs 1,756 gas: 88 million gas of nothing else). */
+const EVENTS_KEPT = 50_000;
+/** The most calls one traced call's tree keeps (a frame is a kilobyte and a half; a preview shows 400 of them). */
+const TRACED_CALLS = 20_000;
+const megabytes = (bytes: bigint | number) => `${(Number(bytes) / (1 << 20)).toLocaleString('en-US', { maximumFractionDigits: 1 })} MB`;
+
+/** What watchRun counts in the call being run: set to nothing as each call starts. */
+type Watch = { events: number };
+
+/**
+ * A run in the local EVM is on the only thread there is, and until this was added nothing looked at the clock while
+ * code ran: the simulation's time limit was checked between its runs and its reads of the chain, so a contract that
+ * loops ran for as long as its gas lasted (a request naming 1.2 billion gas for `JUMPDEST PUSH1 0 JUMP`: 59 seconds,
+ * in which the server answered nothing, its health check included).
+ *
+ * The run now looks at the clock each time it has used WATCH_GAS more gas, and before every call and create. Past
+ * the simulation's deadline it stops (ForkTimeout: the simulation is then unavailable, as when the chain's state
+ * took too long to fetch). And where YIELD_MS have gone by, it waits for the event loop to come round
+ * (setImmediate, or a timer where there is none), which is what lets the process serve what else it has: other
+ * requests' reads come back, a health check is answered.
+ *
+ * Gas is looked at where code can go round and where one opcode's work has no bound of its own: at every JUMPDEST
+ * (a loop passes one each time round) and at every opcode whose gas depends on what it is given (the ones that
+ * read or grow memory, hash, copy, log, read storage, call). Between two of those is straight code, which a
+ * contract's size bounds. Gas and not a count of steps, so that the look comes however the work is cut: 41
+ * KECCAK256s of four megabytes each use 30 million gas and six seconds here, in 41 steps.
+ *
+ * What nothing interrupts is one opcode's own work, so the two that can be long are bounded: one KECCAK256 hashes
+ * HASHED_AT_ONCE at most (all the memory LOCAL_GAS_CEILING buys, 23 MB, took 0.93 seconds), and one call to a
+ * precompile does what `heavyPrecompile` allows. Past either, the run isn't one the local EVM does (`tooMuch`:
+ * ForkUnsupported, or in a run on made-up values a break like any other).
+ *
+ * And a call's run keeps EVENTS_KEPT events at most: a loop of LOG0 on LOCAL_GAS_CEILING is 2.8 million of them, a
+ * gigabyte held until the run ends.
+ *
+ * (Not a listener on the EVM's steps: one is handed the call's memory each step and runs forty times slower. The
+ * entries of the EVM's opcode table are replaced instead: a JUMPDEST compares the gas left with two numbers, and an
+ * opcode with a gas function, which the interpreter awaits as it is, does the same before it. A JUMPDEST isn't
+ * awaited, and one that always were made a run that loops 14% slower, the tightest loop 60%: where a wait is due,
+ * the entry is switched to an asynchronous one, and the next JUMPDEST or gas function, whichever comes first, waits
+ * and switches it back.)
+ */
+function watchRun(evm: EVM, source: StateSource, budgetMs: number, tooMuch: (what: string) => Error): Watch {
+  type Frame = { gasLeft: bigint; stack: { peek(n: number): bigint[] } };
+  type Entry = { opcodeInfo: object; opHandler: (frame: Frame, common: unknown) => unknown; gasHandler?: (frame: Frame, gas: bigint, common: unknown) => bigint | Promise<bigint> };
+  const map = (evm as unknown as { _opcodeMap: Entry[] })._opcodeMap;
+  const watch: Watch = { events: 0 };
+  const turn = () => new Promise<void>(resolve => {
+    const on = () => { source.yielded = Date.now(); resolve(); };
+    const immediate = (globalThis as { setImmediate?: (f: () => void) => unknown }).setImmediate;
+    if (immediate) immediate(on); else setTimeout(on, 0);
+  });
+  // The gas the running frame had at the last look, and that less WATCH_GAS: with gas outside the two (more used,
+  // or another frame's), the clock is looked at again.
+  let ceil = -1n, floor = -1n;
+  /** Whether the event loop is due a turn that hasn't been taken yet. */
+  let due = false;
+  /** Looks at the clock, with `gas` left: whether the event loop is due a turn. */
+  const look = (gas: bigint): boolean => {
+    ceil = gas; floor = gas - WATCH_GAS;
+    const now = Date.now();
+    if (now > source.deadline) throw new ForkTimeout(`the simulation needed more than ${budgetMs} ms`);
+    return due = now - source.yielded >= YIELD_MS;
+  };
+  // (Opcodes this fork doesn't have share one entry, INVALID's, which has no gas function.)
+  const jumpdest = map[0x5b] !== map[0xfe] ? map[0x5b] : undefined;
+  const plain = jumpdest?.opcodeInfo, waiting = Object.freeze({ ...plain, isAsync: true });
+  const landed = (frame: Frame) => {
+    const left = frame.gasLeft;
+    if (left > floor && left <= ceil) return;
+    if (look(left)) { jumpdest!.opcodeInfo = waiting; jumpdest!.opHandler = wait; }
+  };
+  /** The turn that was due, taken. */
+  const taken = () => { due = false; if (jumpdest) { jumpdest.opcodeInfo = plain!; jumpdest.opHandler = landed; } return turn(); };
+  const wait = () => taken();
+  if (jumpdest) jumpdest.opHandler = landed;
+  for (let opcode = 0; opcode < 256; opcode++) {
+    const entry = map[opcode], inner = entry?.gasHandler;
+    if (!inner) continue;
+    const always = opcode === 0xf0 || opcode === 0xf1 || opcode === 0xf2 || opcode === 0xf4 || opcode === 0xf5 || opcode === 0xfa;
+    entry.gasHandler = (frame, gas, common) => {
+      const left = frame.gasLeft;
+      if (!due && !always && left > floor && left <= ceil) return inner(frame, gas, common);
+      return due || look(left) ? taken().then(() => inner(frame, gas, common)) : inner(frame, gas, common);
+    };
+  }
+  // (Each of these runs once its gas is paid: a hash of more memory than the gas left buys runs out of gas, as it does.)
+  const hash = map[0x20];
+  if (hash?.gasHandler) {
+    const inner = hash.opHandler;
+    hash.opHandler = (frame, common) => {
+      const length = frame.stack.peek(2)[1];
+      if (length > HASHED_AT_ONCE) throw tooMuch(`a call hashes ${megabytes(length)} of memory in one KECCAK256, more than the local EVM hashes in one step`);
+      return inner(frame, common);
+    };
+  }
+  for (const opcode of [0xa0, 0xa1, 0xa2, 0xa3, 0xa4]) {
+    const entry = map[opcode];
+    if (!entry?.gasHandler) continue;
+    const inner = entry.opHandler;
+    entry.opHandler = (frame, common) => {
+      if (++watch.events > EVENTS_KEPT) throw tooMuch(`a call emits over ${EVENTS_KEPT.toLocaleString('en-US')} events, more than the local EVM keeps of one`);
+      return inner(frame, common);
+    };
+  }
+  return watch;
+}
+
+/**
+ * Why one call to a precompile is more than the local EVM runs, or null. A precompile's call is one stretch of work
+ * that nothing interrupts (watchRun looks at the clock between calls), and in JavaScript some take seconds for what
+ * a node does in milliseconds: BLAKE2's compression runs as many rounds as the call names (a round a gas: 10 million
+ * rounds, 4 seconds here; every use of it names 12), a pairing check on alt_bn128 5 ms a pair and on BLS12-381 4, a
+ * multiplication of BLS12-381 points 2 ms a point in G1 and 6 in G2, a modular exponentiation of 1,024-byte numbers
+ * 0.36 s and of 3,000-byte ones several seconds (Osaka's EIP-7823 refuses over 1,024 on the chain itself). Each
+ * limit is about 0.3 seconds of work, and far over what contracts ask: a Groth16 proof checks 4 pairs.
+ */
+export function heavyPrecompile(address: string, data: Uint8Array): string | null {
+  const word = (at: number) => { let v = 0n; for (let i = at; i < at + 32; i++) v = (v << 8n) | BigInt(data[i] ?? 0); return v; };
+  const n = BigInt(address.startsWith('0x') ? address : `0x${address}`);
+  if (n === 0x02n || n === 0x03n) return BigInt(data.length) > HASHED_AT_ONCE ? `a ${n === 0x02n ? 'SHA-256' : 'RIPEMD-160'} of ${megabytes(data.length)}` : null;
+  if (n === 0x09n && data.length === 213) {
+    const rounds = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
+    return rounds > 200_000 ? `a BLAKE2 compression of ${rounds.toLocaleString('en-US')} rounds (every use of it names 12)` : null;
+  }
+  if (n === 0x08n) return data.length > 64 * 192 ? `a pairing check of ${Math.floor(data.length / 192).toLocaleString('en-US')} pairs` : null;
+  if (n === 0x05n) { const most = [word(0), word(32), word(64)].reduce((a, c) => (c > a ? c : a)); return most > 1024n ? `a modular exponentiation of ${most.toLocaleString('en-US')}-byte numbers` : null; }
+  // EIP-2537 (BLS12-381): the multi-scalar multiplications and the pairing check, each priced by its count.
+  if (n === 0x0cn) return data.length > 128 * 160 ? `a BLS12-381 multiplication of ${Math.floor(data.length / 160).toLocaleString('en-US')} points` : null;
+  if (n === 0x0en) return data.length > 48 * 288 ? `a BLS12-381 multiplication of ${Math.floor(data.length / 288).toLocaleString('en-US')} points in G2` : null;
+  if (n === 0x0fn) return data.length > 64 * 384 ? `a BLS12-381 pairing check of ${Math.floor(data.length / 384).toLocaleString('en-US')} pairs` : null;
+  return null;
+}
 /** EIP-1967 implementation and beacon slots, and ZeppelinOS's (USDC): fetched with every new contract, saving a round per proxy. */
 const PROXY_SLOTS = ['0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc', '0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50', '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3'];
 /**
@@ -699,8 +848,10 @@ class StateSource {
     }
     return out;
   }
-  private url: string; private block: string; private fetchImpl: typeof fetch; private batchSize: number; private concurrency: number; private deadline: number;
+  private url: string; private block: string; private fetchImpl: typeof fetch; private batchSize: number; private concurrency: number; readonly deadline: number;
   readonly chainId: number;
+  /** When the runs over this state last let the event loop turn (watchRun). */
+  yielded = Date.now();
   constructor(chainId: number, url: string, block: string, fetchImpl: typeof fetch, batchSize: number, concurrency: number, deadline: number) {
     this.chainId = chainId; this.url = url; this.block = block; this.fetchImpl = fetchImpl; this.batchSize = batchSize; this.concurrency = concurrency; this.deadline = deadline;
   }
@@ -2226,6 +2377,7 @@ export class ForkSimulator implements Simulator {
       const misses = newMisses();
       const state = new LazyState(source, misses, { common });
       const evm = await createEVM({ common, stateManager: state, ...storagePricing(profile) });
+      watchRun(evm, source, this.opts.timeoutMs, what => new Error(what));
       try { await state.getAccount(block.header.coinbase); } catch { /* see below */ }
       for (const [to, data] of reads) {
         try { await viewCall(evm, source, misses, to, data, block, memo); } catch { /* a read the calls' runs will make, and say why it fails */ }
@@ -2526,8 +2678,23 @@ export class ForkSimulator implements Simulator {
     // Base's NonceManager and TxContext (BASE_AA_PRECOMPILES), given the sender of the transaction each EVM runs.
     const origins = new WeakMap<object, Address>();
     const ownAa = aa.length ? baseAaPrecompiles(on => origins.get(on as object)) : [];
-    const precompiles = [...scaled, ...timed, ...forwarded, ...chainOwn, ...moved, ...absent, ...ownAa];
+    // The EVM's own precompiles whose one call can run for seconds here (heavyPrecompile), where the chain's are the
+    // EVM's: a call asking one for that much isn't run. (Reached on values a speculative run made up, it may not be
+    // reached at all: the values are fetched and the round run again, as for any break.)
+    const others = [...timed, ...forwarded, ...chainOwn, ...moved, ...absent, ...ownAa];
+    /** More than the local EVM does (watchRun, heavyPrecompile): said as that, or in a run on made-up values a break like any other. */
+    const tooMuch = (what: string) => (misses && missCount(misses) ? new Error(`in a speculative run, ${what}`) : new ForkUnsupported(what));
+    const guarded = ['02', '03', '05', '08', '09', '0c', '0e', '0f'].map(a => a.padStart(40, '0')).filter(key => !others.some(o => hexOf(o.address).slice(2) === key)).flatMap(key => {
+      const fn = priced.get(key) ?? active.get(key);
+      return fn ? [{ address: `0x${key}` as Hex, function: (async input => {
+        const why = heavyPrecompile(key, input.data);
+        if (why) throw tooMuch(`a call asks a precompile for ${why}, more than the local EVM runs in one call`);
+        return fn(input);
+      }) as Precompile }] : [];
+    });
+    const precompiles = [...scaled, ...guarded, ...others];
     const evm: EVM = await createEVM({ common, stateManager: state, customPrecompiles: precompiles, blockchain, ...storagePricing(profile) });
+    const counted = watchRun(evm, source, this.opts.timeoutMs, tooMuch);
     // (What the calls before touched, for the empty accounts among them that the next call's start removes, EIP-161.)
     const journal = evm.journal as unknown as { touched: Set<string> };
     if (resume) journal.touched = new Set(resume.touched);
@@ -2735,11 +2902,13 @@ export class ForkSimulator implements Simulator {
     // call that failed aren't in any result, as on the chain.
     type Frame = { call: TraceCall; context: string; isStatic: boolean; own: unknown[]; under: Set<unknown> };
     const frames: Frame[] = [];
-    let root: Frame | undefined;
+    let root: Frame | undefined, tracedCalls = 0;
     const owned = new Map<TraceCall, unknown[]>();
     if (reqs.some(r => r.trace)) {
       evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; value: bigint; data: Uint8Array; gasLimit: bigint; isStatic: boolean; isCompiled: boolean; delegatecall: boolean; salt?: Uint8Array }, next?: () => void) => {
         if (recording) {
+          // (A loop of calls on 30 million gas is 230,000 of them, a third of a gigabyte of frames.)
+          if (++tracedCalls > TRACED_CALLS) throw tooMuch(`the call makes over ${TRACED_CALLS.toLocaleString('en-US')} calls of its own, more than are traced here`);
           const parent = frames.at(-1);
           const to = m.to?.toString(), code = (m._codeAddress ?? m.to)?.toString() ?? null;
           const callcode = !!parent && !m.delegatecall && !!to && to === parent.context && code !== to;
@@ -2910,6 +3079,7 @@ export class ForkSimulator implements Simulator {
       if (!pre) {
         const preState = new LazyState(source, misses, { common });
         pre = await createEVM({ common, stateManager: preState, customPrecompiles: precompiles, blockchain, ...storagePricing(profile) });
+        watchRun(pre, source, this.opts.timeoutMs, tooMuch);
         if (ownAa.length) pre.events!.on('beforeMessage', baseAaHook(origins, pre));
         // (Base's tokens run their references here too: see standInFor.)
         if (chainId === BASE) pre.events!.on('beforeMessage', async (m: { to?: Address; _codeAddress?: Address; code?: unknown }, next?: () => void) => {
@@ -2975,7 +3145,9 @@ export class ForkSimulator implements Simulator {
     /** Whether a call ran (one its sender couldn't pay for didn't, and has no gas). */
     const ran = (r: SimulationResult | undefined) => r?.gasUsed !== undefined;
     for (let i = start; i < reqs.length; i++) {
-      const req = reqs[i];
+      // (A request naming more gas than LOCAL_GAS_CEILING is run on that much.)
+      const overCeiling = reqs[i].gas !== undefined && reqs[i].gas! > LOCAL_GAS_CEILING;
+      const req = overCeiling ? { ...reqs[i], gas: LOCAL_GAS_CEILING } : reqs[i];
       // (Not past where the node takes over: what this EVM holds there isn't the state the calls left.)
       if (keeps && i > start && !missCount(misses!) && !(onNode && i > onNode.at)) {
         const kept = state.snapshot();
@@ -3160,6 +3332,7 @@ export class ForkSimulator implements Simulator {
       }
       callIndex = i;
       recording = true;
+      counted.events = 0; tracedCalls = 0;
       looks.length = 0;
       // (A run that stopped inside a B20 token's call leaves nothing behind for this one.)
       if (charging) { evm.events!.removeListener('step', chargeStep); charging = undefined; }
@@ -3231,7 +3404,8 @@ export class ForkSimulator implements Simulator {
       if (ex.exceptionError) {
         const data = bytesToHex(ex.returnValue) as Hex;
         await settle();
-        results.push({ status: 'reverted', source: source_, gasUsed, ...gasPeak, revertReason: ex.exceptionError.error === 'revert' ? decodeRevert(data) : ex.exceptionError.error, transfers: [], basis: 'fork', returnData: data, ...inspected,
+        const ranOut = overCeiling && ex.exceptionError.error === EVMError.errorMessages.OUT_OF_GAS ? ` (on ${LOCAL_GAS_CEILING.toLocaleString('en-US')} gas, the most the local EVM runs a call on: the request names more)` : '';
+        results.push({ status: 'reverted', source: source_, gasUsed, ...gasPeak, revertReason: ex.exceptionError.error === 'revert' ? decodeRevert(data) : `${ex.exceptionError.error}${ranOut}`, transfers: [], basis: 'fork', returnData: data, ...inspected,
           // A call that fails changes nothing itself; the transaction's authorizations (EIP-7702) stay as applied.
           ...(traced?.trace && { trace: traced.trace, ...(traced.stateChanges.length && { stateChanges: traced.stateChanges }) }) });
         continue;
