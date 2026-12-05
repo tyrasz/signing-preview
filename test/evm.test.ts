@@ -126,9 +126,10 @@ test('RpcSimulator sends eth_simulateV1 and nets ERC-20 and native transfer logs
   assert.equal(sent?.params[0].traceTransfers, true);
   assert.deepEqual(p.assetChanges.map(c => `${c.direction} ${c.amount} ${c.symbol}`), ['out 7 USDC', 'in 0.001 ETH']);
   assert.equal(p.simulation?.gasUsed, '50000');
-  // No RPC for this chain: simulation is skipped silently.
+  // No RPC for this chain: not simulated, and said (test/unsimulated.test.ts). It was skipped silently.
   const skipped = await previewRequest({ method: 'eth_sendTransaction', params: [{ from: ALICE, to: BOB, data: '0x', value: '0x1', chainId: '0x1' }] }, {}, { simulator });
-  assert.equal(skipped.simulation, undefined);
+  assert.deepEqual(skipped.simulation, { status: 'unavailable', source: 'simulator', error: 'no node is configured for Ethereum' });
+  assert.deepEqual(skipped.warnings.map(w => [w.severity, w.code]), [['info', 'simulation_unavailable']]);
   assert.equal(parseTransfers([{ address: USDC, topics: [topic, word(ALICE), word(BOB), word(ALICE)], data: '0x' }]).length, 0);
 });
 

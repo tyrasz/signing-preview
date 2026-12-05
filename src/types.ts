@@ -689,6 +689,17 @@ export interface Simulator {
   /** Resolves null when this simulator does not cover the call (e.g. no RPC for that chain). Rejects on failure. */
   simulate(request: SimulationRequest): Promise<SimulationResult | null>;
   /**
+   * Whether this simulator simulates on a chain at all (it has a node for it). Where it says it doesn't, a preview
+   * says the request was not simulated (`simulation_unavailable`), which a null from `simulate` alone doesn't: that
+   * is shown as the decoded request, with nothing said. A deployment with nodes for some chains said nothing of a
+   * request on another, which read as one with nothing to say about.
+   *
+   * A simulator that says what it covers is held to it for requests run in several steps as well: a UserOperation
+   * or a Safe transaction on a chain it covers that none of its runs said anything of is said to be not simulated.
+   * (One whose run failed says so whether or not the simulator has this.)
+   */
+  covers?(chainId: number): boolean;
+  /**
    * The same calls, in order, run where they can be traced (a local EVM): each result with its trace and the state it
    * changed. Null when nothing here can trace calls on that chain. A caller compares the outcome with its own
    * simulation's (same block: SimulationRequest.at) before trusting the trace to be of it.

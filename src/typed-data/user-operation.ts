@@ -5,7 +5,7 @@ import { type Hex } from 'viem';
 import { formatUnits, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { CHAINS, chainName } from '../chains.ts';
 import { callerOverrides, decodeTransaction, simulationNote, warnOverridden } from '../evm/transaction.ts';
-import { netChanges, nftChanges } from '../evm/effects.ts';
+import { netChanges, nftChanges, unsimulated } from '../evm/effects.ts';
 import { parseLogs } from '../simulation.ts';
 import type { AssetChange, SimulationRequest, SimulationResult } from '../types.ts';
 import { big, domainChainId, str, typedDataDigest, type TypedAdapter, type TypedDecoded, type TypedEnv } from './common.ts';
@@ -429,6 +429,8 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
     try { others = (await Promise.all(accounts.map(async a => [...await netChanges(moved, { chainId: chainId!, from: a }, env.deps, b, 'simulated_events'), ...await nftChanges(nfts, { chainId: chainId!, from: a }, env.deps, b, 'simulated_events')]))).flat(); } catch { others = []; }
   };
   let whole: AssetChange[] | null = null;
+  // Whether a run of it was asked for and failed (the node's failure, or anything else that kept it from an answer).
+  let failed = false;
   // What ran, for operations after this one (DescribedOperation), and whether the account took the stand-in.
   let ran: SimulationRequest[] | undefined, accepted: boolean | undefined;
   const before = u.before?.length ? u.before : undefined;
@@ -477,6 +479,7 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
       }
     } catch (e) {
       whole = null;
+      failed = true;
       // The node failed the simulation (asked again where that could help): said as the node's failure, not left
       // looking like anything the operation or its account does.
       if (e instanceof NodeFailure) nodeFailed(b, e);
@@ -486,6 +489,8 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
   // Otherwise its calls alone, as the EntryPoint makes them: the account deployed first if it's new, then called (an
   // operation with no calls: its deployment alone, where it has one; else nothing runs).
   if (whole === null && env.deps.simulator && (calls || deploys)) {
+    // Whether the calls' run said anything: where it didn't either, the operation was not simulated at all.
+    let said = false;
     try {
       const run = await simulateExecution({ chainId, entryPoint, sender, callData: calls ?? '0x', ...(before && { before }), ...(deploys && { initCode }), ...(deploys && deployer && { origin: deployer }), ...(delegate && { delegate }), ...(u.packed && { packed: u.packed }), ...(u.userOpHash && { userOpHash: u.userOpHash }), ...(u.gas && { callGasLimit: u.gas.call }), ...(inner.watch?.length && { watch: inner.watch }), ...(overrides && { stateOverrides: overrides }) }, env.deps);
       const sim = run?.result;
@@ -493,6 +498,7 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
       if (run?.requests) ran = run.requests;
       const how = run?.direct ? "directly from the account: this account only runs calls it validated in the same transaction (a flag kept in transient storage), which can't be done before it's signed"
         : `as the EntryPoint runs it${run?.deployed ? ', after deploying the account through its factory' : ''}${delegate ? ', with the account delegating as the operation expects' : ''}`;
+      said = !!run?.noCode || sim?.status === 'success' || sim?.status === 'reverted';
       if (run?.noCode) b.warn('info', 'userop_account_no_code', `The account ${shortAddress(sender)} has no code, so the EntryPoint calling it would run nothing. The operation only does something if the account is delegated (EIP-7702) in the same transaction, and the preview can't simulate that.`);
       // The probe measures the sender of the call (here the EntryPoint), so its balance reads aren't the account's.
       else if (sim?.status === 'success' && !sim.limited && sim.basis !== 'state') {
@@ -508,7 +514,8 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
         b.warn('caution', 'userop_execution_reverts', calls ? `The operation's calls are expected to fail when the EntryPoint runs them${sim.revertReason ? `: ${sim.revertReason}` : ''}. The account (or its paymaster) would still pay the gas.`
           : `The operation's deployment is expected to fail when the EntryPoint runs it${sim.revertReason ? ` (${sim.revertReason})` : ''}: bundlers would reject it.`);
       }
-    } catch { /* keep the decoded changes */ }
+    } catch { failed = true; /* keep the decoded changes */ }
+    if (!said) unsimulated(b, env.deps, chainId, 'operation', failed);
   }
   return {
     title: `Sign a UserOperation: ${inner.title}`,

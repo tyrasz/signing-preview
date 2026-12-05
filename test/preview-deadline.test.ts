@@ -109,6 +109,20 @@ test('Nothing is asked once the time is up, and what is asked says until when it
   // (A refusal nobody waits for is not an unhandled rejection, which would end the process.)
   void deps.rpc!.call(1, 'eth_chainId', []);
   await new Promise(r => setTimeout(r, 20));
+
+  // The time is up from the first wait given up on, whatever the clock says: a timer can fire a millisecond before
+  // Date.now() gets to the time it was set for, and what was asked in that millisecond was asked after a refusal
+  // (one preview in twelve here, by the clock alone; the assertions above failed that way once, on Node 22).
+  let late = 0;
+  await Promise.all(Array.from({ length: 60 }, async (_, i) => {
+    await new Promise(r => setTimeout(r, i * 3));
+    let answered = false;
+    const d = withDeadline({ abis: { resolve: async () => { answered = true; return null; } }, rpc: { has: () => true, call: never } }, 20 + i);
+    assert.ok(await d.rpc!.call(1, 'eth_chainId', []).catch((e: unknown) => e) instanceof PreviewTimeout);
+    await d.abis!.resolve(1, USDC).catch(() => { /* refused */ });
+    if (answered) late++;
+  }));
+  assert.equal(late, 0);
 });
 
 test('The local EVM stops its run when whoever asked stops waiting', async () => {

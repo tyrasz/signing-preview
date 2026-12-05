@@ -216,7 +216,7 @@ export type SafeExecution = (watch: string[]) => Promise<SafeRan | { reverted: s
  */
 export type SafeRan = { assetChanges: AssetChange[]; note: string; succeeded: boolean; logs?: readonly Log[] };
 
-export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv, b: PreviewBuilder, execution?: SafeExecution): Promise<{ title: string; summary: string; status: Decoded['status']; assetChanges: AssetChange[] }> {
+export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv, b: PreviewBuilder, execution?: SafeExecution): Promise<{ title: string; summary: string; status: Decoded['status']; assetChanges: AssetChange[]; /** Whether a run of the transaction is what is shown (as succeeding or failing): false where nothing here simulated it. */ simulated: boolean; /** ...and whether a run of it was asked for and failed. */ failed: boolean }> {
   const safe = t.safe.toLowerCase();
   const lib = SAFE_LIBRARIES[t.to.toLowerCase()];
   b.detail('Safe', safe, safe);
@@ -224,14 +224,15 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
   let calls: Call[];
   let label = '';
   // For the branches that return early (Safe's own libraries): the real execution still runs, for what it changes.
-  const early = async <T extends { assetChanges: AssetChange[] }>(r: T): Promise<T> => {
-    if (!env.deps.simulator || !execution) return r;
+  const early = async <T extends { assetChanges: AssetChange[] }>(r: T): Promise<T & { simulated: boolean; failed: boolean }> => {
+    if (!env.deps.simulator || !execution) return { ...r, simulated: false, failed: false };
+    let failed = false;
     try {
       const out = await execution([]);
-      if (out && 'reverted' in out) b.warn('caution', 'safe_tx_reverts', `The transaction is expected to fail when the Safe runs it${out.reverted ? `: ${out.reverted}` : ''}.`);
-      else if (out) { if (out.note) b.note(out.note); return { ...r, assetChanges: out.assetChanges }; }
-    } catch { /* not simulated */ }
-    return r;
+      if (out && 'reverted' in out) { b.warn('caution', 'safe_tx_reverts', `The transaction is expected to fail when the Safe runs it${out.reverted ? `: ${out.reverted}` : ''}.`); return { ...r, simulated: true, failed }; }
+      else if (out) { if (out.note) b.note(out.note); return { ...r, assetChanges: out.assetChanges, simulated: true, failed }; }
+    } catch { failed = true; }
+    return { ...r, simulated: false, failed };
   };
   const coin = (v: bigint) => `${formatUnits(v, CHAINS[chainId]?.nativeDecimals ?? 18)} ${CHAINS[chainId]?.nativeSymbol ?? 'native'}`;
   // The transaction is a batch: MultiSend's, delegatecalled. Its calls then run as the Safe, a delegatecall among
@@ -239,7 +240,7 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
   let batched = false;
   if (t.operation === 1 && (lib?.kind === 'multisend' || lib?.kind === 'multisend_call_only')) {
     const parsed = multiSendCalls(t.data);
-    if (!parsed) { b.warn('danger', 'safe_delegatecall', `This delegatecalls ${lib.name} with a batch that can't be read.`); return { title: 'Run an unreadable Safe batch', summary: 'A MultiSend batch that could not be decoded.', status: 'opaque', assetChanges: [] }; }
+    if (!parsed) { b.warn('danger', 'safe_delegatecall', `This delegatecalls ${lib.name} with a batch that can't be read.`); return { title: 'Run an unreadable Safe batch', summary: 'A MultiSend batch that could not be decoded.', status: 'opaque', assetChanges: [], simulated: false, failed: false }; }
     const flat = laidOut(parsed, lib.kind);
     calls = flat.calls;
     label = lib.name;
@@ -352,6 +353,10 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
   const sim = env.deps.simulator;
   // The real execution path, when the caller has one: delegatecalls included.
   let ran = false;
+  // ...or its calls run in order from the Safe, below: either is a run of it.
+  let inOrderRan = false;
+  // A run that was asked for and failed, where none of them came back.
+  let failed = false;
   // What the calls logged run in order, when they all succeeded.
   let inOrder: readonly Log[] | undefined;
   if (sim && execution) {
@@ -359,7 +364,7 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
       const r = await execution(decoded.flatMap(d => (d as Decoded).watch ?? []));
       if (r && 'reverted' in r) { ran = true; b.warn('caution', 'safe_tx_reverts', `The transaction is expected to fail when the Safe runs it${r.reverted ? `: ${r.reverted}` : ''}.`); }
       else if (r) { ran = true; assetChanges = r.assetChanges; if (r.note) b.note(r.note); if (r.succeeded) inOrder = r.logs ?? []; }
-    } catch { ran = false; }
+    } catch { ran = false; failed = true; }
   }
   // Otherwise simulated from the Safe, in order, when every call is a plain call (a delegatecall can't be run that way),
   // with the state the caller set for the simulation (context.stateOverrides).
@@ -372,15 +377,17 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
       const results = reqs.length === 1 ? [await sim.simulate(reqs[0])] : sim.simulateBatch ? await sim.simulateBatch(reqs) : null;
       if (results?.every(r => r)) warnOverridden(b, overrides);
       if (results && results.every(r => r?.status === 'success')) {
+        inOrderRan = true;
         inOrder = results.flatMap(r => r!.logs ?? []);
         const basis = results.every(r => r!.basis === 'state' || r!.basis === 'fork' || r!.balancesRead) ? 'simulated_state' as const : 'simulated_events' as const;
         assetChanges = [...await netChanges(results.flatMap(r => r!.transfers), { chainId, from: safe }, env.deps, b, basis), ...await nftChanges(results.flatMap(r => r!.nftTransfers ?? []), { chainId, from: safe }, env.deps, b, basis)];
         b.note(`Simulated as the Safe making the call${calls.length > 1 ? 's in order' : ''}. ${simulationNote(results[0]!)}`);
       } else if (results?.some(r => r?.status === 'reverted')) {
+        inOrderRan = true;
         const k = results.findIndex(r => r?.status === 'reverted');
         b.warn('caution', 'safe_tx_reverts', `${calls.length > 1 ? `Call ${k + 1} of the transaction` : 'The transaction'} is expected to fail when the Safe runs it${results[k]?.revertReason ? `: ${results[k]!.revertReason}` : ''}.`);
       }
-    } catch { /* not simulated */ }
+    } catch { failed = true; }
   }
   // The batch ran in order and succeeded, and a later call's Safe logged that its transaction ran (above): as many
   // ExecutionSuccess as the batch has run transactions on it up to that call, and no Safe in the run logged a failure
@@ -403,7 +410,7 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
   const rogue = (t.operation === 1 && !lib) || !!only;
   if (rogue) b.detail('Its calldata reads as', titles[0]);
   const title = rogue ? `Let ${shortAddress(only ?? t.to.toLowerCase())} run its code as the Safe (delegatecall)` : calls.length === 1 ? titles[0] : `Run ${calls.length} calls from the Safe`;
-  return { title, summary: `The Safe ${shortAddress(safe)} ${calls.length === 1 ? (t.operation === 1 ? 'delegatecalls' : 'makes this call') : `runs ${calls.length} calls${label ? ` through ${label}` : ''}`}: ${titles.slice(0, 3).join('; ')}${calls.length > 3 ? '; …' : ''}.`, status, assetChanges };
+  return { title, summary: `The Safe ${shortAddress(safe)} ${calls.length === 1 ? (t.operation === 1 ? 'delegatecalls' : 'makes this call') : `runs ${calls.length} calls${label ? ` through ${label}` : ''}`}: ${titles.slice(0, 3).join('; ')}${calls.length > 3 ? '; …' : ''}.`, status, assetChanges, simulated: ran || inOrderRan, failed };
 }
 
 /**

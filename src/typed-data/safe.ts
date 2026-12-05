@@ -7,6 +7,7 @@ import { describeSafeTx, reportConfigChanges, safeOutcome, viaExecTransaction, t
 import { mergeOverrides, NodeFailure, simulateExecution, simulateOperation, STUB_SIGNATURE, stubSignature } from '../erc4337-sim.ts';
 import { approvalsFor, config as safeConfig, keyedOwners, keyListOwnerOf, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, thresholdSigners, zealStandIn } from '../safe-sim.ts';
 import { callerOverrides, decodeTransaction, warnOverridden } from '../evm/transaction.ts';
+import { unsimulated } from '../evm/effects.ts';
 import { gasDetails, nodeFailed, nonceCheck, paymasterOf, reportRun } from './user-operation.ts';
 import { big, domainChainId, str, typedDataDigest, type TypedAdapter, type TypedEnv } from './common.ts';
 import { combineChanges, type OperationChanges } from '../operation-changes.ts';
@@ -30,6 +31,9 @@ export const safeTxAdapter: TypedAdapter = async (data, env) => {
   const b = new PreviewBuilder();
   const t = { safe, to: str(m.to), value, data: (str(m.data) || '0x') as `0x${string}`, operation, safeTxGas, baseGas, gasPrice, gasToken: str(m.gasToken) || '0x0000000000000000000000000000000000000000', refundReceiver: str(m.refundReceiver) || '0x0000000000000000000000000000000000000000', nonce };
   const r = await describeSafeTx(t, chainId, { deps: env.deps, context: env.context }, b, viaExecTransaction(t, chainId, { deps: env.deps, context: env.context }, b, { executor: env.signer }));
+  // Not run, as the Safe runs it or as its calls in order, where there was a simulator to: shown from its decoded
+  // calls, and said to be.
+  if (env.deps.simulator && !r.simulated) unsimulated(b, env.deps, chainId, 'Safe transaction', r.failed);
   // Is the signer an owner, and is this the Safe's next transaction?
   const rpc = env.deps.rpc;
   if (rpc?.has(chainId)) {
@@ -143,7 +147,7 @@ const safeOp: TypedAdapter = async (data, env) => {
   }
 
   // The call: always executeUserOp(WithErrorString)(to, value, data, operation); the module rejects anything else.
-  let r: Awaited<ReturnType<typeof describeSafeTx>>;
+  let r: Omit<Awaited<ReturnType<typeof describeSafeTx>>, 'simulated' | 'failed'>;
   let decoded: readonly unknown[] | null = null;
   if (EXECUTE.includes(callData.slice(0, 10))) { try { decoded = decodeAbiParameters([{ type: 'address' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'uint8' }], `0x${callData.slice(10)}`); } catch { decoded = null; } }
   if (decoded) {
@@ -233,7 +237,10 @@ const safeOp: TypedAdapter = async (data, env) => {
       if (run && !run.noCode) warnOverridden(b, overrides);
       return run ? safeOutcome(run.result, safe, chainId, env, b, `The operation was simulated as the EntryPoint runs it${run.deployed ? ', after deploying the Safe' : ''}: through the Safe's 4337 module, delegatecalls included. Its signature check and gas payment aren't part of the simulation.`) : null;
     };
-    r = await describeSafeTx({ safe, to, value, data: inner, operation: Number(operation), safeTxGas: 0n, baseGas: 0n, gasPrice: 0n, gasToken: ZERO, refundReceiver: ZERO }, chainId, { deps: env.deps, context: env.context }, b, execution);
+    const described = await describeSafeTx({ safe, to, value, data: inner, operation: Number(operation), safeTxGas: 0n, baseGas: 0n, gasPrice: 0n, gasToken: ZERO, refundReceiver: ZERO }, chainId, { deps: env.deps, context: env.context }, b, execution);
+    // (Not run, through the EntryPoint or as its calls in order, where there was a simulator to: said.)
+    if (env.deps.simulator && !described.simulated) unsimulated(b, env.deps, chainId, 'operation', described.failed);
+    r = described;
   } else {
     b.warn('caution', 'safe_op_unsupported_call', `The operation's callData (${callData.slice(0, 10)}) isn't executeUserOp or executeUserOpWithErrorString, the only calls Safe's 4337 module runs: it would be rejected.`);
     const inner = await decodeTransaction({ chainId, from: safe, to: safe, data: callData, value: 0n }, env.deps, env.context);

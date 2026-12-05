@@ -490,7 +490,17 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   // A call's own 'state_overridden' (from a run its decoder made with them, as for a Safe's execTransaction) is said
   // once, for the batch.
   if (context.stateOverrides && calls.some(c => c.warnings.some(w => w.code === 'state_overridden'))) b.warn('caution', 'state_overridden', overriddenWarning(context.stateOverrides));
-  const warnings: Warning[] = [...b.warnings, ...calls.flatMap((c, i) => c.warnings.filter(w => w.code !== 'state_overridden').map(w => ({ ...w, message: `Call ${i + 1}: ${w.message}` })))];
+  // One simulation, the batch's, that didn't run for one reason is said once for the batch, not once a call (a
+  // batch of 32 said it 32 times): at caution where a call of it runs code.
+  const unrun = calls.map(c => c.warnings.find(w => w.code === 'simulation_unavailable'));
+  const SAID = /^The transaction could not be simulated, so balance changes are based on the decoded request only(: what the code it runs would do was not checked)?\./;
+  const whys = new Set(unrun.map(w => (w && SAID.test(w.message) ? w.message.replace(SAID, '') : null)));
+  const saidOnce = calls.length > 1 && whys.size === 1 && !whys.has(null);
+  if (saidOnce) {
+    const unchecked = unrun.some(w => w!.severity === 'caution');
+    b.warn(unchecked ? 'caution' : 'info', 'simulation_unavailable', `The batch could not be simulated, so balance changes are based on the decoded calls only${unchecked ? ': what the code they run would do was not checked' : ''}.${[...whys][0]}`);
+  }
+  const warnings: Warning[] = [...b.warnings, ...calls.flatMap((c, i) => c.warnings.filter(w => w.code !== 'state_overridden' && !(saidOnce && w.code === 'simulation_unavailable')).map(w => ({ ...w, message: `Call ${i + 1}: ${w.message}` })))];
   const statuses = calls.map(c => c.decoding.status);
   return {
     schema: 'signing-preview/1', method: 'wallet_sendCalls', kind: 'batch',

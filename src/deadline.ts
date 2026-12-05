@@ -43,14 +43,20 @@ export const pause = (ms: number, deps?: { until?: number }): Promise<void> => n
  */
 export function withDeadline(deps: Dependencies, ms: number): Dependencies {
   const until = Date.now() + ms;
+  // The time is up from the first wait that was given up on, not only by the clock: a timer can fire a millisecond
+  // before Date.now() reaches the time it was set for (Node's timers count from the loop's own clock, read at the
+  // start of a turn), and what was asked in that millisecond was asked after a wait had been told the time was up.
+  // (Seen once, on Node 22: an ABI lookup made right after such a refusal was answered.)
+  let over = false;
+  const up = (): boolean => over || (over = Date.now() >= until);
   /** A refusal nothing has to handle: one a caller doesn't wait for isn't an unhandled rejection. */
   const late = <T>(): Promise<T> => { const p = Promise.reject<T>(new PreviewTimeout(ms)); p.catch(() => { /* see above */ }); return p; };
   const within = <T>(work: Promise<T>): Promise<T> => {
     const left = until - Date.now();
-    if (left <= 0) { work.catch(() => { /* given up on */ }); return late(); }
+    if (up() || left <= 0) { work.catch(() => { /* given up on */ }); return late(); }
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const up = new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new PreviewTimeout(ms)), left); });
-    const out = Promise.race([work, up]).finally(() => clearTimeout(timer));
+    const ends = new Promise<T>((_, reject) => { timer = setTimeout(() => { over = true; reject(new PreviewTimeout(ms)); }, left); });
+    const out = Promise.race([work, ends]).finally(() => clearTimeout(timer));
     out.catch(() => { /* as `late`: whoever waits is told, and a wait nothing waits for any more ends no process */ });
     return out;
   };
@@ -65,7 +71,7 @@ export function withDeadline(deps: Dependencies, ms: number): Dependencies {
       const value = Reflect.get(t, key, t) as unknown;
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
-        if (key !== 'get' && key !== 'has' && Date.now() >= until) return late();
+        if (key !== 'get' && key !== 'has' && up()) return late();
         const out = (value as (...a: unknown[]) => unknown).apply(t, args);
         return thenable(out) ? within(out) : out;
       };
@@ -74,9 +80,10 @@ export function withDeadline(deps: Dependencies, ms: number): Dependencies {
   const stamped = (r: SimulationRequest): SimulationRequest => ({ ...r, until: Math.min(r.until ?? Infinity, until) });
   const sim = deps.simulator;
   const simulator: Simulator | undefined = sim && {
-    simulate: r => (Date.now() >= until ? late() : within(sim.simulate(stamped(r)))),
-    ...(sim.simulateBatch && { simulateBatch: rs => (Date.now() >= until ? late() : within(sim.simulateBatch!(rs.map(stamped)))) }),
-    ...(sim.trace && { trace: (rs, options) => (Date.now() >= until ? late() : within(sim.trace!(rs.map(stamped), options))) }),
+    simulate: r => (up() ? late() : within(sim.simulate(stamped(r)))),
+    ...(sim.covers && { covers: (chainId: number) => sim.covers!(chainId) }),
+    ...(sim.simulateBatch && { simulateBatch: rs => (up() ? late() : within(sim.simulateBatch!(rs.map(stamped)))) }),
+    ...(sim.trace && { trace: (rs, options) => (up() ? late() : within(sim.trace!(rs.map(stamped), options))) }),
   };
   return {
     ...deps,

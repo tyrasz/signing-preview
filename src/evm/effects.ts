@@ -1,7 +1,7 @@
 // What a simulated transaction does to the account: balance changes (fungible and NFT) and the permissions it
 // leaves in place. Shared by single transactions and EIP-5792 batches.
 import { formatUnits, groupThousands, isUnlimited, PreviewBuilder, sameAddress, shortAddress, utcDate } from '../format.ts';
-import { CHAINS } from '../chains.ts';
+import { chainName, CHAINS } from '../chains.ts';
 import type { ApprovalChange, AssetChange, Dependencies, SimulatedApproval, SimulatedNftTransfer, SimulatedTransfer, SimulationResult, TokenInfo } from '../types.ts';
 import { tokenInfo, tokenSourceWarnings } from './common.ts';
 import { approvalKey } from '../simulation.ts';
@@ -171,4 +171,24 @@ export function effectOf(r: SimulationResult, account: string): string {
     if (sameAddress(t.to, account)) net.set(t.asset, (net.get(t.asset) ?? 0n) + t.raw);
   }
   return JSON.stringify([r.status, [...net].filter(([, v]) => v !== 0n).sort(([a], [z]) => (a < z ? -1 : 1)), r.nftTransfers ?? [], r.approvals ?? []], (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+}
+
+/** Whether the simulator these dependencies have says it simulates nothing on the chain (Simulator.covers). */
+export const uncovered = (deps: Dependencies, chainId: number): boolean => !!deps.simulator?.covers && !deps.simulator.covers(chainId);
+/** What a simulation that wasn't run for that is called (a transaction's `simulation.error`). */
+export const noNodeFor = (chainId: number): string => `no node is configured for ${chainName(chainId)}`;
+/** ...and what a preview says of it, after saying that nothing was simulated. */
+export const noNodeNote = (chainId: number): string => ` This previewer has no node for ${chainName(chainId)}, and simulates nothing on it.`;
+
+/**
+ * Said of an operation or a Safe transaction that had a simulator to run it and wasn't run: what its calls' code
+ * would do was not checked, at caution, as a transaction that wasn't simulated says (src/evm/transaction.ts). Each
+ * of them was shown from its decoded calls with nothing said, whatever kept the simulation from running.
+ *
+ * `failed`: a run of it was asked for and failed. Without one, a simulator that doesn't say what it covers
+ * (Simulator.covers) had nothing to say of it, which is the decoded request alone, as it is for a transaction.
+ */
+export function unsimulated(b: PreviewBuilder, deps: Dependencies, chainId: number, what: string, failed: boolean): void {
+  if (!failed && !deps.simulator?.covers) return;
+  b.warn('caution', 'simulation_unavailable', `The ${what} could not be simulated, so balance changes are based on its decoded calls only: what the code they run would do was not checked.${uncovered(deps, chainId) ? noNodeNote(chainId) : ''}`);
 }

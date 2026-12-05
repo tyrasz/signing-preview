@@ -4,7 +4,7 @@ import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext
 import { blockText, namedBlock, pinLatest, type BlockAt, type Pinned } from '../block.ts';
 import { batchRefusal, OVER_THE_CAP_LOCALLY, withoutRefused } from '../simulation.ts';
 import { compareWithReceipt, noTrace, sameRun, tracePreviews, type TraceEnv } from './trace.ts';
-import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './effects.ts';
+import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, noNodeFor, noNodeNote, pricedNote, roomFor, uncovered } from './effects.ts';
 import { type Adapter, type AuthorizationRequest, type Decoded, type Tx } from './common.ts';
 import { delegatedAbis, delegationEffects, ownDelegateAfter, SUPPORTS_7702 } from './eip7702.ts';
 import { expectedGasPrice, transactionChecks } from './tx-checks.ts';
@@ -246,6 +246,10 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
   // account run the delegate's code. Only on chains that apply EIP-7702.
   // A batch's call, simulated with the batch on the block its context names: the same block, read once.
   if (outcome && 'result' in outcome && !replay && context.block !== undefined) named = await namedBlock(context, deps.rpc, tx.chainId)?.catch(() => undefined);
+  // A simulator that says it has no node for the chain simulates nothing on it, and the preview says so (a null
+  // from one that doesn't say is the decoded request alone, as it was; so is a batch's call with no result of its
+  // own, on a chain there is a node for).
+  if (uncovered(deps, tx.chainId) && (!outcome || ('result' in outcome && !outcome.result))) outcome = { error: noNodeFor(tx.chainId) };
   if (!outcome && delegation && deps.simulator && !SUPPORTS_7702.has(tx.chainId)) outcome = { skipped: "This chain doesn't apply EIP-7702 authorizations, so the transaction was not simulated." };
   if (!outcome && deps.simulator) {
     try {
@@ -374,20 +378,21 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
       outcome = { error: error instanceof Error ? error.message : String(error) };
     }
   }
+  // A call that runs code (calldata, or a contract's creation) and wasn't run is unchecked, and says so at caution:
+  // whoever wrote the code can also see to it that it isn't run here (a contract that outlasts the simulation's
+  // time), and "could not be simulated" at info read as nothing to see. A plain send runs no code of the sender's
+  // choosing, and what it moves is its value.
+  const runsCode = !tx.to || (tx.data !== undefined && tx.data !== '0x');
   if (outcome && 'skipped' in outcome) {
     simulation = { status: 'unavailable', source: 'simulator', error: outcome.skipped };
-    b.warn('info', 'simulation_skipped', outcome.skipped);
+    b.warn(runsCode ? 'caution' : 'info', 'simulation_skipped', outcome.skipped);
   } else if (outcome && 'error' in outcome) {
     simulation = { status: 'unavailable', source: 'simulator', error: outcome.error };
     // (With why, where it is the node's doing and passes: a public RPC limiting requests, or not answering.)
-    const why = /\b429\b|rate limit|too many requests/i.test(outcome.error) ? " The chain's node is limiting requests (a public RPC's limits): try again in a moment, or use an RPC of your own."
+    const why = outcome.error === noNodeFor(tx.chainId) ? noNodeNote(tx.chainId)
+      : /\b429\b|rate limit|too many requests/i.test(outcome.error) ? " The chain's node is limiting requests (a public RPC's limits): try again in a moment, or use an RPC of your own."
       : /the preview's time \(/.test(outcome.error) ? ` The simulation hadn't finished when ${outcome.error.replace(/ before this finished$/, '')}.`
       : /timed? ?out|timeout|aborted|fetch failed|ECONN|ENOTFOUND|socket/i.test(outcome.error) ? " The chain's node didn't answer: try again in a moment." : '';
-    // A call that runs code (calldata, or a contract's creation) and wasn't run is unchecked, and says so at caution:
-    // whoever wrote the code can also see to it that it isn't run here (a contract that outlasts the simulation's
-    // time), and "could not be simulated" at info read as nothing to see. A plain send runs no code of the sender's
-    // choosing, and what it moves is its value.
-    const runsCode = !tx.to || (tx.data !== undefined && tx.data !== '0x');
     b.warn(runsCode ? 'caution' : 'info', 'simulation_unavailable', `The transaction could not be simulated, so balance changes are based on the decoded request only${runsCode ? ': what the code it runs would do was not checked' : ''}.${why}`);
   } else if (outcome?.result) {
     // A null result means this simulator does not cover the call: show the decoded request only.

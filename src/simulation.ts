@@ -564,6 +564,9 @@ export class RpcSimulator implements Simulator {
     return ran;
   }
 
+  /** Whether there is a node for the chain (Simulator.covers): without one nothing on it is simulated. */
+  covers(chainId: number): boolean { return !!this.urls[chainId]; }
+
   private async simulateAt(reqs: SimulationRequest[], fitted?: SimulationRequest[], retried = false, shared = false): Promise<SimulationResult[] | null> {
     if (!reqs.length) return [];
     const chainId = reqs[0].chainId;
