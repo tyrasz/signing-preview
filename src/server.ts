@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { previewRequest } from './preview.ts';
-import { DEADLINE_GRACE_MS, PreviewTimeout, withDeadline } from './deadline.ts';
+import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
 import { ReplayError, replayTransaction } from './replay.ts';
 import { RequestError } from './evm/transaction.ts';
 import { EVM_RPCS, StaticTokenRegistry } from './chains.ts';
@@ -146,15 +146,29 @@ async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: De
   }
   if (!body || typeof body !== 'object' || !body.request) return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { request: { method, params }, context? }' } });
   const context = sanitizeContext(body.context);
+  const gone = hungUp(res);
   try {
-    const preview = await previewRequest(body.request as never, context, deps, { timeoutMs: context.block !== undefined ? limits.past : limits.latest });
+    const preview = await previewRequest(body.request as never, context, deps, { timeoutMs: context.block !== undefined ? limits.past : limits.latest, signal: gone.signal });
     note(res).preview = previewFacts(preview, { past: context.block !== undefined, trace: context.trace === true });
     return json(res, 200, preview);
   } catch (error) {
+    // (Nobody to answer: the work was given up on when the caller went, and what that threw is no fault.)
+    if (gone.signal.aborted) return;
     if (error instanceof RequestError || (error as { code?: string })?.code === 'INVALID_REQUEST') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: (error as Error).message } });
     if (error instanceof PreviewTimeout) return timedOut(res, error);
     throw error;
   }
+}
+/**
+ * A signal aborted when the request's caller goes away before it is answered. A preview goes no further then
+ * (previewRequest's `signal`): it was worked on to its time limit, 30 seconds of a chain's node and the local EVM
+ * for an answer with nowhere to go.
+ */
+function hungUp(res: ServerResponse): AbortController {
+  const gone = new AbortController();
+  if (res.destroyed && !res.writableFinished) gone.abort();
+  else res.once('close', () => { if (!res.writableFinished) gone.abort(); });
+  return gone;
 }
 /** `504`: the request was not previewed, which is not a preview of it. A caller shows it as unchecked. */
 const timedOut = (res: ServerResponse, error: PreviewTimeout, replay = false) => json(res, 504, { error: { code: 'TIMEOUT', message: replay ? `No replay: ${error.message.replace("the preview's time", 'its time')}.` : `No preview: ${error.message}. The request was not checked.` } });
@@ -168,12 +182,17 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
     return json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
   }
   if (!body || typeof body !== 'object') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { chainId, hash, trace? }' } });
+  const gone = hungUp(res);
   try {
     // (A replay reads a block and runs what was mined before the transaction: held to its time as a whole. What it
     // was waiting on is given up on then, and the local EVM's runs stop.)
     const timed = limit > 0 && Number.isFinite(limit);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const work = replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, timed ? withDeadline(deps, limit) : deps);
+    // (And given up on when its caller goes, as a preview is.)
+    const held = deadline(deps, timed ? limit : Infinity);
+    gone.signal.addEventListener('abort', () => held.cancel(), { once: true });
+    if (gone.signal.aborted) held.cancel();
+    const work = replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, held.deps);
     const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(limit)), limit + DEADLINE_GRACE_MS); });
     try {
       const replayed = await Promise.race([work, up]);
@@ -181,6 +200,7 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
       return json(res, 200, replayed);
     } finally { clearTimeout(timer); work.catch(() => { /* given up on, or thrown above */ }); }
   } catch (error) {
+    if (gone.signal.aborted) return;
     if (error instanceof ReplayError) return json(res, REPLAY_STATUS[error.code], { error: { code: error.code, message: error.message } });
     if (error instanceof PreviewTimeout) return timedOut(res, error, true);
     throw error;

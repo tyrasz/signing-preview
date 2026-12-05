@@ -7,7 +7,7 @@ import { expectedGasPrice } from './evm/tx-checks.ts';
 import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './block.ts';
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
 import { addUsdValues } from './prices.ts';
-import { DEADLINE_GRACE_MS, PreviewTimeout, withDeadline } from './deadline.ts';
+import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
 import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
@@ -58,14 +58,27 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
  * With `options.timeoutMs`, within that time: when it is up, what the preview was waiting on is given up on
  * (withDeadline, src/deadline.ts) and the preview says what it has, a simulation among what it couldn't do. One
  * that still isn't ready DEADLINE_GRACE_MS later is not given: PreviewTimeout.
+ *
+ * With `options.signal`, until it is aborted: the preview is given up on then (its promise rejects with the signal's
+ * reason), what it was waiting on is too, nothing more is asked, and a run in the local EVM stops. For a caller
+ * that no longer wants the answer: a dialog closed, a connection gone.
  */
-export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number } = {}): Promise<Preview> {
-  const ms = options.timeoutMs;
-  if (ms === undefined || !(ms > 0) || !Number.isFinite(ms)) return previewInTime(request, context, deps);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const work = previewInTime(request, context, withDeadline(deps, ms));
-  const up = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new PreviewTimeout(ms)), ms + DEADLINE_GRACE_MS); });
-  try { return await Promise.race([work, up]); } finally { clearTimeout(timer); work.catch(() => { /* given up on, or already thrown above */ }); }
+export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Preview> {
+  const ms = options.timeoutMs, signal = options.signal;
+  const timed = ms !== undefined && ms > 0 && Number.isFinite(ms);
+  if (!timed && !signal) return previewInTime(request, context, deps);
+  const abandoned = () => signal!.reason ?? new Error('The preview was given up on');
+  if (signal?.aborted) throw abandoned();
+  const held = deadline(deps, timed ? ms : Infinity);
+  let timer: ReturnType<typeof setTimeout> | undefined, onAbort: (() => void) | undefined;
+  const work = previewInTime(request, context, held.deps);
+  const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(ms)), ms + DEADLINE_GRACE_MS); });
+  const gone = new Promise<never>((_, reject) => { if (signal) signal.addEventListener('abort', onAbort = () => { held.cancel(); reject(abandoned()); }, { once: true }); });
+  try { return await Promise.race([work, up, gone]); } finally {
+    clearTimeout(timer);
+    if (onAbort) signal!.removeEventListener('abort', onAbort);
+    work.catch(() => { /* given up on, or already thrown above */ });
+  }
 }
 
 async function previewInTime(request: SigningRequest, context: PreviewContext, deps: Dependencies): Promise<Preview> {

@@ -212,3 +212,108 @@ test('The server answers within its time: a preview with what it has, a replay w
     assert.equal((await fetch(`${url}/v1/health`)).status, 200);
   } finally { server.close(); }
 });
+
+test('A preview nobody waits for any more is given up on: what it was waiting on, what it would ask next, and the local EVM\'s run', async () => {
+  const asked: SimulationRequest[] = [];
+  let calls = 0, lookups = 0;
+  const counting = { simulate: (r: SimulationRequest) => { asked.push(r); calls++; return never(); }, simulateBatch: (rs: SimulationRequest[]) => { asked.push(...rs); calls++; return never(); }, trace: (rs: SimulationRequest[]) => { asked.push(...rs); calls++; return never(); } };
+  const deps: Dependencies = { tokens: new StaticTokenRegistry(), simulator: counting, abis: { resolve: async () => { lookups++; return null; } } };
+  // No time limit, and a caller that goes away after 80 ms: the preview ends then, with the signal's reason.
+  const gone = new AbortController();
+  setTimeout(() => gone.abort(), 80);
+  const r = await timed(() => previewRequest(requests.batch as never, { now: NOW }, deps, { signal: gone.signal }));
+  assert.ok(r.out instanceof Error && r.out.name === 'AbortError', String(r.out));
+  assert.ok(r.ms >= 70 && r.ms < 400, `given up on after ${r.ms} ms`);
+  const made = calls, looked = lookups;
+  assert.ok(made >= 1);
+  // What it was asked carried the signal (and no time, there being none), and nothing is asked afterwards.
+  for (const q of asked) assert.ok(q.signal?.aborted === true && q.until === undefined, JSON.stringify({ aborted: q.signal?.aborted, until: q.until }));
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.deepEqual([calls, lookups], [made, looked]);
+
+  // Its own reason, where it gives one. Already gone: nothing is asked at all.
+  const reason = new Error('the dialog was closed');
+  const closed = new AbortController();
+  closed.abort(reason);
+  const none = await timed(() => previewRequest(requests.batch as never, { now: NOW }, deps, { signal: closed.signal, timeoutMs: 5_000 }));
+  assert.ok(none.out === reason && none.ms < 50, `${String(none.out)} after ${none.ms} ms`);
+  assert.equal(calls, made);
+
+  // A caller that stays: the preview is as it is without a signal, and the signal is left as it was found.
+  let listening = 0;
+  const staying = { aborted: false, reason: undefined, addEventListener: () => { listening++; }, removeEventListener: () => { listening--; } } as unknown as AbortSignal;
+  const answering: Dependencies = { tokens: new StaticTokenRegistry(), simulator: { simulate: async q => ({ ...ok, source: String(q.signal?.aborted) }) } };
+  const withSignal = await previewRequest(requests.transfer as never, { now: NOW }, answering, { signal: staying });
+  assert.equal(withSignal.simulation?.source, 'false');
+  assert.deepEqual({ ...withSignal, simulation: undefined }, { ...await previewRequest(requests.transfer as never, { now: NOW }, answering), simulation: undefined });
+  assert.equal(listening, 0);
+  // With a time limit too, whichever comes first: here the time (what it has), the caller still there.
+  const both = await previewRequest(requests.transfer as never, { now: NOW }, deps, { signal: new AbortController().signal, timeoutMs: 100 });
+  assert.equal(both.simulation?.status, 'unavailable');
+
+  // The local EVM, in a loop it has 20 seconds for: it stops where it next looks at the clock.
+  const chain = await testChain();
+  const USER = '0xa11ce00000000000000000000000000000000001', LOOP = '0x0000000000000000000000000000000000030000';
+  await chain.setBalance(USER, 10n ** 19n);
+  await chain.putCode(LOOP, '0x5b600056' as Hex);
+  const fork = new ForkSimulator({ 999: 'http://hyperevm.invalid' }, { fetchImpl: chain.fetchImpl });
+  const run = new AbortController();
+  setTimeout(() => run.abort(), 200);
+  const looped = await timed(() => fork.simulateBatch([{ chainId: 999, from: USER, to: LOOP, data: '0x', value: 0n, gas: 0xffff_ffff_ffffn, signal: run.signal }]));
+  assert.ok(looped.out instanceof Error && looped.out.name === 'ForkTimeout', String(looped.out));
+  assert.equal((looped.out as Error).message, 'the simulation was given up on: nobody was waiting for it any more');
+  assert.ok(looped.ms >= 190 && looped.ms < 1200, `stopped after ${looped.ms} ms`);
+  const unasked = await timed(() => fork.simulateBatch([{ chainId: 999, from: USER, to: LOOP, data: '0x', value: 0n, signal: run.signal }]));
+  assert.ok(unasked.out instanceof Error && unasked.out.name === 'ForkTimeout' && unasked.ms < 100, `${String(unasked.out)} after ${unasked.ms} ms`);
+});
+
+test('The server gives up on a preview or a replay whose caller has hung up', async () => {
+  const chain = await testChain();
+  const USER = '0xa11ce00000000000000000000000000000000001', LOOP = '0x0000000000000000000000000000000000030000';
+  await chain.setBalance(USER, 10n ** 19n);
+  await chain.putCode(LOOP, '0x5b600056' as Hex);
+  const fork = new ForkSimulator({ 999: 'http://hyperevm.invalid' }, { fetchImpl: chain.fetchImpl });
+  // When each simulation asked of the local EVM ended, and how.
+  const runs: { ended?: number; how?: string }[] = [];
+  const tracked = <T>(work: Promise<T>): Promise<T> => { const run: { ended?: number; how?: string } = {}; runs.push(run); const end = (how: string) => { run.ended = performance.now(); run.how = how; }; work.then(() => end('answered'), e => end(String((e as Error).message))); return work; };
+  let reads = 0, node = false;
+  const faults: unknown[] = [], records: { route: string; status: number; aborted?: boolean; code?: string }[] = [];
+  const deps: Dependencies = { tokens: new StaticTokenRegistry(), simulator: { simulate: q => tracked(fork.simulate(q)), simulateBatch: qs => tracked(fork.simulateBatch(qs)) }, rpc: { has: () => node, call: () => { reads++; return never(); } } };
+  const server = createPreviewServer({ deps, previewTimeoutMs: 20_000, replayTimeoutMs: 20_000, onError: e => faults.push(e), onRequest: e => records.push(e) });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = (path: string, body: unknown, signal: AbortSignal) => fetch(`${url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
+  try {
+    // A call into a loop: 20 seconds of the local EVM, and of the preview's time. The caller leaves after 300 ms.
+    const caller = new AbortController();
+    const left = performance.now() + 300;
+    setTimeout(() => caller.abort(), 300);
+    await assert.rejects(post('/v1/preview', { request: { method: 'eth_sendTransaction', params: [{ from: USER, to: LOOP, data: '0x12345678', gas: '0xffffffffffff', chainId: '0x3e7' }] }, context: { now: NOW } }, caller.signal));
+    for (let i = 0; i < 300 && !(runs.length && runs.every(run => run.ended !== undefined) && records.length); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(runs.length >= 1 && runs.every(run => run.ended !== undefined), `runs: ${JSON.stringify(runs)}`);
+    assert.ok(runs.some(run => run.how === 'the simulation was given up on: nobody was waiting for it any more'), JSON.stringify(runs));
+    const after = Math.max(...runs.map(run => run.ended!)) - left;
+    assert.ok(after < 1_500, `the run went on ${after} ms after its caller left`);
+    // Nothing more was started for it, and the server is there for the next caller at once.
+    const started = runs.length;
+    const next = await timed(() => fetch(`${url}/v1/health`));
+    assert.ok(!(next.out instanceof Error) && next.ms < 500, `health after ${next.ms} ms`);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(runs.length, started);
+    assert.deepEqual(records.filter(e => e.route === 'preview').map(e => [e.status, e.aborted, e.code]), [[0, true, undefined]]);
+
+    // A replay, reading its transaction from a node that doesn't answer: its caller leaves, and no more is read.
+    node = true;
+    const second = new AbortController();
+    setTimeout(() => second.abort(), 150);
+    await assert.rejects(post('/v1/replay', { chainId: 999, hash: `0x${'ab'.repeat(32)}` }, second.signal));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const read = reads;
+    assert.ok(read >= 1);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(reads, read);
+    // Neither was the server's fault, and neither is said to be.
+    assert.deepEqual(faults, []);
+    assert.deepEqual(records.filter(e => e.route === 'replay').map(e => [e.status, e.aborted, e.code]), [[0, true, undefined]]);
+  } finally { server.close(); server.closeAllConnections(); }
+});

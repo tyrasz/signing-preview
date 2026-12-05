@@ -415,6 +415,11 @@ export interface SimulationRequest {
    * computes stops there (the local EVM's run); one that asks a node may ignore it.
    */
   until?: number;
+  /**
+   * Aborted when whoever asked for this simulation has gone (an AbortSignal, or anything with its `aborted`: a
+   * preview whose caller hung up, src/deadline.ts). As `until`, from that moment.
+   */
+  signal?: { readonly aborted: boolean };
   /** The transaction's gas limit, gas price and EIP-2930 access list, when the request sets them (contracts can read gasleft() and tx.gasprice). */
   gas?: bigint;
   /**

@@ -462,6 +462,8 @@ export class StylusReached extends ForkUnsupported {
 export class ForkTimeout extends Error {
   constructor(message: string) { super(message); this.name = 'ForkTimeout'; }
 }
+/** ...or whoever asked for it went away (SimulationRequest.signal). */
+const GIVEN_UP = 'the simulation was given up on: nobody was waiting for it any more';
 
 const GAS = 30_000_000n;
 /**
@@ -541,7 +543,7 @@ function watchRun(evm: EVM, source: StateSource, tooMuch: (what: string) => Erro
   const look = (gas: bigint): boolean => {
     ceil = gas; floor = gas - WATCH_GAS;
     const now = Date.now();
-    if (now > source.deadline) throw new ForkTimeout(`the simulation needed more than ${source.budgetMs} ms`);
+    if (now > source.deadline) throw new ForkTimeout(source.gone?.() ? GIVEN_UP : `the simulation needed more than ${source.budgetMs} ms`);
     return due = now - source.yielded >= YIELD_MS;
   };
   // (Opcodes this fork doesn't have share one entry, INVALID's, which has no gas function.)
@@ -847,14 +849,18 @@ class StateSource {
     }
     return out;
   }
-  private url: string; private block: string; private fetchImpl: typeof fetch; private batchSize: number; private concurrency: number; readonly deadline: number;
+  private url: string; private block: string; private fetchImpl: typeof fetch; private batchSize: number; private concurrency: number; private limit: number;
+  /** Whether whoever asked for the simulation has gone (SimulationRequest.signal). */
+  gone?: () => boolean;
+  /** When the simulation's time is up: at its limit, or at once when nobody waits for it any more. */
+  get deadline(): number { return this.gone?.() ? 0 : this.limit; }
   readonly chainId: number;
   /** When the runs over this state last let the event loop turn (watchRun). */
   yielded = Date.now();
   /** How long the simulation over this state was given, to its deadline. */
   readonly budgetMs: number;
   constructor(chainId: number, url: string, block: string, fetchImpl: typeof fetch, batchSize: number, concurrency: number, deadline: number, budgetMs = Math.max(0, Math.round(deadline - Date.now()))) {
-    this.chainId = chainId; this.url = url; this.block = block; this.fetchImpl = fetchImpl; this.batchSize = batchSize; this.concurrency = concurrency; this.deadline = deadline; this.budgetMs = budgetMs;
+    this.chainId = chainId; this.url = url; this.block = block; this.fetchImpl = fetchImpl; this.batchSize = batchSize; this.concurrency = concurrency; this.limit = deadline; this.budgetMs = budgetMs;
   }
 
   /** The header of block `tag` (with the same retries as state reads). */
@@ -2202,10 +2208,14 @@ export class ForkSimulator implements Simulator {
     const started = Date.now(), until = reqs.reduce((least, r) => Math.min(least, r.until ?? Infinity), Infinity);
     const deadline = Math.min(started + Math.max(this.opts.timeoutMs, options?.timeoutMs ?? 0), until);
     if (started >= until) throw new ForkTimeout('the simulation was asked for after its time was up');
+    // (Or has gone, SimulationRequest.signal: a caller that hung up. The run stops where it next looks at the clock.)
+    const signals = reqs.flatMap(r => (r.signal ? [r.signal] : []));
+    if (signals.some(g => g.aborted)) throw new ForkTimeout(GIVEN_UP);
     // The requests' own block (SimulationRequest.at), else this simulator's (a replay's), else the latest.
     const at = reqs[0].at;
     const tag = at?.block ?? this.opts.block?.(chainId) ?? 'latest';
     const source = new StateSource(chainId, url, tag, this.opts.fetchImpl, this.opts.batchSize, this.opts.concurrency, deadline, Math.round(deadline - started));
+    if (signals.length) source.gone = () => signals.some(g => g.aborted);
     source.historic = !!at?.required;
     source.coldRead = profile.storageGas?.coldRead ?? 2_100;
     source.metered = new Set(profile.revertsKeepGas ?? []);
@@ -2316,7 +2326,7 @@ export class ForkSimulator implements Simulator {
     // slot in it), found by running those reads alone (warmViews): each such round is a wait on the node, where as
     // part of the calls' rounds it is a run of every call too. (Not where the calls run after a block's earlier
     // transactions on the node, whose every read runs those again.)
-    const warmed = together || !tokens.size ? undefined : Promise.all([known, context]).then(([, b]) => { const r = rulesAt(b); return this.warmViews(reqs, source, r.common, b, r.profile, tokens, deadline); }).catch(() => { /* only reading ahead */ });
+    const warmed = together || !tokens.size ? undefined : Promise.all([known, context]).then(([, b]) => { const r = rulesAt(b); return this.warmViews(reqs, source, r.common, b, r.profile, tokens); }).catch(() => { /* only reading ahead */ });
     const [block, , rules] = await Promise.all([context, Promise.all([known, listed, warmed]), this.rulesOf(chainId, source)]);
     let common: ReturnType<typeof createCustomCommon>;
     ({ profile, common } = rulesAt(block));
@@ -2334,7 +2344,7 @@ export class ForkSimulator implements Simulator {
     const key = requestKey(reqs);
     this.seen.set(key, new Set());
     try {
-      const results = await this.rounds(reqs, auths, source, common, block, profile, tokens, approvals, chainId, started, deadline, key, options?.reportedFrom ?? 0);
+      const results = await this.rounds(reqs, auths, source, common, block, profile, tokens, approvals, chainId, started, key, options?.reportedFrom ?? 0);
       // Contracts the node runs itself that ran here from their references instead: said, with each result.
       return results.map(r => {
         const stale = r.standIns?.filter(a => source.staleNative.has(a)) ?? [];
@@ -2363,7 +2373,7 @@ export class ForkSimulator implements Simulator {
    * Sepolia replay behind three of its block's 2.5-million-gas transactions were USDC's (2026-11-15). Only finding
    * what to fetch: whatever these reads come to, the calls' own runs read again.
    */
-  private async warmViews(reqs: SimulationRequest[], source: StateSource, common: ReturnType<typeof createCustomCommon>, block: Awaited<ReturnType<ForkSimulator['blockContext']>>, profile: ChainProfile, tokens: Set<string>, deadline: number): Promise<void> {
+  private async warmViews(reqs: SimulationRequest[], source: StateSource, common: ReturnType<typeof createCustomCommon>, block: Awaited<ReturnType<ForkSimulator['blockContext']>>, profile: ChainProfile, tokens: Set<string>): Promise<void> {
     const owners = [...new Set(reqs.map(r => hexOf(r.account ?? r.from)))];
     const reads: [string, Uint8Array][] = [];
     for (const t of tokens) {
@@ -2375,7 +2385,7 @@ export class ForkSimulator implements Simulator {
     // has none of the chain's precompiles or hooks, so a view here can fail where the run's answers: a B20 token's,
     // whose marker code the run's EVM swaps for its reference, or one that asks ArbSys.)
     const memo: StateSource['spent'] = new Map();
-    for (let round = 0; round < 6 && Date.now() < deadline; round++) {
+    for (let round = 0; round < 6 && Date.now() < source.deadline; round++) {
       const misses = newMisses();
       const state = new LazyState(source, misses, { common });
       const evm = await createEVM({ common, stateManager: state, ...storagePricing(profile) });
@@ -2390,7 +2400,7 @@ export class ForkSimulator implements Simulator {
   }
 
   private async rounds(reqs: SimulationRequest[], auths: Authorization[][], source: StateSource, common: ReturnType<typeof createCustomCommon>, block: Awaited<ReturnType<ForkSimulator['blockContext']>>,
-    profile: ChainProfile, tokens: Set<string>, approvals: Map<string, SimulatedApproval>, chainId: number, started: number, deadline: number, key: string, reportedFrom = 0): Promise<SimulationResult[]> {
+    profile: ChainProfile, tokens: Set<string>, approvals: Map<string, SimulatedApproval>, chainId: number, started: number, key: string, reportedFrom = 0): Promise<SimulationResult[]> {
     let watched = 0, answer: Awaited<ReturnType<ForkSimulator['run']>> | undefined;
     // Where the last runs got to on fetched values alone (RunSnapshot): the next starts there, while the tokens and
     // approvals watched are the same.
@@ -2434,7 +2444,7 @@ export class ForkSimulator implements Simulator {
       // whose mint event adds the interest accrued before; Arbitrum One, 2026-11-12, after 24 rounds). Run again
       // with them watched, twice at most, and only within the time budget (past it, this answer stands).
       // (Not for what only a block's earlier transactions showed, run for their state: their results aren't wanted.)
-      if (run && !misses && grew && run.grewAt.some(i => i >= reportedFrom) && watched < 2 && Date.now() <= deadline) {
+      if (run && !misses && grew && run.grewAt.some(i => i >= reportedFrom) && watched < 2 && Date.now() <= source.deadline) {
         watched++;
         answer = run;
         for (const t of run.tokens) { tokens.add(t); this.seen.get(key)?.add(t); }
@@ -2449,7 +2459,7 @@ export class ForkSimulator implements Simulator {
         for (const t of run.tokens) { tokens.add(t); this.seen.get(key)?.add(t); }
         for (const a of run.approvals) approvals.set(approvalKey(a), a);
       }
-      if (Date.now() > deadline) throw new ForkTimeout(`the simulation needed more than ${source.budgetMs} ms`);
+      if (Date.now() > source.deadline) throw new ForkTimeout(source.gone?.() ? GIVEN_UP : `the simulation needed more than ${source.budgetMs} ms`);
       if (misses && missCount(misses)) await source.fetch(misses);
     }
   }

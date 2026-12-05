@@ -797,6 +797,13 @@ A preview is computed on one thread, the server's only one, so work a request ca
   - A preview still not done 1.5 seconds past its time is abandoned (none is known to be: this is for work that honours no deadline). The server then answers `504` with `TIMEOUT` ("No preview: … The request was not checked."), as it does for a replay that hasn't read its transaction and block in time: a replay has nothing to say without them.
   - What is given up on is not waited for, and not all of it stops: a request already sent to a node ends at that request's own limit. It holds a socket until then, not the thread.
   - `SIGNING_PREVIEW_TIMEOUT_MS` and `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` set the two (`previewTimeoutMs`, `replayTimeoutMs` of `createPreviewServer`). As a library, `previewRequest(request, context, deps, { timeoutMs })` has no limit unless given one, and `withDeadline(deps, ms)` is the same for dependencies used directly (`test/preview-deadline.test.ts`).
+- **A preview whose caller has gone is given up on.** The server worked on to the preview's time limit for a caller that had hung up: a wallet that closes its dialog, a page left, a connection dropped.
+  - A call into a contract that loops, its caller gone after 300 ms: the local EVM ran to its own limit, 20,027 ms, and a health check took 26 to 58 ms throughout. It now stops 36 ms after the caller leaves, and a health check is 2 ms.
+  - When a response closes unanswered, what the preview is waiting on is given up on and nothing more is asked, as when its time is up, and a simulation request says so (`SimulationRequest.signal`), which stops the local EVM where it next looks at the clock. A replay is given up on the same way.
+  - As a library: `previewRequest(request, context, deps, { signal })` takes an `AbortSignal`, with or without `timeoutMs`. When it is aborted the promise rejects with the signal's reason. `deadline(deps, ms)` gives the dependencies and a `cancel()` for those used directly.
+  - It is not a fault and isn't recorded as one: the request's record has `aborted` and status 0 ([Logs and counts](#logs-and-counts)).
+  - What doesn't stop: a request already sent to a node ends at its own limit, and one of the previewer's own pauses (1.5 to 2 seconds before it asks a failing node again) runs out before what follows it is refused.
+  - This is for callers that leave, not against ones that mean harm: a connection held open costs its holder nothing, and gets the preview's whole time.
 
 ## Mock and live data
 
@@ -844,7 +851,7 @@ The server had neither: a `500`, a timeout or a chain whose node had stopped ans
 ```
 
 - `id` is the answer's `x-request-id` header. `route` is one of the server's own (`preview`, `replay`, `health`, `openapi`, `metrics`, `samples`, `demo`, `preflight`), or `other`: the path as it was sent is not kept.
-- `code` is the error's code where the answer was one. `status` is 0, with `aborted: true`, when the caller went away before there was an answer; `durationMs` is then the time until it did.
+- `code` is the error's code where the answer was one. `status` is 0, with `aborted: true`, when the caller went away before there was an answer; `durationMs` is then the time until it did, and the preview is given up on there ([above](#what-one-request-can-make-the-previewer-do)).
 - `preview` says what a preview was, in the previewer's words: the method where it is one that is previewed (`other` otherwise), a supported chain's ID (`other` for any other number, `hypercore` for Hyperliquid's own), the decoder's name, how the simulation went, the warnings' codes, `past` for one on a past block, `trace` where a trace was asked for, `calls` for how many calls a batch had.
 - A `500` has `error`: the error's kind and the places in this package's code it was thrown from (`{"name":"TypeError","at":["previewOf (src/preview.ts:157:3)", …]}`). Its message is not there, since a message can quote the request it was thrown over. `onError` is handed the error itself, and `SIGNING_PREVIEW_LOG_ERRORS=1` writes it to stderr, for whoever accepts that.
 
@@ -873,7 +880,6 @@ What was checked (2026-12-05, `test/request-log.test.ts`):
 
 What this doesn't do:
 - No counts of the chains' nodes or the lookup services themselves: a failing node shows as `unavailable` simulations and longer previews, not as its own error rate.
-- A preview goes on to its time limit after its caller has gone: the record says the caller left, and the work is not stopped.
 - The server has no access control and no rate limit of its own. It is made to sit behind what has them.
 - The counts are of this process, since it started: several processes are several sets of counts, for whatever scrapes them to add.
 
