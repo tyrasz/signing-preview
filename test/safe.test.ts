@@ -1142,6 +1142,33 @@ test("A Safe transaction that takes tokens out of the signer's own account says 
   assert.deepEqual(other.assetChanges.map(c => [c.account, c.asset]), [[SAFE, DEBT]]);
 });
 
+test("A Safe transaction's NFTs are among its balance changes: an ERC-1155 by ID, and one that leaves the signer's own account", async () => {
+  // On Polygon (the scheduled run of 2026-12-05) 32 Safe transactions split, merged or redeemed a prediction market's
+  // outcome tokens (a merge: ERC-1155s burned from the Safe, the collateral paid to it). Their previews showed the
+  // collateral and no outcome token: a Safe's changes were read from its fungible transfers alone.
+  const alice = ALICE.toLowerCase(), CTF = '0x4d97dcd97ec945f40cf65f87097ace5ea0476045', APES = '0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d';
+  const YES = 3068596148164892196218462640415947279322047310744536969603230434357768825618n, NO = 52906948134885246555163563996707654554694465947601917848300277294656466094205n;
+  const burn = (tokenId: bigint) => ({ standard: 'erc1155' as const, collection: CTF, from: SAFE, to: ZERO, tokenId, amount: 67_000_000n });
+  const paid = { asset: USDC, from: CTF, to: SAFE, raw: 67_000_000n };
+  const rows = (p: Awaited<ReturnType<typeof sign>>) => p.assetChanges.map(c => [c.account, c.direction, c.asset, c.raw, c.standard, c.tokenId]);
+  const safes = [[SAFE, 'in', USDC, '67000000', 'erc20', undefined], [SAFE, 'out', CTF, '67000000', 'erc1155', YES.toString()], [SAFE, 'out', CTF, '67000000', 'erc1155', NO.toString()]];
+  // execTransaction itself, sent from the signer: the Safe's outcome tokens, and an NFT of the signer's own it takes.
+  const whole: Dependencies = { ...deps,
+    rpc: { has: () => true, call: async (_c: number, m: string, q: unknown[]) => m === 'eth_call' ? viewsOf([alice, OWNERS[1]])((q[0] as { data: string }).data) : '0x' },
+    simulator: { simulate: async () => null, simulateBatch: async rs => rs.map((r, i) => (i === 0
+      ? { status: 'success' as const, source: 'mock', balancesRead: true, returnData: enc([{ type: 'uint256' }], [1n]), transfers: [paid], nftTransfers: [burn(YES), burn(NO), { standard: 'erc721' as const, collection: APES, from: rs[0].from, to: CTF, tokenId: 42n, amount: 1n }] }
+      : { status: 'success' as const, source: 'mock', transfers: [], returnData: viewsOf([alice, OWNERS[1]])(r.data) })) } };
+  const p = await sign({ to: CTF, data: '0x9e7212ad' }, whole);
+  assert.match(p.decoding.notes.join(' '), /Simulated as the Safe runs it/);
+  assert.deepEqual(rows(p), [...safes, [alice, 'out', APES, '1', 'erc721', '42']]);
+  assert.deepEqual(p.assetChanges.slice(1).map(c => `${c.amount} ${c.symbol}`), ['67,000,000 NFT 0x4d97…6045 #306859…5618', '67,000,000 NFT 0x4d97…6045 #529069…4205', '1 NFT 0xbc4c…f13d #42']);
+  assert.match(p.warnings.find(w => w.code === 'safe_signer_pays')?.message ?? '', /also takes 1 NFT 0xbc4c…f13d #42 out of your own account/);
+  // The Safe's calls run one by one (a Safe that can't be read): the same.
+  const plain = await sign({ to: CTF, data: '0x9e7212ad' }, { ...deps, simulator: { simulate: async () => ({ status: 'success', source: 'mock', transfers: [paid], nftTransfers: [burn(YES), burn(NO)] }) } });
+  assert.match(plain.decoding.notes.join(' '), /Simulated as the Safe making the call/);
+  assert.deepEqual(rows(plain), safes);
+});
+
 test("A mined execTransaction replayed: the Safe's own run is where the transaction ran, and the local EVM's where the node's isn't what the receipt says", async () => {
   // Run on the latest state, a replayed Safe transaction was said to be expected to fail (GS026: the Safe's nonce
   // has moved on, so its signatures are of another hash) beside a replay that matched its receipt (Ethereum,

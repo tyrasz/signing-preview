@@ -5,7 +5,7 @@ import { type Hex } from 'viem';
 import { formatUnits, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { CHAINS, chainName } from '../chains.ts';
 import { callerOverrides, decodeTransaction, simulationNote, warnOverridden } from '../evm/transaction.ts';
-import { netChanges } from '../evm/effects.ts';
+import { netChanges, nftChanges } from '../evm/effects.ts';
 import { parseLogs } from '../simulation.ts';
 import type { AssetChange, SimulationRequest, SimulationResult } from '../types.ts';
 import { big, domainChainId, str, typedDataDigest, type TypedAdapter, type TypedDecoded, type TypedEnv } from './common.ts';
@@ -327,7 +327,8 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
       : `The operation's calls have almost no gas to spare. In the chain's node's simulation they fail${run.tight.failed === 'no reason given' ? ', with no revert reason, as running out of gas does' : ` (${run.tight.failed})`}: it charges about 200 gas more than the chain will for each signature of someone else's the calls check (a signed quote, a permit). What is shown is the local EVM's run, which charges for them what the chain does, and there the calls go through. If they cost a little more by the time the operation is included, they fail, and ${pm ? 'the paymaster' : 'the account'} still pays for the gas.`);
   }
   const basis = sim.basis === 'fork' || sim.balancesRead ? 'simulated_state' as const : 'simulated_events' as const;
-  const changes = await netChanges(sim.transfers, { chainId, from: sender }, env.deps, b, basis);
+  // (The account's NFTs with its tokens: an operation's were left out, as a Safe transaction's were. See safeOutcome.)
+  const changes = [...await netChanges(sim.transfers, { chainId, from: sender }, env.deps, b, basis), ...await nftChanges(sim.nftTransfers ?? [], { chainId, from: sender }, env.deps, b, basis)];
   // Where the stand-in's refusal doesn't show the signer can't sign (not all of the account's sessions were read),
   // it isn't said to be the account refusing theirs.
   const refusal = run.unsure
@@ -423,8 +424,9 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
   const alsoFor = async (sim: SimulationResult) => {
     const accounts = [...new Set((u.alsoFor ?? []).map(a => a.toLowerCase()))].filter(a => !sameAddress(a, sender));
     if (!accounts.length) return;
-    const moved = sim.logs ? parseLogs(sim.logs).transfers : sim.transfers.filter(t => t.asset !== 'native');
-    try { others = (await Promise.all(accounts.map(a => netChanges(moved, { chainId: chainId!, from: a }, env.deps, b, 'simulated_events')))).flat(); } catch { others = []; }
+    const parsed = sim.logs ? parseLogs(sim.logs) : null;
+    const moved = parsed ? parsed.transfers : sim.transfers.filter(t => t.asset !== 'native'), nfts = parsed ? parsed.nftTransfers : sim.nftTransfers ?? [];
+    try { others = (await Promise.all(accounts.map(async a => [...await netChanges(moved, { chainId: chainId!, from: a }, env.deps, b, 'simulated_events'), ...await nftChanges(nfts, { chainId: chainId!, from: a }, env.deps, b, 'simulated_events')]))).flat(); } catch { others = []; }
   };
   let whole: AssetChange[] | null = null;
   // What ran, for operations after this one (DescribedOperation), and whether the account took the stand-in.
@@ -495,7 +497,7 @@ export async function describeOperation(u: Operation, env: TypedEnv, b = new Pre
       // The probe measures the sender of the call (here the EntryPoint), so its balance reads aren't the account's.
       else if (sim?.status === 'success' && !sim.limited && sim.basis !== 'state') {
         const basis = sim.basis === 'fork' || sim.balancesRead ? 'simulated_state' as const : 'simulated_events' as const;
-        const simulated = await netChanges(sim.transfers, { chainId, from: sender }, env.deps, b, basis);
+        const simulated = [...await netChanges(sim.transfers, { chainId, from: sender }, env.deps, b, basis), ...await nftChanges(sim.nftTransfers ?? [], { chainId, from: sender }, env.deps, b, basis)];
         if (simulated.length || !assetChanges.length) assetChanges = simulated;
         await alsoFor(sim);
         b.note(calls ? `The operation's calls were simulated ${how}. Its signature check, gas payment and any paymaster charge aren't part of the simulation. ${simulationNote(sim)}`

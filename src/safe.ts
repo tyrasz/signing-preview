@@ -8,7 +8,7 @@ import { decodeFunctionData, parseAbi, type Hex } from 'viem';
 import { formatUnits, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { CHAINS } from './chains.ts';
 import { callerOverrides, decodeTransaction, simulationNote, warnOverridden } from './evm/transaction.ts';
-import { netChanges } from './evm/effects.ts';
+import { netChanges, nftChanges } from './evm/effects.ts';
 import type { AdapterEnv, Decoded } from './evm/common.ts';
 import type { AssetChange, SimulationRequest, SimulationResult, Warning } from './types.ts';
 import { configChanges, SAFE_SINGLETONS, simulateSafeExecution, type SafeConfig } from './safe-sim.ts';
@@ -374,7 +374,7 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
       if (results && results.every(r => r?.status === 'success')) {
         inOrder = results.flatMap(r => r!.logs ?? []);
         const basis = results.every(r => r!.basis === 'state' || r!.basis === 'fork' || r!.balancesRead) ? 'simulated_state' as const : 'simulated_events' as const;
-        assetChanges = await netChanges(results.flatMap(r => r!.transfers), { chainId, from: safe }, env.deps, b, basis);
+        assetChanges = [...await netChanges(results.flatMap(r => r!.transfers), { chainId, from: safe }, env.deps, b, basis), ...await nftChanges(results.flatMap(r => r!.nftTransfers ?? []), { chainId, from: safe }, env.deps, b, basis)];
         b.note(`Simulated as the Safe making the call${calls.length > 1 ? 's in order' : ''}. ${simulationNote(results[0]!)}`);
       } else if (results?.some(r => r?.status === 'reverted')) {
         const k = results.findIndex(r => r?.status === 'reverted');
@@ -415,7 +415,11 @@ export async function safeOutcome(sim: SimulationResult, safe: string, chainId: 
   // The probe measures the call's sender, which isn't the Safe here: its balance reads don't apply.
   if (sim.limited || sim.basis === 'state') return null;
   const basis = sim.basis === 'fork' || sim.balancesRead ? 'simulated_state' as const : 'simulated_events' as const;
-  return { assetChanges: await netChanges(sim.transfers, { chainId, from: safe }, env.deps, b, basis), note: whole ? how : `${how} ${simulationNote(sim)}`, succeeded: true, ...(sim.logs && { logs: sim.logs }) };
+  // The Safe's NFTs with its tokens (an ERC-721 by its ID, an ERC-1155 by ID and amount). They were left out: 32 Safe
+  // transactions on Polygon (the scheduled run of 2026-12-05) split, merged or redeemed a prediction market's outcome
+  // tokens, ERC-1155s, and their previews showed the collateral moving and no outcome token.
+  const account = { chainId, from: safe };
+  return { assetChanges: [...await netChanges(sim.transfers, account, env.deps, b, basis), ...await nftChanges(sim.nftTransfers ?? [], account, env.deps, b, basis)], note: whole ? how : `${how} ${simulationNote(sim)}`, succeeded: true, ...(sim.logs && { logs: sim.logs }) };
 }
 
 /** Warns of what a simulated transaction changes in the Safe's configuration, unless a static warning already says it. */
@@ -490,7 +494,7 @@ export function viaExecTransaction(t: SafeTx, chainId: number, env: AdapterEnv, 
     // balances says so.
     const signer = !opts.request && opts.executor && run.requests?.[0]?.from.toLowerCase() === opts.executor.toLowerCase() ? opts.executor.toLowerCase() : undefined;
     if (outcome && 'assetChanges' in outcome && signer && signer !== t.safe.toLowerCase() && run.result.balancesRead) {
-      const own = (await netChanges(run.result.transfers.filter(x => x.asset !== 'native'), { chainId, from: signer }, env.deps, b, 'simulated_state')).filter(c => c.direction === 'out');
+      const own = [...await netChanges(run.result.transfers.filter(x => x.asset !== 'native'), { chainId, from: signer }, env.deps, b, 'simulated_state'), ...await nftChanges(run.result.nftTransfers ?? [], { chainId, from: signer }, env.deps, b, 'simulated_events')].filter(c => c.direction === 'out');
       if (own.length) {
         b.warn('caution', 'safe_signer_pays', `Simulated as sent from your account, the transaction also takes ${own.map(c => `${c.amount} ${c.symbol}`).join(', ')} out of your own account (${shortAddress(signer)}), which isn't the Safe's: something it calls can spend your tokens (an allowance you gave), or charges whoever submits it.`);
         outcome.assetChanges.push(...own);

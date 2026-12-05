@@ -1689,3 +1689,14 @@ test('A stand-in made from a read the node failed in passing is made again; fail
   assert.deepEqual(await stubFor(context(reverting.deps)), [{ signature: wrapper(0n) }]);
   assert.equal(reverting.asked(), 1);
 });
+
+test("A whole operation's NFTs are among its balance changes: the account's own, by ID", async () => {
+  // (They were left out: an operation's changes, like a Safe transaction's, were read from fungible transfers alone.)
+  const nft = await chain.deploy('NFT');
+  await chain.exec(nft, call('mint', [account, 7n]));
+  const N = parseAbi(['function safeTransferFrom(address,address,uint256)']);
+  const sendNft = call('execute', [nft, 0n, encodeFunctionData({ abi: N, functionName: 'safeTransferFrom', args: [account as Hex, BOB, 7n] })]);
+  const p = await preview(operation({ callData: sendNft }));
+  assert.match(p.decoding.notes.join(' '), /The whole operation was simulated/);
+  assert.deepEqual(p.assetChanges.map(c => [c.account, c.direction, c.amount, c.standard, c.tokenId, c.asset]), [[account, 'out', '1', 'erc721', '7', nft]]);
+});

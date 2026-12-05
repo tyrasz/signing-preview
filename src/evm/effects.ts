@@ -1,6 +1,6 @@
 // What a simulated transaction does to the account: balance changes (fungible and NFT) and the permissions it
 // leaves in place. Shared by single transactions and EIP-5792 batches.
-import { formatUnits, isUnlimited, PreviewBuilder, sameAddress, shortAddress, utcDate } from '../format.ts';
+import { formatUnits, groupThousands, isUnlimited, PreviewBuilder, sameAddress, shortAddress, utcDate } from '../format.ts';
 import { CHAINS } from '../chains.ts';
 import type { ApprovalChange, AssetChange, Dependencies, SimulatedApproval, SimulatedNftTransfer, SimulatedTransfer, SimulationResult, TokenInfo } from '../types.ts';
 import { tokenInfo, tokenSourceWarnings } from './common.ts';
@@ -72,7 +72,8 @@ export async function nftChanges(transfers: SimulatedNftTransfer[], account: Acc
     const c = await collectionLabel(deps, account.chainId, t.collection);
     if (c.named && delta > 0n) namedIncoming = true;
     const abs = delta < 0n ? -delta : delta;
-    out.push({ direction: delta < 0n ? 'out' : 'in', account: account.from, amount: abs.toString(), symbol: `${c.label} #${shortId(t.tokenId)}`, raw: abs.toString(),
+    // (An ERC-1155's amount with thousands separators, as a token's has: a prediction market's outcome tokens move by the million.)
+    out.push({ direction: delta < 0n ? 'out' : 'in', account: account.from, amount: groupThousands(abs.toString()), symbol: `${c.label} #${shortId(t.tokenId)}`, raw: abs.toString(),
       asset: t.collection.toLowerCase(), standard: t.standard, tokenId: t.tokenId.toString(), basis });
   }
   // Scam airdrops copy famous collection names, so a received NFT's name proves nothing.

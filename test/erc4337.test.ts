@@ -71,6 +71,15 @@ test('An EIP-7702 account’s UserOperation as SDKs sign it (the delegate in the
   assert.match(q.warnings.find(w => w.code === 'userop_delegation_differs')!.message, /your account has no delegation now/);
 });
 
+test("An operation's NFTs are among its balance changes, where its calls are simulated", async () => {
+  const ITEMS = '0x1155000000000000000000000000000000001155';
+  const moved = (from: string) => ({ status: 'success' as const, source: 'test', transfers: [{ asset: USDC, from: BOB, to: from, raw: 2_000_000n }],
+    nftTransfers: [{ standard: 'erc1155' as const, collection: ITEMS, from, to: BOB, tokenId: 7n, amount: 3n }, { standard: 'erc1155' as const, collection: ITEMS, from, to: BOB, tokenId: 8n, amount: 1n }, { standard: 'erc721' as const, collection: ITEMS, from: BOB, to: '0xca401000000000000000000000000000000000c3', tokenId: 9n, amount: 1n }] });
+  const sim: Simulator = { simulate: async r => moved(r.to!), simulateBatch: async rs => rs.map(r => moved(r.to!)) };
+  const p = await sign(userOp({ initCode: '0x' }), ALICE, { ...deps, simulator: sim });
+  assert.deepEqual(p.assetChanges.map(c => `${c.direction} ${c.amount} ${c.symbol} ${c.standard}${c.tokenId ? ` ${c.tokenId}` : ''}`), ['in 2 USDC erc20', 'out 3 NFT 0x1155…1155 #7 erc1155 7', 'out 1 NFT 0x1155…1155 #8 erc1155 8']);
+});
+
 test('UserOperation calls are simulated as the EntryPoint runs them: from the EntryPoint, after deploying a new account', async () => {
   const seen: { from: string; to: string | null }[][] = [];
   const ok: Simulator = {
