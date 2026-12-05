@@ -166,6 +166,40 @@ export const movedAlike = (run: readonly Log[], receipt: readonly Log[], token: 
 
 const APPROVAL = '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925';
 const APPROVAL_FOR_ALL = '0x17307eab39ab6107e8899845ad3d59bd9653f200f220920489ca2b5937696c31';
+
+/**
+ * The fee an operation paid in a token (its account's: it pays for the operation), for the rounding a gas-priced
+ * fee is allowed (scripts/accuracy-4337.ts). `own` is the operation's part of its receipt.
+ *
+ * What the paymaster took (`charged`): sent to it, or, followed by the paymaster's own event (its postOp's), to
+ * where it keeps its fees, a treasury (Pimlico's singleton paymaster: its charge to the treasury in its data, then
+ * UserOperationSponsored). Else the smallest transfer out. An operation on Ethereum sent 0.1 USDC into a swap and
+ * paid 0.39 USDC to the treasury: the swap, taken as the fee, left a quarter of the rounding allowed.
+ *
+ * A token that logs the allowance a `transferFrom` leaves (Polygon's USDT, as OpenZeppelin's tokens did before
+ * 5.0) puts its Approval between the transfer and the paymaster's event: passed over, where it is that token's, for
+ * the account and the paymaster. Unseen, the charge wasn't the paymaster's but the smallest transfer out, which is
+ * held to 1%: on Polygon (2026-12-05, 0xb97d1675…15cf) a ZeroDev passkey account whose verifier the preview said it
+ * didn't know paid Pimlico's paymaster 26,072 base units of USDT where the preview, 36.1% short in gas for that
+ * verifier, showed 16,667: 36.1% short, the allowance such a fee has, and reported as a difference in its tokens.
+ */
+export function feesIn(own: readonly Log[], sender: string, paymaster: string | null): { fees: Map<string, bigint>; charged: Set<string> } {
+  const fees = new Map<string, bigint>(), charged = new Set<string>();
+  const account = sender.toLowerCase(), by = paymaster?.toLowerCase();
+  own.forEach((l, i) => {
+    if (l.topics[0] !== TRANSFER || l.topics.length !== 3 || l.address.toLowerCase() === NATIVE_LOG_ADDRESS || topicAddress(l.topics[1]) !== account) return;
+    const to = topicAddress(l.topics[2]), token = l.address.toLowerCase(), v = BigInt(l.data);
+    // (A transfer of nothing is no fee: an operation on Arbitrum One sent 0 USDT and paid its paymaster 8,025 base
+    // units of it for gas, which the preview had at 8,039 with its gas 0.17% high. The 0 was taken for the fee, a
+    // fee of nothing has no rounding, and the run failed on 14 base units.)
+    if (v === 0n) return;
+    let next = own[i + 1];
+    if (by && next?.topics[0] === APPROVAL && next.topics.length === 3 && next.address.toLowerCase() === token && topicAddress(next.topics[1]) === account && topicAddress(next.topics[2]) === by) next = own[i + 2];
+    if (by && (to === by || next?.address.toLowerCase() === by)) { fees.set(token, charged.has(token) ? fees.get(token)! + v : v); charged.add(token); }
+    else if (!charged.has(token) && (!fees.has(token) || v < fees.get(token)!)) fees.set(token, v);
+  });
+  return { fees, charged };
+}
 /**
  * Which of a block's earlier transactions a replay runs before a bundle, where it runs no more than `max` of them
  * (scripts/accuracy-4337.ts): every one whose receipt logs an event the bundle's own receipt logs, from the same

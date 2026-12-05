@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, feesIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -361,4 +361,51 @@ test('A preview that differs from its receipt as the mined transaction does, run
   assert.deepEqual(lines.slice(2), [`    ${H2}: tokens`, `    ${H3}: outcome and native`]);
   assert.equal(tally(['a read failed', 'no simulation', 'a read failed']), '2 "a read failed", 1 "no simulation"');
   assert.equal(tally([]), '');
+});
+
+test("A paymaster's fee is its charge where the token logs the allowance left, between the transfer and the paymaster's event", () => {
+  // Polygon, 2026-12-05 (0xb97d1675…15cf, the operation's part of its receipt from its calls on): a ZeroDev passkey
+  // account sends 43,820,862 USDT base units through a router and pays Pimlico's singleton paymaster 26,072, sent to
+  // the paymaster's treasury. Polygon's USDT logs an Approval for what a transferFrom leaves of the allowance, so the
+  // paymaster's UserOperationSponsored isn't the event after the fee's transfer. The fee was then taken for the
+  // smallest transfer out, not the paymaster's charge, and held to 1% where the gas wasn't judged at all (the
+  // preview had said it didn't know the account's passkey verifier, and was 36.1% short in gas and in the fee).
+  const POL_USDT = '0xc2132d05d31c914a87c6611c10748aeb04b58e8f', PAYMASTER = '0x777777777777aec03fd955926dbf81597e66834c', TREASURY = '0xd8baa107006c93a030d1455a2ef43261b384f21c';
+  const SENDER = '0x1bfd082cbfd273af76f4a5d15d727a9c60c64168', ROUTER = '0x4cd00e387622c35bddb9b4c962c136462338bc31', EP = '0x0000000071727de22e5e9d8baf0edac6f37da032';
+  const APPROVAL = '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925';
+  const approval = (token: string, owner: string, spender: string, v: bigint): Log => ({ address: token, topics: [APPROVAL, word(owner), word(spender)], data: amount(v) });
+  // (The paymaster's and the router's events with their topics cut to four bytes: only who logged them is read.)
+  const sponsored: Log = { address: PAYMASTER, topics: [`0x7a270f29${'0'.repeat(56)}`, word(SENDER)], data: '0x' };
+  const userOperationEvent: Log = { address: EP, topics: ['0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f', word(SENDER), word(SENDER), word(PAYMASTER)], data: '0x' };
+  const mined = [
+    approval(POL_USDT, SENDER, PAYMASTER, 100_000_000n),
+    approval(POL_USDT, SENDER, ROUTER, (1n << 256n) - 1n),
+    transfer(POL_USDT, SENDER, ROUTER, 43_820_862n),
+    approval(POL_USDT, SENDER, ROUTER, (1n << 256n) - 1n - 43_820_862n),
+    { address: ROUTER, topics: [`0x49fed1d0${'0'.repeat(56)}`], data: '0x' },
+    transfer(POL_USDT, SENDER, TREASURY, 26_072n),
+    approval(POL_USDT, SENDER, PAYMASTER, 99_973_928n),
+    sponsored,
+    userOperationEvent,
+  ];
+  const fee = (logs: Log[], paymaster: string | null = PAYMASTER) => { const f = feesIn(logs, SENDER, paymaster); return [[...f.fees], [...f.charged]]; };
+  assert.deepEqual(fee(mined), [[[POL_USDT, 26_072n]], [POL_USDT]]);
+  // (What that allows: 1.3 times the gas's 36.102%, of the charge. The fee was 9,405 short.)
+  assert.ok(9_405n * 100n <= 26_072n * 48n && 9_405n * 100n > 26_072n);
+  // The same from a token that logs none (as most do), and sent to the paymaster itself.
+  assert.deepEqual(fee(mined.filter((_, i) => i !== 6)), [[[POL_USDT, 26_072n]], [POL_USDT]]);
+  assert.deepEqual(fee([transfer(POL_USDT, SENDER, ROUTER, 43_820_862n), transfer(POL_USDT, SENDER, PAYMASTER, 26_072n), userOperationEvent]), [[[POL_USDT, 26_072n]], [POL_USDT]]);
+  // Checksummed addresses, as a caller may have them.
+  assert.deepEqual(fee(mined, '0x777777777777AeC03fd955926DbF81597e66834C'), [[[POL_USDT, 26_072n]], [POL_USDT]]);
+  // Only that token's Approval for the account and the paymaster is passed over: another spender's, another
+  // token's or another owner's between the two leaves the transfer as any other, the smallest out.
+  for (const between of [approval(POL_USDT, SENDER, ROUTER, 1n), approval(USDT, SENDER, PAYMASTER, 1n), approval(POL_USDT, OTHER, PAYMASTER, 1n), transfer(POL_USDT, OTHER, TREASURY, 1n)]) {
+    assert.deepEqual(fee([...mined.slice(0, 6), between, sponsored, userOperationEvent]), [[[POL_USDT, 26_072n]], []]);
+  }
+  // No paymaster, or one that takes nothing in a token: the smallest transfer out, which is not a charge.
+  assert.deepEqual(fee(mined, null), [[[POL_USDT, 26_072n]], []]);
+  assert.deepEqual(fee(mined.slice(0, 5)), [[[POL_USDT, 43_820_862n]], []]);
+  // Two charges of a token add up (a prefund, then the rest), a transfer of nothing is no fee, and what another
+  // account sends isn't the operation's.
+  assert.deepEqual(fee([transfer(POL_USDT, SENDER, PAYMASTER, 20_000n), transfer(POL_USDT, SENDER, ROUTER, 5n), transfer(POL_USDT, SENDER, ROUTER, 0n), transfer(POL_USDT, OTHER, PAYMASTER, 7n), ...mined.slice(5)]), [[[POL_USDT, 46_072n]], [POL_USDT]]);
 });

@@ -61,7 +61,7 @@ import { SAFE_4337_MODULES } from '../src/typed-data/safe.ts';
 import { deployedFallbackHandler, safeSetupOf } from '../src/safe-sim.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
 import { chainName, EVM_RPCS, OP_STACK, rpcUrlFor } from '../src/chains.ts';
-import { compareTokens, firstDifference, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
+import { compareTokens, feesIn, firstDifference, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), VERSION = arg('entrypoint', '0.7'), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '100')), MAX = Number(arg('max', '30'));
@@ -895,7 +895,6 @@ async function replay(item: string): Promise<void> {
   const fallbackNote = p.decoding.notes.find(x => /validation reverts on a stand-in/.test(x));
   const nodeFailed = whole ? undefined : nodeFailure(p);
   const simCost = p.details.find(d => d.label === 'Gas cost (simulated)')?.raw;
-  const fees = new Map<string, bigint>();
   const paymaster = op.paymasterAndData.length >= 42 ? `0x${op.paymasterAndData.slice(2, 42)}`.toLowerCase() : null;
   // The operation's own part of the receipt: the bundle's validation (up to BeforeExecution), and what ran from the
   // previous operation's UserOperationEvent to its own. Another operation of the bundle can move this account's
@@ -905,22 +904,8 @@ async function replay(item: string): Promise<void> {
   const validated = r.logs.findIndex(l => isEp(l) && l.topics[0] === BEFORE_EXECUTION);
   const previous = r.logs.slice(0, ownEvent).map((l, i) => (isEp(l) && l.topics[0] === UOE ? i : -1)).filter(i => i >= 0).at(-1) ?? validated;
   const own = r.logs.filter((_, i) => i <= validated || (i > previous && i <= ownEvent));
-  // The fee in a token: what the paymaster took, sent to it or (followed by the paymaster's own event, its postOp's)
-  // to where it keeps its fees, a treasury (Pimlico's singleton paymaster: its charge to the treasury in its data,
-  // then UserOperationSponsored); else the smallest transfer out. An operation on Ethereum sent 0.1 USDC into a swap
-  // and paid 0.39 USDC to the treasury: the swap, taken as the fee, left a quarter of the rounding allowed. (The
-  // operation's account's: it pays for the operation.)
-  const charged = new Set<string>();
-  own.forEach((l, i) => {
-    if (l.topics[0] !== TRANSFER || l.topics.length !== 3 || l.address.toLowerCase() === NATIVE_LOG_ADDRESS || `0x${l.topics[1].slice(26)}` !== sender) return;
-    const to = `0x${l.topics[2].slice(26)}`, token = l.address.toLowerCase(), v = BigInt(l.data);
-    // (A transfer of nothing is no fee: an operation on Arbitrum One sent 0 USDT and paid its paymaster 8,025 base
-    // units of it for gas, which the preview had at 8,039 with its gas 0.17% high. The 0 was taken for the fee, a
-    // fee of nothing has no rounding, and the run failed on 14 base units.)
-    if (v === 0n) return;
-    if (paymaster && (to === paymaster || own[i + 1]?.address.toLowerCase() === paymaster)) { fees.set(token, charged.has(token) ? fees.get(token)! + v : v); charged.add(token); }
-    else if (!charged.has(token) && (!fees.has(token) || v < fees.get(token)!)) fees.set(token, v);
-  });
+  // The fee in a token: what the paymaster took, else the smallest transfer out (feesIn, scripts/userop-tokens.ts).
+  const { fees, charged } = feesIn(own, sender, paymaster);
   // What the preview shows moving, account by account (scripts/userop-tokens.ts), against what moved for each in the
   // receipt: compared as the operation's account's, a Safe's 14,783 USDT going out (its owner, the account, ran a
   // transaction on it) showed on Arbitrum One against the account's own movements, which were none.
