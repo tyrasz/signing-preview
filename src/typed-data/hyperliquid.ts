@@ -303,9 +303,12 @@ export const hyperliquidL1Adapter: TypedAdapter = async (data, env) => {
     b.warn('caution', 'l1_opaque', 'This signs a Hyperliquid trading action as a bare hash, so its contents cannot be shown. The Hyperliquid app normally signs these with a local agent key; if a site asks your main wallet for this, ask it to provide the action so it can be checked, or reject.');
     return opaque('Sign a Hyperliquid trading action (contents hidden)', 'You are asked to sign the hash of a Hyperliquid order, cancel or account action. The action itself was not provided, so it cannot be displayed.');
   }
-  const expected = l1ActionHash(pre.action, pre.nonce, pre.vaultAddress, pre.expiresAfter).toLowerCase();
+  // (An action that can't be hashed, its nonce no whole number or its contents nothing msgpack packs, is not the
+  // one being signed either: said as any other that doesn't match. It was the server's error.)
+  let expected: string | null;
+  try { expected = l1ActionHash(pre.action, pre.nonce, pre.vaultAddress, pre.expiresAfter).toLowerCase(); } catch { expected = null; }
   if (expected !== connectionId) {
-    b.detail('Hash of supplied action', expected);
+    if (expected) b.detail('Hash of supplied action', expected);
     b.warn('danger', 'l1_hash_mismatch', 'The action supplied with this request does not match the hash being signed. What you would sign is different from what the dApp shows.');
     return opaque('Hyperliquid action does not match the signature request', 'The supplied action could not be verified against the signed hash.');
   }

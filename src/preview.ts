@@ -1,7 +1,7 @@
 import { attentionOf, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Simulator, Warning } from './types.ts';
-import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning, inspectedWarning } from './evm/transaction.ts';
+import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, quantity, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning, inspectedWarning } from './evm/transaction.ts';
 import { expectedGasPrice } from './evm/tx-checks.ts';
 import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './block.ts';
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
@@ -11,7 +11,7 @@ import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
 import { simulatedCoreActions } from './evm/hyperliquid.ts';
-import { domainChainId, malformedTypes, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
+import { domainChainId, malformedTypes, mismatch, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
 import { hyperliquidL1Adapter, hyperliquidUserSignedAdapter } from './typed-data/hyperliquid.ts';
 import { genericTypedDataAdapter, permitAdapter } from './typed-data/permit.ts';
 import { eip3009Adapter } from './typed-data/eip3009.ts';
@@ -68,6 +68,17 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
 }
 
 async function previewInTime(request: SigningRequest, context: PreviewContext, deps: Dependencies): Promise<Preview> {
+  // The context's own account, chain, time and origin are an address, a chain ID, a number and text where they are
+  // given. (The server keeps of a request's context only what is. As a library, an account that was an object was
+  // a TypeError from wherever first read it.)
+  if (context === null || typeof context !== 'object' || Array.isArray(context)) throw new RequestError('context must be an object');
+  const given = (v: unknown) => v !== undefined && v !== null;
+  if (given(context.account) && !(typeof context.account === 'string' && ADDRESS.test(context.account))) throw new RequestError('context.account must be an address');
+  // (A whole number that is no chain's, -1, is left to what reads it: an operation's hash that can't be over it is a
+  // mismatch, a danger, which says more than a refusal would.)
+  if (given(context.chainId) && !(typeof context.chainId === 'number' && Number.isSafeInteger(context.chainId))) throw new RequestError('context.chainId must be a chain ID, a whole number');
+  if (given(context.now) && !(typeof context.now === 'number' && Number.isFinite(context.now))) throw new RequestError('context.now must be a time, a number');
+  if (given(context.origin) && typeof context.origin !== 'string') throw new RequestError('context.origin must be text');
   // A past block named for the simulation (PreviewContext.block) is read once, by whichever simulation needs it first.
   let ctx = context;
   // State the caller sets for the simulation: checked once, here.
@@ -154,6 +165,9 @@ async function previewOf(request: SigningRequest, context: PreviewContext, deps:
       return previewPermissionRequests(method, params, context, deps);
     case 'personal_sign':
     case 'eth_sign':
+      // A message and an account are each text (hex, or the message as it reads): anything else is not a request to
+      // sign one, and was the server's error where it couldn't be made text ({ "toString": 1 }).
+      if (!params.slice(0, 2).some(p => typeof p === 'string') || !params.slice(0, 2).every(p => p === undefined || p === null || typeof p === 'string')) throw new RequestError(`${method} takes a message and an address, each a string`);
       // A supertransaction's hash, with its operations (context.meeOperations); an operation's own hash (context.userOperation).
       return await previewSupertransaction(method, params, context, deps) ?? await previewSignedOperation(method, params, context, deps) ?? previewMessage(method, params, context);
   }
@@ -192,10 +206,20 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   if (superTx) return superTx;
   let result = null;
   for (const adapter of TYPED_DATA_ADAPTERS) {
-    result = await adapter(data, env);
+    try {
+      result = await adapter(data, env);
+    } catch (error) {
+      // An adapter reads the message as its types describe it. A message that isn't an instance of its types (a
+      // struct given as a list, a field left out: `mismatch`) can trip one, which is the message's doing, not a
+      // fault here: the next adapter that takes it shows it, the plain one at the last, and the digest's note says
+      // what is wrong with it. An adapter that fails on a message that is one stays a fault.
+      if (error instanceof RequestError || error instanceof PreviewTimeout || mismatch(data) === null) throw error;
+      result = null;
+    }
     if (result) break;
   }
-  const d = result!;
+  if (!result) throw new RequestError(`The typed data's message doesn't match its types: ${mismatch(data) ?? 'it could not be read'}`);
+  const d = result;
   if (env.signer && context.account && env.signer !== context.account.toLowerCase()) d.b.warn('danger', 'signer_mismatch', `The request asks ${env.signer} to sign, but the connected account is ${context.account}.`);
   const hashed = typedDataDigestOrWhy(data);
   if (hashed.digest) d.b.detail('EIP-712 digest', hashed.digest);
@@ -232,7 +256,8 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   if (!raw || typeof raw !== 'object' || !Array.isArray((raw as Record<string, unknown>).calls)) throw new RequestError('wallet_sendCalls needs { calls: [...] }');
   const batch = raw as { chainId?: string; from?: string; atomicRequired?: boolean; calls: unknown[]; capabilities?: { dataSuffix?: { value?: unknown; optional?: boolean } } };
   if (batch.calls.length === 0 || batch.calls.length > 32) throw new RequestError('wallet_sendCalls must contain 1 to 32 calls');
-  const chainId = batch.chainId !== undefined ? Number(BigInt(batch.chainId)) : context.chainId;
+  // (A chain ID is a number: one that isn't, an object or a word, was the server's error, not the request's.)
+  const chainId = batch.chainId !== undefined && batch.chainId !== null && (batch.chainId as unknown) !== '' ? Number(quantity(batch.chainId, 'wallet_sendCalls chainId')) : context.chainId;
   // The dataSuffix capability (as viem sends a client's data suffix, ERC-8021 attributions among them): bytes a wallet
   // that supports it appends to each call's data, which the calls are previewed and simulated with.
   const suffix = batch.capabilities?.dataSuffix?.value;

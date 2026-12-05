@@ -98,7 +98,7 @@ const HEX = /^0x([0-9a-fA-F]{2})*$/;
  * less), and one that is isn't read: a `value` of 250,000 digits came back as a preview with megabytes of digits
  * in it. Zeros before the number don't count.
  */
-function quantity(value: unknown, field: string): bigint {
+export function quantity(value: unknown, field: string): bigint {
   if (value === undefined || value === null || value === '') return 0n;
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   if (typeof value === 'string' && /^0x[0-9a-fA-F]+$/.test(value)) {

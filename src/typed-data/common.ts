@@ -126,7 +126,12 @@ export function mismatch(data: TypedData): string | null {
         const inner = check(of, value[i], `${at}[${i}]`);
         if (inner) return inner;
       }
+      return null;
     }
+    // A string is text. Hashing takes anything else that has a `length` for bytes and walks it: a field given as
+    // { "length": "0xabab…ab" }, 60 bytes of request, was ten seconds building half a gigabyte of text before
+    // failing, the thread held throughout.
+    if (type === 'string' && value !== null && typeof value === 'object') return `${at || 'the message'} is not text (its type is "string")`;
     return null;
   };
   try {
@@ -190,7 +195,11 @@ export function structHasher(types: Record<string, readonly TypedField[]>): (typ
   const encodeField = (type: string, value: unknown): [{ type: string }, unknown] => {
     if (own(type) !== undefined) return [{ type: 'bytes32' }, keccak256(encodeData(type, value as Record<string, unknown>))];
     if (type === 'bytes') return [{ type: 'bytes32' }, keccak256(value as Hex)];
-    if (type === 'string') return [{ type: 'bytes32' }, keccak256(toHex(value as string))];
+    if (type === 'string') {
+      // (An object is not text, and its `length` is not a number of bytes to walk: see `mismatch`.)
+      if (value !== null && typeof value === 'object') throw new TypeError('a string field was given an object');
+      return [{ type: 'bytes32' }, keccak256(toHex(value as string))];
+    }
     if (type.lastIndexOf(']') === type.length - 1) {
       const of = type.slice(0, type.lastIndexOf('['));
       const pairs = (value as unknown[]).map(item => encodeField(of, item));
