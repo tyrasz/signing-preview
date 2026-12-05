@@ -334,7 +334,7 @@ const EIP712_DOMAIN = parseAbi(['function eip712Domain() view returns (bytes1 fi
 const MEE_USER_OP = [{ name: 'userOpHash', type: 'bytes32' }, { name: 'lowerBoundTimestamp', type: 'uint256' }, { name: 'upperBoundTimestamp', type: 'uint256' }];
 
 type Row = Record<string, unknown>;
-/** Another sender for a mined bundle than its own: the address the previewer simulates a bundle from when it knows no bundler (src/erc4337-sim.ts). */
+/** Another sender for a mined bundle than its own: an address no bundler has. (The previewer makes one up for each operation where it knows no bundler: src/erc4337-sim.ts.) */
 const OTHER_BUNDLER = '0x0000000000000000000000000000000000004337';
 /** What a late run's bundle did when replayed, where that says the second isn't what moved its amounts. */
 const LATE_MATCHED = 'matched its receipt a second late';
@@ -1239,7 +1239,7 @@ async function replay(item: string): Promise<void> {
     // known when it is signed, so where the mined operation run as the preview's sender has the preview's amounts
     // (and its gas, within 1%: the signature isn't the same), and from its own bundler came out as mined, the
     // difference is the sender's: reported, not failed.
-    // (The simulation's own bundler, where no paymaster's is looked for, is the other sender already run.)
+    // (The simulation's own bundler, where no paymaster's is looked for, is an address made up for the operation.)
     const preview = ranAs && ranAs !== mined.from ? ranAs : undefined;
     const third = preview && preview !== OTHER_BUNDLER ? await fared(preview) : undefined, asPreview = preview ? ranFrom.get(preview) : undefined, asOwn = ranFrom.get(mined.from);
     // And with the state the preview set for its run in place, where transactions of the block run before the

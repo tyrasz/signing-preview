@@ -4,7 +4,7 @@ import { recoverAuthorizationAddress } from 'viem/utils';
 import { appliedSignature } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2 } from './chains.ts';
 import { knownError } from './errors.ts';
-import { nodeOverrides, priceFields, type StateChanges } from './block.ts';
+import { NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates, ProbeFailed, probeSimulate, ProbeUnsupported } from './simulation-probe.ts';
 import type { SimulatedApproval, SimulatedNftTransfer, SimulatedTransfer, SimulationRequest, SimulationResult, Simulator } from './types.ts';
 
@@ -53,6 +53,14 @@ export interface RpcSimulatorOptions {
   forkBudgetMs?: number;
   /** How long a trace may take in the fork simulator (default 15,000 ms): a preview that asked for one waits that long at most. */
   traceBudgetMs?: number;
+  /**
+   * On chains whose node simulates (eth_simulateV1): how long to wait, after the node's answer, for the fork
+   * simulator's run of calls that carry stand-ins (code put at ecrecover's address for a signature that doesn't
+   * exist yet, an EntryPoint's simulation code), which says whether code inspected them (default 4,000 ms; 0: not
+   * run). A node shows such code the stand-in; the fork simulator shows it what the chain has, and where code looked,
+   * its run is the one given. Not for replays (blocks asked for by number).
+   */
+  inspectBudgetMs?: number;
   /**
    * Replays (accuracy checks): simulate on top of `block` instead of 'latest', with these simulated-block fields,
    * and (eth_simulateV1) after `before`, calls run first in the same simulated block (the replayed block's earlier
@@ -294,6 +302,7 @@ export class RpcSimulator implements Simulator {
   private fork?: FallbackSimulator;
   private forkBudgetMs: number;
   private traceBudgetMs: number;
+  private inspectBudgetMs: number;
   private replay?: RpcSimulatorOptions['replay'];
   /** How many of a replayed block's earlier calls a run of this simulator's was given room for the calls' stand-ins (roomForStandIns). */
   roomGiven = 0;
@@ -319,6 +328,7 @@ export class RpcSimulator implements Simulator {
     this.fork = options.fork;
     this.forkBudgetMs = options.forkBudgetMs ?? 3500;
     this.traceBudgetMs = options.traceBudgetMs ?? 15_000;
+    this.inspectBudgetMs = options.inspectBudgetMs ?? 4000;
     this.replay = options.replay;
   }
 
@@ -380,17 +390,83 @@ export class RpcSimulator implements Simulator {
   private buildable(chainId: number, req: SimulationRequest): SimulationRequest {
     return this.noBlobCalls.has(chainId) && req.blobVersionedHashes?.length ? { ...req, blobVersionedHashes: undefined, maxFeePerBlobGas: undefined } : req;
   }
-  /** eth_simulateV1's blockOverrides: the replayed block's header, and a base fee the calls ask for (see SimulationRequest.baseFee). */
-  private blockOverrides(reqs: SimulationRequest[]): Record<string, string> | undefined {
-    const replayed = this.at(reqs[0].chainId, reqs).overrides;
+  /**
+   * eth_simulateV1's blockOverrides: the replayed block's header, and a base fee the calls ask for (see
+   * SimulationRequest.baseFee). A block simulated on the latest state, whose header is the node's making, is given
+   * what opcode 0x44 answers (liveRandomness).
+   */
+  private async blockOverrides(url: string, reqs: SimulationRequest[]): Promise<Record<string, string> | undefined> {
+    const replayed = this.at(reqs[0].chainId, reqs).overrides ?? await this.liveRandomness(url, reqs);
     const baseFee = reqs.find(r => r.baseFee !== undefined)?.baseFee;
     if (baseFee === undefined || replayed?.baseFeePerGas) return replayed;
     return { ...replayed, baseFeePerGas: `0x${baseFee.toString(16)}` };
+  }
+  /** The randomness a run's simulated block was given, for the run's later passes (the reads' block, the lean pass): by its first request. */
+  private randomness = new WeakMap<SimulationRequest, string>();
+  /** The latest block's difficulty, read once, on the chains whose opcode 0x44 answers it. */
+  private difficulty = new Map<number, Promise<string | undefined>>();
+  /**
+   * What opcode 0x44 (PREVRANDAO) answers in a block simulated on the latest state. A node left to make the header
+   * answers 0, which no mined block does on these chains: `block.prevrandao == 0` told a contract it was being
+   * simulated, on every node asked (Ethereum, Base, OP Mainnet, Sepolia, BNB Chain and Polygon, 2026-12-05), and one
+   * that pays out when simulated and takes when mined needs no more than that.
+   * - Where it is the beacon chain's randomness, the next block's can't be known, and any value will do that code
+   *   can't tell from one: 32 random bytes, new for each run (one a server kept, or made from the time, a page could
+   *   read out of a preview of its own contract and have that contract look for).
+   * - Where it is the block's difficulty (Polygon, BNB Chain), the latest block's, read once.
+   * Arbitrum's node answers 1 itself, as its blocks do. A chain not known here is left to its node.
+   */
+  private async liveRandomness(url: string, reqs: SimulationRequest[]): Promise<Record<string, string> | undefined> {
+    const chainId = reqs[0].chainId, rules = NEXT_BLOCK[chainId];
+    if (!rules || rules.randomness === 'one') return undefined;
+    if (rules.randomness === 'difficulty') {
+      if (!this.difficulty.has(chainId)) this.difficulty.set(chainId, this.post(url, 'eth_getBlockByNumber', ['latest', false]).then(r => { const d = (r.result as { difficulty?: string } | null)?.difficulty; return typeof d === 'string' && BigInt(d) > 0n ? d : undefined; }, () => undefined));
+      const difficulty = await this.difficulty.get(chainId);
+      if (difficulty === undefined) this.difficulty.delete(chainId);
+      return difficulty === undefined ? undefined : { difficulty };
+    }
+    let prevRandao = this.randomness.get(reqs[0]);
+    if (!prevRandao) this.randomness.set(reqs[0], prevRandao = `0x${[...globalThis.crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, '0')).join('')}`);
+    return { prevRandao };
   }
   async simulate(req: SimulationRequest): Promise<SimulationResult | null> {
     return (await this.simulateBatch([req]))?.[0] ?? null;
   }
   async simulateBatch(reqs: SimulationRequest[]): Promise<SimulationResult[] | null> {
+    const inspection = this.inspection(reqs);
+    const results = await this.simulateOn(reqs);
+    return inspection ? inspection(results) : results;
+  }
+  /**
+   * Calls that carry stand-ins (StateOverride.standIn; a precompile given code), on a chain whose node simulates:
+   * the local EVM runs them too, from now, and the node's results are given through what comes back. A node shows
+   * code that inspects a stand-in's address the stand-in: a contract that pays out where `address(1)` has code and
+   * takes the account's tokens where it has none previews as a gift. The local EVM shows it what the chain has
+   * there and says who looked (SimulationResult.inspected): where anything did, its run is the one given, being what
+   * the chain would do. Where nothing looked, the node's stands. Where the local run didn't finish in its time
+   * (inspectBudgetMs) or failed, the node's stands and says so (SimulationResult.uninspected).
+   * Not for a replay, or a block asked for by number: what ran there is known from its receipt.
+   */
+  private inspection(reqs: SimulationRequest[]): ((results: SimulationResult[] | null) => Promise<SimulationResult[] | null>) | undefined {
+    const chainId = reqs[0]?.chainId;
+    if (chainId === undefined || !this.inspectBudgetMs || !this.urls[chainId] || this.noSimulate.has(chainId) || !this.fork?.covers(chainId) || this.replay?.(chainId) || reqs[0].at?.required) return undefined;
+    if (!reqs.some(r => Object.values(r.stateOverrides ?? {}).some(o => (o.standIn && o.code !== undefined) || o.movePrecompileToAddress))) return undefined;
+    let failed: string | undefined;
+    const local = this.fork.simulateBatch(reqs).catch((e: unknown) => { failed = e instanceof Error ? e.message : String(e); return null; });
+    return async results => {
+      // (Only a node's run that went through has anything to check: one that fails is a danger as it is, and one
+      // the local EVM or the probe answered isn't the node's.)
+      if (!results || results.some(r => r.status !== 'success' || r.basis === 'fork' || r.basis === 'state' || r.limited)) return results;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ran = await Promise.race([local, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), this.inspectBudgetMs); })]);
+      clearTimeout(timer);
+      // (The local EVM's own source says the RPC has no eth_simulateV1, which isn't why here.)
+      if (ran && ran.length === results.length) return ran.some(r => r.inspected?.length) ? ran.map(r => ({ ...r, source: r.source.replace('(the RPC has no eth_simulateV1)', INSPECTED_LOCALLY) })) : results;
+      const why = ran === undefined ? `the local EVM's run of the calls hadn't finished after ${(this.inspectBudgetMs / 1000).toLocaleString('en-US')} seconds` : `the local EVM couldn't run the calls${failed ? ` (${failed.slice(0, 160)})` : ''}`;
+      return results.map(r => ({ ...r, uninspected: why }));
+    };
+  }
+  private async simulateOn(reqs: SimulationRequest[]): Promise<SimulationResult[] | null> {
     // A block the requests name (SimulationRequest.at) that the node can't serve (a public node that keeps seconds
     // of state, a backend a block behind): the simulation runs on the latest block instead, as it would unasked.
     // Naming a block is for a second run to match this one; it mustn't cost the first.
@@ -507,7 +583,7 @@ export class RpcSimulator implements Simulator {
     }
     const calls = await Promise.all(this.warmed(reqs).map(async req => ({ from: req.from, ...(req.to && { to: req.to }), data: req.data, value: '0x' + req.value.toString(16), ...await simulationFields(this.buildable(chainId, req)) })));
     const stateOverrides = await simulateV1Overrides(reqs, this.stateOf(reqs));
-    const blockOverrides = this.blockOverrides(reqs);
+    const blockOverrides = await this.blockOverrides(url, reqs);
     const before = await this.before(chainId, reqs, fitted);
     // A node that caps the calls of one simulation (Arbitrum One's public node: 30) answers more with HTTP 429,
     // every time: a batch of 32 calls there was "could not be simulated", after eight seconds of asking again.
@@ -833,7 +909,9 @@ export class RpcSimulator implements Simulator {
   private async ethCallFallback(url: string, chainId: number, reqs: SimulationRequest[]): Promise<SimulationResult[]> {
     if (reqs.length > 1) throw new BatchSimulationUnsupported(chainId);
     const req = reqs[0];
-    const body = await this.post(url, 'eth_call', [{ from: req.from, ...(req.to && { to: req.to }), data: req.data, value: '0x' + req.value.toString(16) }, this.at(chainId, reqs).tag, ...(req.stateOverrides ? [req.stateOverrides] : [])]);
+    // (The overrides as a node takes them: without what only this library reads of them.)
+    const overrides = req.stateOverrides && Object.fromEntries(Object.entries(req.stateOverrides).map(([a, { standIn: _, shownBalance: __, forwardingGas: ___, ...o }]) => [a, o]));
+    const body = await this.post(url, 'eth_call', [{ from: req.from, ...(req.to && { to: req.to }), data: req.data, value: '0x' + req.value.toString(16) }, this.at(chainId, reqs).tag, ...(overrides ? [overrides] : [])]);
     const source = `eth_call @ chain ${chainId} (the RPC has no eth_simulateV1)`;
     if (!body.error) return [{ status: 'success', source, transfers: [], limited: true }];
     // A revert comes back as an error carrying the revert data; anything else is a transport or node problem, except
@@ -901,7 +979,7 @@ export class RpcSimulator implements Simulator {
       balances.push(balanceReads());
     });
     const stateOverrides = await simulateV1Overrides(reqs, this.stateOf(reqs));
-    const blockOverrides = this.blockOverrides(reqs);
+    const blockOverrides = await this.blockOverrides(url, reqs);
     const before = await this.before(reqs[0].chainId, reqs, fitted);
     // The native coin: what the balance moved beyond the logged transfers (and the gas a priced run's sender paid,
     // exactly its gas used at its price on every node, 2026-11-12, an EIP-7702 call's too as priceFields prices it,
@@ -1052,7 +1130,7 @@ export class RpcSimulator implements Simulator {
       reads(i + 1);
     });
     const stateOverrides = await simulateV1Overrides(reqs, this.stateOf(reqs));
-    const blockOverrides = this.blockOverrides(reqs);
+    const blockOverrides = await this.blockOverrides(url, reqs);
     const before = await this.before(reqs[0].chainId, reqs, fitted);
     const pack = PACKED_READS.has(reqs[0].chainId) ? packReads(calls) : undefined;
     const sentOverrides = pack ? { ...stateOverrides, [VIEW_READER]: { code: VIEW_READER_CODE } } : stateOverrides;
@@ -1179,6 +1257,9 @@ export function decodeState(a: SimulatedApproval, data: Hex): SimulatedApproval 
 const TRANSACTION_GAS_CAP = 16_777_216n, CAPPED = new Set([1, 56, 8453, 10]);
 /** In a result's source: the local EVM ran it because a call's gas limit is over the cap on an Amsterdam chain (simulate). */
 export const OVER_THE_CAP_LOCALLY = "(a gas limit over 16,777,216, which the chain's node simulates otherwise)";
+
+/** In a result's source: the local EVM's run is given on a chain whose node simulates, because code looked at a stand-in in it (RpcSimulator's inspection). */
+export const INSPECTED_LOCALLY = "(code in these calls looked at a stand-in of the simulation's, which the chain's node shows it)";
 
 type Log = { address: string; topics: string[]; data: string };
 const topicAddress = (t: string) => '0x' + t.slice(26).toLowerCase();

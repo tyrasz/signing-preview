@@ -113,11 +113,12 @@ test('The block a simulation names: each chain’s next block, and what the node
   const simulate = sent.find(s => (s as unknown as { method: string }).method === 'eth_simulateV1')!;
   assert.equal(simulate.params[1], '0x64');
   assert.deepEqual((simulate.params[0] as { blockStateCalls: { blockOverrides: unknown }[] }).blockStateCalls[0].blockOverrides, nodeOverrides(headerAfter(8453, h)));
-  // Without one: the latest block, and a header of the node's making.
+  // Without one: the latest block, and a header of the node's making, but for the randomness (which a node left to
+  // itself answers 0 for: the liveRandomness test, in test/simulation.test.ts).
   sent.length = 0;
   await sim.simulate(req);
   const plain = sent.find(s => (s as unknown as { method: string }).method === 'eth_simulateV1')!;
-  assert.deepEqual([plain.params[1], (plain.params[0] as { blockStateCalls: { blockOverrides?: unknown }[] }).blockStateCalls[0].blockOverrides], ['latest', undefined]);
+  assert.deepEqual([plain.params[1], Object.keys((plain.params[0] as { blockStateCalls: { blockOverrides?: object }[] }).blockStateCalls[0].blockOverrides ?? {})], ['latest', ['prevRandao']]);
   // No local EVM set up: nothing to trace with.
   assert.equal(await sim.trace([req]), null);
   // A node that can't serve the named block (it keeps seconds of state): the simulation runs on the latest instead.

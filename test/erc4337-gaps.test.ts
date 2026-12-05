@@ -24,6 +24,8 @@ import { codes, detail, NOW } from './helpers.ts';
 import { compiled, testChain } from './evm-chain.ts';
 
 const EP = '0x0000000071727de22e5e9d8baf0edac6f37da032', EP6 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789';
+/** The bundler a run is sent as where none is known: an address made up for the operation. */
+const MADE_UP = /^0x[0-9a-f]{40}$/;
 const OWNER = privateKeyToAccount('0x7777777777777777777777777777777777777777777777777777777777777777').address.toLowerCase();
 const BOB = '0xb0b0000000000000000000000000000000000002';
 const URL_ = 'http://hyperevm.invalid';
@@ -159,7 +161,8 @@ test('Coinbase’s VerifyingPaymaster refusing other bundlers in postOp (EntryPo
   const p = await preview(await sponsored(pm.address, 0n), OWNER, { ...deps, rpc: lookupNode(ALLOWED, 1600), simulator }, '0.6');
   assert.ok(!codes(p).includes('userop_rejected'), p.warnings.map(w => w.message).join(' | '));
   assert.ok(whole(p), p.decoding.notes.join(' | '));
-  assert.deepEqual(sent, ['0x0000000000000000000000000000000000004337', ALLOWED]);
+  // (The simulation's own: an address made up for the operation, not one a contract could know to look for.)
+  assert.deepEqual([sent.length, MADE_UP.test(sent[0]), sent[1]], [2, true, ALLOWED]);
   assert.match(String(detail(p, 'Gas cost (simulated)')), /paid by the paymaster 0x8bf5…e105/);
   assert.deepEqual(usdcChange(p), ['out 50']);
   // With none of its bundlers found, run as anyone else: the postOp refusal stands (AA50), as before.
@@ -197,7 +200,7 @@ test('A paymaster that works otherwise for a bundler it doesn’t know, without 
   // Its bundler found 1.6 s on, after the first run has started as the simulation's own address: run again as it.
   const p = await preview(op, OWNER, { ...deps, rpc: lookupNode(OWN, 1600), simulator });
   assert.ok(whole(p), p.decoding.notes.join(' | '));
-  assert.deepEqual(sent, ['0x0000000000000000000000000000000000004337', OWN]);
+  assert.deepEqual([sent.length, MADE_UP.test(sent[0]), sent[1]], [2, true, OWN]);
   assert.deepEqual(usdcChange(p), ['out 50.03654'], 'the fee its own bundler\'s bundle pays is in what leaves');
   // (Remembered: the next preview runs as its bundler from the start.)
   sent.length = 0;
@@ -275,7 +278,7 @@ test('A paymaster refusing the simulation’s own bundler, and the node failing 
   // Its bundler found later than the first run waits for it (as above), and every run sent as it failed by the node.
   const f = failingFrom(ALLOWED);
   const p = await preview(v07(a, { paymaster: picky, paymasterVerificationGasLimit: '0x186a0', paymasterPostOpGasLimit: '0x186a0', paymasterData: '0x' }), OWNER, { ...deps, rpc: lookupNode(ALLOWED, 1600), simulator: f.simulator });
-  assert.deepEqual(f.sent, ['0x0000000000000000000000000000000000004337', ALLOWED, ALLOWED]);
+  assert.deepEqual([f.sent.length, MADE_UP.test(f.sent[0]), ...f.sent.slice(1)], [3, true, ALLOWED, ALLOWED]);
   assert.ok(!codes(p).includes('userop_rejected'), p.warnings.map(w => w.message).join(' | '));
   assert.match(p.warnings.find(w => w.code === 'userop_simulation_failed')?.message ?? '', /asked twice \(the paymaster refused the simulation's own bundler \(AA33\), and the run as a bundler it took lately failed: RPC HTTP 429\)/);
   assert.ok(!whole(p));
@@ -302,7 +305,7 @@ test('A factory deploying only for its own bundler (AA13), and the node failing 
   } } as Dependencies['rpc'];
   const f = failingFrom(ALLOWED);
   const p = await preview(v07(fresh, { factory, factoryData, verificationGasLimit: '0xf4240' }), OWNER, { ...deps, rpc, simulator: f.simulator });
-  assert.deepEqual(f.sent, ['0x0000000000000000000000000000000000004337', ALLOWED, ALLOWED]);
+  assert.deepEqual([f.sent.length, MADE_UP.test(f.sent[0]), ...f.sent.slice(1)], [3, true, ALLOWED, ALLOWED]);
   assert.ok(!codes(p).includes('userop_rejected'), p.warnings.map(w => w.message).join(' | '));
   assert.match(p.warnings.find(w => w.code === 'userop_simulation_failed')?.message ?? '', /the account's factory refused the simulation's own bundler \(AA13\), and the run as a bundler it took lately failed: RPC HTTP 429/);
 });

@@ -606,6 +606,18 @@ class StateSource {
   requests = 0;
   /** Code given to accounts for this simulation (EIP-7702 delegation designators), instead of theirs. */
   codeOverrides = new Map<string, Uint8Array>();
+  /**
+   * What the chain has at the addresses given a stand-in's code for this simulation (StateOverride.standIn; a
+   * precompile given code has none): what code that inspects one is shown, in place of the stand-in (LazyState.inspecting).
+   */
+  hidden = new Map<string, Uint8Array>();
+  /** Of those, the precompiles' addresses. */
+  hiddenPrecompiles = new Set<string>();
+  /**
+   * The balances code that reads them is shown at the addresses given one for this simulation alone (a stand-in's
+   * `balance`: a simulated bundler's): the override's shownBalance, or the chain's.
+   */
+  hiddenBalances = new Map<string, bigint>();
   /** Native balances set for this simulation (a request's state overrides), instead of the chain's. */
   balanceOverrides = new Map<string, bigint>();
   /** Nonces the simulated block had already moved (BlockAt.state: a replay's earlier transactions), instead of the chain's. */
@@ -981,6 +993,23 @@ class StateSource {
     }
   }
 
+  /** Reads what the chain has at the stand-ins' addresses (`hidden`, `hiddenBalances`), before the run. */
+  async hide(standIns: { address: string; precompile?: boolean; code?: boolean; balance?: boolean; shown?: bigint }[]): Promise<void> {
+    const jobs: Job[] = [];
+    for (const { address: a, precompile, code, balance, shown } of standIns) {
+      if (precompile) { this.hidden.set(a, new Uint8Array(0)); this.hiddenPrecompiles.add(a); continue; }
+      if (balance && !this.hiddenBalances.has(a)) {
+        this.hiddenBalances.set(a, shown ?? 0n);
+        if (shown === undefined) jobs.push({ method: 'eth_getBalance', params: [a, this.block], done: r => { if (typeof r === 'string') this.hiddenBalances.set(a, BigInt(r)); } });
+      }
+      if (!code || this.hidden.has(a)) continue;
+      const cached = this.historic ? undefined : CODE_CACHE.get(`${this.chainId}:${a}`);
+      this.hidden.set(a, cached ?? new Uint8Array(0));
+      if (!cached) jobs.push({ method: 'eth_getCode', params: [a, this.block], done: r => { if (typeof r === 'string') this.hidden.set(a, hexToBytes(r as Hex)); } });
+    }
+    if (jobs.length) await this.sendAll(jobs);
+  }
+
   /** The jobs in batches of the source's size, a few at a time. */
   private async sendAll(jobs: Job[], ask?: Asking) {
     const batches: Job[][] = [];
@@ -1182,8 +1211,22 @@ class LazyState extends SimpleStateManager {
     return this.source.accounts.get(key);
   }
 
+  /**
+   * The address an inspecting opcode is about to read, where it is one given a stand-in for the simulation: for
+   * that opcode, the address has the code the chain has there (EXTCODESIZE, EXTCODEHASH, EXTCODECOPY:
+   * StateSource.hidden), or the balance to show (BALANCE: StateSource.hiddenBalances). Set and cleared around the
+   * opcode, by run()'s wrappers of the four.
+   */
+  inspecting?: { address: string; balance?: boolean };
+
   override async getAccount(address: Address): Promise<Account | undefined> {
     const key = address.toString() as Hex;
+    if (key === this.inspecting?.address) {
+      const had = await this.load(key);
+      if (this.inspecting.balance) { const shown = this.source.hiddenBalances.get(key); if (shown !== undefined) return new Account(had?.nonce ?? 0n, shown, had?.storageRoot, had?.codeHash); }
+      const own = this.inspecting.balance ? undefined : this.source.hidden.get(key);
+      if (own) return had || own.length ? new Account(had?.nonce ?? 0n, had?.balance ?? 0n, undefined, hexToBytes(keccak256(own))) : undefined;
+    }
     const account = await this.load(key);
     if (this.written && !this.written.accounts.has(key)) {
       this.written.accounts.set(key, { balance: account?.balance ?? 0n, nonce: account?.nonce ?? 0n, code: bytesToHex(this.topCodeStack().get(key) ?? new Uint8Array(0)) });
@@ -1243,6 +1286,7 @@ class LazyState extends SimpleStateManager {
 
   override async getCode(address: Address): Promise<Uint8Array> {
     const key = address.toString();
+    if (key === this.inspecting?.address && !this.inspecting.balance) { const own = this.source.hidden.get(key); if (own) return own; }
     if (!this.topCodeStack().has(key)) await this.getAccount(address);
     return this.topCodeStack().get(key) ?? new Uint8Array(0);
   }
@@ -2044,6 +2088,20 @@ export class ForkSimulator implements Simulator {
       // Storage set for the simulation: read before the chain's value, never cached as the chain's.
       for (const [slot, value] of Object.entries(o.stateDiff ?? {})) source.storage.set(slotKey(a, slot), unpadBytes(hexToBytes(value as Hex)));
     }
+    // Code that stands in for what the simulation can't have (a replaced ecrecover for a signature not made yet, an
+    // EntryPoint's simulation code) is there to be run, not to be seen: code that inspects its address is shown what
+    // the chain has there, and who looked is said (SimulationResult.inspected). A contract that took `address(1)`
+    // having code for a sign of a simulation paid out 5 tokens in an operation's preview and took the account's 100
+    // USDC when really run (a review's finding, 2026-12-03).
+    // A balance the run alone needs (a simulated bundler's million coins) likewise: code that reads it is shown the
+    // chain's, or the one the override names.
+    const standIns = reqs.flatMap(r => Object.entries(r.stateOverrides ?? {})).flatMap(([a, o]): Parameters<StateSource['hide']>[0] => {
+      const address = hexOf(a);
+      if (o.movePrecompileToAddress) return [{ address, precompile: true }];
+      const code = o.code !== undefined && !authorities.has(address), balance = o.balance !== undefined;
+      return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }) }] : [];
+    });
+    if (standIns.length) await source.hide(standIns);
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
     // chain's well-known tokens, then those the logs reveal. Named ones matter: WETH-style wrappers emit Deposit and
     // Withdrawal, not Transfer, so logs alone miss the wrapped token. The accounts whose balances are read aren't
@@ -2485,6 +2543,27 @@ export class ForkSimulator implements Simulator {
     if (profile.hardfork === 'amsterdam') lendFailFastCreates(evm);
     // Only the calls themselves are traced, not the balance and approval reads around them.
     let trace: StorageStep[] | undefined, callIndex = 0, recording = false;
+    // The stand-ins' addresses, as code that inspects them sees them (LazyState.inspecting), and who looked in the
+    // call that is running. The stand-ins' own code sees the simulation as it is.
+    const looks: NonNullable<SimulationResult['inspected']> = [];
+    // The four opcodes are wrapped, not every step watched: a listener on the EVM's steps is handed the call's memory
+    // each time, and a call that had grown its memory to 770 kB ran for 45 s under one where it runs in 1.1 s.
+    if (source.hidden.size || source.hiddenBalances.size) {
+      type Frame = { stack: { peek(n?: number): bigint[] }; env: { address: Address; codeAddress?: Address } };
+      const map = (evm as unknown as { _opcodeMap: ({ opHandler: (frame: Frame, common: unknown) => unknown } | undefined)[] })._opcodeMap;
+      for (const [opcode, how] of [[0x31, 'BALANCE'], [0x3b, 'EXTCODESIZE'], [0x3c, 'EXTCODECOPY'], [0x3f, 'EXTCODEHASH']] as const) {
+        const entry = map[opcode];
+        if (!entry) continue;
+        const inner = entry.opHandler, balance = how === 'BALANCE';
+        entry.opHandler = async (frame, common) => {
+          const address = `0x${(frame.stack.peek(1)[0] & ((1n << 160n) - 1n)).toString(16).padStart(40, '0')}`, by = (frame.env.codeAddress ?? frame.env.address).toString();
+          if (!(balance ? source.hiddenBalances : source.hidden).has(address) || source.hidden.has(by)) return inner(frame, common);
+          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }) });
+          state.inspecting = { address, ...(balance && { balance }) };
+          try { await inner(frame, common); } finally { state.inspecting = undefined; }
+        };
+      }
+    }
     if (this.opts.trace) {
       trace = [];
       evm.events!.on('step', (e: { opcode: { name: string; fee: number; dynamicFee?: bigint }; stack: bigint[]; address: Address; depth: number; gasRefund: bigint }, next?: () => void) => {
@@ -3081,6 +3160,7 @@ export class ForkSimulator implements Simulator {
       }
       callIndex = i;
       recording = true;
+      looks.length = 0;
       // (A run that stopped inside a B20 token's call leaves nothing behind for this one.)
       if (charging) { evm.events!.removeListener('step', chargeStep); charging = undefined; }
       opened.length = 0; reached.clear();
@@ -3092,6 +3172,8 @@ export class ForkSimulator implements Simulator {
         : await evm.runCall({ caller: sender, origin: sender, ...(req.to && { to: createAddressFromString(req.to) }), skipNonceIncrement: true,
         data: hexToBytes(req.data as Hex), value: req.value, gasLimit: gasLimit > 0n ? gasLimit : 0n, gasPrice: req.gasPrice ?? 0n, block, ...(req.blobVersionedHashes?.length && { blobVersionedHashes: req.blobVersionedHashes as Hex[] }) });
       recording = false;
+      state.inspecting = undefined;
+      const inspected = looks.length ? { inspected: [...looks] } : undefined;
       state.at.call = false;
       byRequest[i] = [...reached];
       if (bought) { const account = (await state.getAccount(sender)) ?? new Account(); account.balance += bought; await state.putAccount(sender, account); }
@@ -3149,7 +3231,7 @@ export class ForkSimulator implements Simulator {
       if (ex.exceptionError) {
         const data = bytesToHex(ex.returnValue) as Hex;
         await settle();
-        results.push({ status: 'reverted', source: source_, gasUsed, ...gasPeak, revertReason: ex.exceptionError.error === 'revert' ? decodeRevert(data) : ex.exceptionError.error, transfers: [], basis: 'fork', returnData: data,
+        results.push({ status: 'reverted', source: source_, gasUsed, ...gasPeak, revertReason: ex.exceptionError.error === 'revert' ? decodeRevert(data) : ex.exceptionError.error, transfers: [], basis: 'fork', returnData: data, ...inspected,
           // A call that fails changes nothing itself; the transaction's authorizations (EIP-7702) stay as applied.
           ...(traced?.trace && { trace: traced.trace, ...(traced.stateChanges.length && { stateChanges: traced.stateChanges }) }) });
         continue;
@@ -3207,7 +3289,7 @@ export class ForkSimulator implements Simulator {
         const s = r && decodeState(ap, bytesToHex(r) as Hex);
         if (s) approvalState.push(s);
       }
-      results.push({ status: 'success', source: source_, gasUsed, ...gasPeak, transfers, nftTransfers: parsed.nftTransfers, approvals: parsed.approvals, ...(approvalState.length && { approvalState }), ...(parsed.coreActions && { coreActions: parsed.coreActions }), basis: 'fork', readAssets: read, returnData: bytesToHex(ex.returnValue), logs: logs.map(l => ({ ...l, address: l.address.toLowerCase() })),
+      results.push({ status: 'success', source: source_, gasUsed, ...gasPeak, transfers, nftTransfers: parsed.nftTransfers, approvals: parsed.approvals, ...(approvalState.length && { approvalState }), ...(parsed.coreActions && { coreActions: parsed.coreActions }), basis: 'fork', readAssets: read, returnData: bytesToHex(ex.returnValue), logs: logs.map(l => ({ ...l, address: l.address.toLowerCase() })), ...inspected,
         ...(traced?.trace && { trace: traced.trace, stateChanges: traced.stateChanges }) });
       await settle();
     }

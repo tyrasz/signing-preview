@@ -455,6 +455,18 @@ export interface SimulationRequest {
      * caller what the precompile does; a node charges it on top (it prices the moved precompile itself).
      */
     forwardingGas?: number;
+    /**
+     * The code stands in for something the simulation can't have (a signature that doesn't exist yet; an EntryPoint's
+     * simulation code): code that inspects the address (EXTCODESIZE, EXTCODEHASH, EXTCODECOPY) should see what the
+     * chain has there, as it will when the request really runs. The local EVM shows it that, and says who looked
+     * (SimulationResult.inspected); a node shows the stand-in. A precompile given code (movePrecompileToAddress) is
+     * taken as one without this.
+     * With `balance`: the balance is the run's own too (a simulated bundler's, to afford a priced call's gas), and code
+     * that reads it (BALANCE) should see `shownBalance`, or what the chain has where none is given.
+     */
+    standIn?: boolean;
+    /** With `standIn` and `balance`: what code that reads the address's balance is shown, in wei (hex). */
+    shownBalance?: string;
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -612,6 +624,21 @@ export interface SimulationResult {
    * finished), or failed.
    */
   partial?: { localEvm?: 'pending' | 'failed' };
+  /**
+   * Set by the local EVM: code that inspected an address the simulation gave a stand-in's code
+   * (StateOverride.standIn; a precompile given code) or balance, other than the stand-ins themselves. `by`: the
+   * contract whose code looked; `how`: the opcode. In the local EVM it saw what the chain has there (`precompile`:
+   * no code, the address being a precompile's; for BALANCE, the chain's balance or the one the override says to
+   * show), so the run is what the chain would do; a node's run of the same calls showed it the stand-in. Nothing
+   * ordinary looks for code at a precompile's address: code that does is telling a simulation from the real thing.
+   */
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE'; precompile?: boolean }[];
+  /**
+   * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
+   * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed
+   * any code that looked the stand-ins themselves.
+   */
+  uninspected?: string;
   /** A caveat to show with the preview. */
   note?: string;
   /** What the call returned (or its revert data), when the simulator reports it. */

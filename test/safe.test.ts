@@ -619,7 +619,8 @@ test('A Zeal passkey owner is recognized deployed (its proxy’s implementation)
     return `0x${Buffer.from(hexToString(clientData).slice(36, 79), 'base64url').toString('hex')}`;
   };
   const deployed = await zealStandIn(deps(SIGNER), 1, OWNER, { safe: SAFE, hash, singleton: SAFE_141, entryPoints: ['0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789'] });
-  assert.deepEqual(deployed?.stateOverrides, { [SIGNER]: { code: zealSignerStandIn() }, [MOVED]: { code: '0x6001' } });
+  // (Stand-ins both, to code that reads the code at their addresses: it is shown the chain's.)
+  assert.deepEqual(deployed?.stateOverrides, { [SIGNER]: { code: zealSignerStandIn(), standIn: true }, [MOVED]: { code: '0x6001', standIn: true } });
   assert.deepEqual(deployed?.warm, [MOVED]);
   // Safe 1.4.1 asks isValidSignature(bytes data): the challenge is the hash of that data, the SafeOp's or SafeTx's
   // hash. Safe 1.5.0 asks isValidSignature(bytes32 hash): its keccak256.

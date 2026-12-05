@@ -343,9 +343,22 @@ const POST_OP_REVERT_REASON = '0xf62676f440ff169a3a9afdbf812e89e7f95975ee8e5c312
 const STAKE_WITHDRAWN = '0xb7c918e0e249f999e965cafeb6c664271b3f4317d296461500e71da39f0cbda3'; // StakeWithdrawn(address indexed account, address withdrawAddress, uint256 amount), v0.6 to v0.9
 const WITHDRAWN = '0xd1c19fbcd4551a5edfb66d43d2e337c04837afda3482b42bdf569a8fccdae5fb'; // Withdrawn(address indexed account, address withdrawAddress, uint256 amount), v0.6 to v0.9
 const FAILED_OP = '0x220266b6', FAILED_OP_WITH_REVERT = '0x65c8fd4d';
-/** The simulated bundler when no other is known (simulateHandleOp doesn't check its caller; paymasters can check tx.origin, see recentBundlers). */
-const BUNDLER = '0x0000000000000000000000000000000000004337';
+/**
+ * The simulated bundler when no other is known (simulateHandleOp doesn't check its caller; paymasters can check
+ * tx.origin, see recentBundlers): an address made up for each operation's runs, as any account's is. A fixed one is
+ * a thing a called contract can look for (`tx.origin == 0x…4337` told it that it was being simulated, and one that
+ * pays out when simulated and takes when mined needs no more than that), and so is one a server keeps: a page can
+ * ask it for a preview of its own contract and read the address out of the trace.
+ */
+const madeUpBundler = (): string => `0x${[...globalThis.crypto.getRandomValues(new Uint8Array(20))].map(b => b.toString(16).padStart(2, '0')).join('')}`;
+/** What a bundler is given to afford a priced call's gas, whatever limit the node takes the call to have. */
 const BUNDLER_BALANCE = `0x${(10n ** 24n).toString(16)}`;
+/**
+ * The balance code that reads a made-up bundler's is shown (StateOverride.shownBalance), and the one it is given
+ * where the run needs none: between 0.05 and 5 of the chain's coin, as a bundler's account has. Neither the million
+ * coins it is given for a priced run nor the nothing a made-up address holds is what a bundler's balance looks like.
+ */
+const bundlerLooks = (): string => { const [a, b] = globalThis.crypto.getRandomValues(new Uint32Array(2)); return `0x${(5n * 10n ** 16n + (BigInt(a) * 2n ** 32n + BigInt(b)) % (495n * 10n ** 16n)).toString(16)}`; };
 /** How long a lookup of a paymaster's bundlers that the first run didn't wait for is waited for once that run is made. */
 const LATE_LOOKUP_MS = 2500;
 
@@ -3292,7 +3305,7 @@ export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: numbe
   }
   if (!precompile && !code) return null;
   return {
-    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting() }, [VERIFIER_MOVED]: { code } }) },
+    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true } }) },
     // The moved precompile is warm, as precompiles are; the verifier itself stays cold, as on-chain.
     accessList: [...(precompile ? [{ address: P256, storageKeys: [] }, { address: P256_MOVED, storageKeys: [] }] : []), ...(code ? [{ address: VERIFIER_MOVED, storageKeys: [] }] : [])],
   };
@@ -3557,7 +3570,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
       return /^0x[0-9a-f]{64}$/i.test(out) ? out as Hex : undefined;
     } catch { return undefined; }
   };
-  // A paymaster's operation runs as a bundler that paymaster's operations came through lately (BUNDLER when none is
+  // A paymaster's operation runs as a bundler that paymaster's operations came through lately (a made-up one when none is
   // found): a paymaster can check, or work differently for, the bundler sending it (tx.origin). One on Arbitrum One
   // charged 9,130 gas more as its own bundlers than as an address it didn't know, 4% of the operation's gas.
   const paymaster = op.paymasterAndData.length >= 42 && !/^0x0{40}/.test(op.paymasterAndData) ? `0x${op.paymasterAndData.slice(2, 42)}` : null;
@@ -3588,11 +3601,12 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   const forms = supplied && !zeroDevSays(supplied.signature) ? walletForm(supplied.signature) : [];
   const stubs: Stub[] = supplied ? [...enable, supplied, ...forms.map(signature => ({ signature, walletForm: true }))] : await stubFor(context, op.delegate, op.initCode);
   const fee = await baseFee(deps, op.chainId);
-  // The first run waits for the lookup 1.5 s at most (then runs as BUNDLER); a refusal waits for all of it.
+  // The first run waits for the lookup 1.5 s at most (then runs as a made-up bundler); a refusal waits for all of it.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const soon = await Promise.race([bundlers, new Promise<string[]>(r => { timer = setTimeout(() => r([]), 1500); (timer as { unref?: () => void }).unref?.(); })]);
   clearTimeout(timer);
-  const first = soon[0] ?? BUNDLER;
+  const madeUp = madeUpBundler(), looks = bundlerLooks();
+  const first = soon[0] ?? madeUp;
   /** The first run was made before the lookup answered; and the bundler it then found, which later runs are made as. */
   let lateLookup = !!paymaster && !soon.length, known: string | undefined;
   // The price the bundle's transaction pays (tx.gasprice), taken as what the operation pays its bundler: the base fee
@@ -3702,10 +3716,12 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     // runs its simulation code (with the storage it keeps for itself) over the caller's deposits and nonces; ecrecover,
     // P256VERIFY and a P-256 verifier answer the stand-in signature, and any other the chain's own way; the account
     // has the delegation the operation is signed for, and a stand-in key's storage.
-    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n && { [bundler]: { balance: BUNDLER_BALANCE } }), [entryPoint]: entryPointOverride(entryPoint, op.chainId)!, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
+    // (Code that reads the bundler's balance is shown a bundler's: the made-up one's `looks`, a real one's own.)
+    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
       ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }),
-      ...(verifier && { [verifierAt!]: { code: verifierAccepting() }, [VERIFIER_MOVED]: { code: verifier } }),
-      ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code }])),
+      // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
+      ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true } }),
+      ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true }])),
       ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version));
   // A run after the first (as another bundler). One the node failed says nothing of that bundler, so the first run's
   // rejection can't be said to stand: kept (`failed`), and thrown once no other bundler gets the operation further

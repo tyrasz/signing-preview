@@ -691,6 +691,25 @@ export function partialWarning(partial: readonly Pick<SimulationResult, 'basis' 
   return `The simulation couldn't see everything this request does. ${why}, so ${seen}. A token it doesn't name could leave the account without showing here (taken through an approval given earlier, say).${localEvm === 'pending' ? ' Previewed again, the full run has likely finished.' : ''}`;
 }
 
+/**
+ * What a preview says where code its simulation ran inspected an address the simulation had given a stand-in's code
+ * (SimulationResult.inspected), and how gravely: looking for code at a precompile's address is how a contract tells
+ * a simulation that stands in for a signature from the real thing, and nothing ordinary does it (a danger); reading
+ * the hash or the bytes of code the simulation replaced (an EntryPoint's) could be for the same (a caution). Asking
+ * only how much code a contract that has code either way holds is what any call to it does first: nothing is said.
+ */
+export function inspectedWarning(inspected: NonNullable<SimulationResult['inspected']>): { severity: 'danger' | 'caution'; message: string } | null {
+  // (A contract's code size is asked before any call a compiler doesn't expect an answer from, and a balance read
+  // says little: both were shown what the chain has, and neither is said.)
+  const told = inspected.filter(l => l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY');
+  if (!told.length) return null;
+  const grave = told.some(l => l.precompile), by = [...new Set(told.filter(l => !grave || l.precompile).map(l => l.by))];
+  const who = `${by.length === 1 ? 'A contract this request reaches' : 'Contracts this request reaches'} (${by.slice(0, 3).map(a => shortAddress(a)).join(', ')}${by.length > 3 ? ` and ${by.length - 3} more` : ''})`;
+  return grave
+    ? { severity: 'danger', message: `${who} look${by.length === 1 ? 's' : ''} for code at a precompile's address (${[...new Set(told.filter(l => l.precompile).map(l => shortAddress(l.address)))].join(', ')}), where a simulation puts a stand-in for a signature that doesn't exist yet. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. What is shown is a run in which it saw what the chain has there (no code), as it will.` }
+    : { severity: 'caution', message: `${who} read${by.length === 1 ? 's' : ''} the code at an address this simulation runs other code at (${[...new Set(told.map(l => shortAddress(l.address)))].join(', ')}): code that does so can tell a simulation from the real thing. What is shown is a run in which it read what the chain has there.` };
+}
+
 /** For results measured from balances (SimulationProbe) rather than logs. */
 export const stateBasisNote = (sim: Pick<SimulationResult, 'tokensRead'>) =>
   `Simulated at the latest block by running the transaction from your address in an eth_call (this chain's RPC has no eth_simulateV1). Balance changes were read for ${sim.tokensRead ?? 0} token${sim.tokensRead === 1 ? '' : 's'}: those the transaction names and this chain's well-known tokens, so a change in another token wouldn't show.`;

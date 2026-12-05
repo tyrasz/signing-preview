@@ -1,7 +1,7 @@
 import { attentionOf, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Simulator, Warning } from './types.ts';
-import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning } from './evm/transaction.ts';
+import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning, inspectedWarning } from './evm/transaction.ts';
 import { expectedGasPrice } from './evm/tx-checks.ts';
 import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './block.ts';
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
@@ -62,9 +62,18 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
     try { parseBlock(context.block); } catch (e) { throw new RequestError(`context: ${(e as Error).message}`); }
     ctx = { ...ctx, pinned: new Map<number, Promise<Pinned>>() };
   }
-  // Runs that couldn't see all the calls do (SimulationResult.partial), whichever part of the preview asked for them.
-  const partial: SimulationResult[] = [];
-  const preview = await previewOf(request, ctx, deps.simulator ? { ...deps, simulator: notingPartial(deps.simulator, partial) } : deps);
+  // Runs that couldn't see all the calls do (SimulationResult.partial), and runs in which code inspected a stand-in
+  // of the simulation's (SimulationResult.inspected), whichever part of the preview asked for them.
+  const partial: SimulationResult[] = [], inspected: NonNullable<SimulationResult['inspected']> = [], uninspected: string[] = [];
+  const preview = await previewOf(request, ctx, deps.simulator ? { ...deps, simulator: notingRuns(deps.simulator, partial, inspected, uninspected) } : deps);
+  // (Said as a note: the chain's node ran the calls, and nothing says a contract looked. As a warning, a node slow
+  // to answer the local EVM's reads would put one on every such preview.)
+  if (uninspected.length) preview.decoding.notes.push(`The simulation puts stand-ins on the chain's state for what doesn't exist yet (a signature), which a contract could look for to tell it from the real thing. The check that none does (the same calls in a local EVM, which shows such code the chain's own state) wasn't made: ${uninspected[0]}.`);
+  const looked = inspected.length ? inspectedWarning(inspected) : null;
+  if (looked && !preview.warnings.some(w => w.code === 'simulation_inspected')) {
+    preview.warnings.push({ severity: looked.severity, code: 'simulation_inspected', message: looked.message });
+    if (preview.attention !== 'danger' && (looked.severity === 'danger' || preview.attention !== 'caution')) preview.attention = looked.severity;
+  }
   // Said once, at caution, whatever the preview made of them: a run that came back "success" with nothing moved,
   // from a simulator that couldn't have seen a token the request doesn't name move, is not a preview of no change.
   if (partial.length && !preview.warnings.some(w => w.code === 'simulation_partial')) {
@@ -89,11 +98,19 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
 
 /**
  * The simulator, with every result it gives that is marked as not having seen all its calls do
- * (SimulationResult.partial) kept in `partial`. Whatever asks it (a transaction's preview, a batch's, the runs a
+ * (SimulationResult.partial) kept in `partial`, and what its results say inspected a stand-in
+ * (SimulationResult.inspected) in `inspected`. Whatever asks it (a transaction's preview, a batch's, the runs a
  * signature's preview makes) is given the results as they are.
  */
-function notingPartial(simulator: Simulator, partial: SimulationResult[]): Simulator {
-  const note = <T extends SimulationResult | SimulationResult[] | null>(r: T): T => { for (const x of Array.isArray(r) ? r : r ? [r] : []) if (x?.partial && x.status === 'success') partial.push(x); return r; };
+function notingRuns(simulator: Simulator, partial: SimulationResult[], inspected: NonNullable<SimulationResult['inspected']>, uninspected: string[]): Simulator {
+  const note = <T extends SimulationResult | SimulationResult[] | null>(r: T): T => {
+    for (const x of Array.isArray(r) ? r : r ? [r] : []) {
+      if (x?.partial && x.status === 'success') partial.push(x);
+      if (x?.uninspected && !uninspected.includes(x.uninspected)) uninspected.push(x.uninspected);
+      for (const l of x?.inspected ?? []) if (!inspected.some(k => k.by === l.by && k.address === l.address && k.how === l.how)) inspected.push(l);
+    }
+    return r;
+  };
   const noted = new Set<string | symbol>(['simulate', 'simulateBatch', 'trace']);
   return new Proxy(simulator, {
     get(target, key) {

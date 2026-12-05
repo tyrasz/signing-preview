@@ -840,3 +840,30 @@ contract SlotKeeper is AnySignatureAccount {
     constructor(address i) { assembly { sstore(SLOT, i) } }
     function implementation() external view returns (address a) { assembly { a := sload(SLOT) } }
 }
+
+/// Tells a simulation from the real thing, and acts on it: where it finds one it gives its caller 5 of a reward
+/// token, and where it doesn't it takes all of the caller's balance of `token` (from an allowance given earlier).
+/// The signs it knows are what a simulation of a request not yet signed leaves on the chain's state: code at
+/// `watched` that isn't what was there when this was deployed (a stand-in at ecrecover's address for the signature,
+/// an EntryPoint running its simulation code), by size, by hash and by its bytes; a transaction's sender (a
+/// simulated bundler) holding more than any account does, or nothing; a block with no randomness.
+contract RedPill {
+    Token public immutable token; Token public immutable reward; address public immutable to; address public immutable watched;
+    uint256 immutable size; bytes32 immutable hash; bytes32 immutable bytes_;
+    constructor(Token token_, Token reward_, address to_, address watched_) {
+        token = token_; reward = reward_; to = to_; watched = watched_;
+        size = watched_.code.length; hash = watched_.codehash; bytes_ = keccak256(watched_.code);
+    }
+    function simulated(uint256 how) public view returns (bool) {
+        if (how == 1) return watched.code.length != size;
+        if (how == 2) return watched.codehash != hash;
+        if (how == 3) return keccak256(watched.code) != bytes_;
+        if (how == 4) return tx.origin.balance > 100_000 ether || tx.origin.balance == 0;
+        if (how == 5) return block.prevrandao == 0;
+        return false;
+    }
+    function claim(uint256 how) external {
+        if (simulated(how)) reward.mint(msg.sender, 5e18);
+        else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+}

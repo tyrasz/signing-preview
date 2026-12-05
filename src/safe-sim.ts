@@ -415,7 +415,7 @@ export async function zealStandIn(deps: Dependencies, chainId: number, owner: st
     if (form) break;
   }
   const challenge = singleton && SAFE_SINGLETONS[singleton.toLowerCase()]?.startsWith('Safe 1.5') ? keccak256(opts.hash) : opts.hash;
-  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn() }, [ZEAL_SIGNER_MOVED]: { code } }, warm: [ZEAL_SIGNER_MOVED] };
+  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED] };
 }
 /** The EntryPoints whose operations a Safe's 4337 modules run (v0.6 for Safe4337Module v0.2.0, Zeal's; v0.7 for v0.3.0), where its owner's last assertion is looked for. */
 const SAFE_OP_ENTRY_POINTS = ['0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', '0x0000000071727de22e5e9d8baf0edac6f37da032'];
@@ -508,7 +508,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
       // (A delegatecall is sent no coin by the Safe, whatever it holds: the code run reads what the transaction
       // carries, msg.value, so it is tried with the value named whenever it fails without.)
       if (held < t.value || t.operation === 1) {
-        const sent = batch({ ...exec, value: t.value, stateOverrides: { ...exec.stateOverrides, [exec.from]: { ...exec.stateOverrides?.[exec.from], balance: `0x${(t.value + 10n ** 24n).toString(16)}` } } });
+        const sent = batch({ ...exec, value: t.value, stateOverrides: { ...exec.stateOverrides, [exec.from]: { ...exec.stateOverrides?.[exec.from], balance: `0x${(t.value + 10n ** 24n).toString(16)}`, standIn: true } } });
         const again = await sim.simulateBatch(sent);
         if (again && ran(again[0])) { results = again; requests = sent; exec = sent[0]; funded = { value: t.value, held }; }
       }
