@@ -11,8 +11,8 @@
 // - when the pause is over, one request is out at a time; each one answered lets one more be out together (two,
 //   then three: about twice as many each round trip), and past 64 there is no limit again. So a node that is
 //   still refusing refuses one request, not all that were waiting, and one that allows so many a second is asked
-//   about that many. A request that has waited a second for its turn goes anyway: an answer that is slow in
-//   coming is not a refusal;
+//   about that many. A request that has waited a second for its turn behind one still unanswered goes anyway:
+//   an answer that is slow in coming is not a refusal. (Time spent waiting out a pause is not that wait);
 // - a pause longer than a request should wait (5 seconds: only a node that asked for it) is not waited: the
 //   request is refused here, as a 429 saying how long is left, and the node isn't asked. A loop that reads
 //   Retry-After then knows at once whether its time is enough.
@@ -137,6 +137,10 @@ export function paced(fetchImpl: typeof fetch = fetch, options: PaceOptions = {}
         // (Its own pauses are spread by a quarter either way, as callers' are.)
         const length = asked !== undefined ? Math.min(asked, mostAsked) : Math.min(first * 2 ** (node.strikes - 1), most) * (0.75 + Math.random() / 2);
         node.until = Math.max(node.until, Date.now() + length);
+        // Those in line wait the pause out as everyone does, and line up again after it. Left in line, the time
+        // each had waited for a turn went on counting through pause after pause, and when it was up they went
+        // "anyway", together: seven at once, to a node that had refused every request for a second.
+        for (const go of [...node.line]) go();
       } else {
         node.answered++;
         if (sent >= node.struck) {

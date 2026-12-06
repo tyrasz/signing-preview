@@ -102,6 +102,19 @@ test('A node that goes on refusing is asked once a pause, the pauses doubling, h
   assert.ok(bare.seen.at.length > 100);
 });
 
+test('Waiting out a node\'s pauses is not waiting for a slow answer: requests in line don\'t go together when their wait is long', async () => {
+  // A node that refuses everything, after 30 ms each time; a request waits 100 ms for a turn before it goes anyway.
+  // The seven in line behind the one that is out wait through pause after pause, far longer than that: they were
+  // each let go "anyway", all at once, when that time was up in a moment between two pauses. (Seen in CI: seven out
+  // together to a node that had refused every request for a second.)
+  const fake = node(() => refusal(), 30);
+  const pace = paced(fake.fetchImpl, { firstMs: 20, mostMs: 80, turnMs: 100 });
+  const until = performance.now() + 900;
+  await Promise.all(Array.from({ length: 8 }, async () => { while (performance.now() < until) await pace.fetch(NODE); }));
+  assert.deepEqual(fake.seen.outAt.slice(8).filter(out => out !== 1), []);
+  assert.ok(fake.seen.at.length >= 12 && fake.seen.at.length <= 30, `${fake.seen.at.length} requests reached the node`);
+});
+
 test('A node is paused for as long as it asks, and one that asks for long is not waited for: the request is refused here', async () => {
   // A second, as asked (not the 20 ms a refusal without one would be).
   const brief = node(n => (n === 0 ? refusal(429, '1') : ok()));
