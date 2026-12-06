@@ -444,7 +444,8 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
 
 /**
  * Live mode's dependencies, and its nodes as they stand (`nodes.states()`, for a health check; `nodes.check()`, to
- * ask them all before serving).
+ * ask them all before serving). `said` is what the setup found that is no reason not to start and that whoever
+ * starts it should hear: a cache file that wasn't read, entries of a token list that were left out.
  *
  * Each `*_RPC_URL` must be an http(s) URL, or this throws, naming the variable and not its value: one written
  * without its scheme was a node that never answered, and every preview on its chain an error quoting the URL. And
@@ -455,7 +456,7 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
  * runs code says it wasn't simulated. (There was none, and such a preview said nothing: "Send 1,000,000 USDC", with
  * no warning and no simulation, read the same as one that had been run.)
  */
-export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch; fork: ForkSimulator } {
+export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch; fork: ForkSimulator; said: string[] } {
   const rpcs: Record<number, string> = {};
   for (const [chainId, { env: name }] of Object.entries(EVM_RPCS)) {
     const value = env[name]?.trim();
@@ -473,7 +474,9 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
   const fork = new ForkSimulator(rpcs, { cacheFile, fetchImpl });
   if (options.warmUp && rpcs[999]) setTimeout(() => warmHyperEvm(rpcs, fork, rpc).catch(() => { /* only warming */ }), 0).unref?.();
   const tokenSources: TokenRegistry[] = [new StaticTokenRegistry()];
-  if (env.TOKEN_LIST_FILE) tokenSources.push(new TokenListRegistry(JSON.parse(readFileSync(env.TOKEN_LIST_FILE, 'utf8'))));
+  const said: string[] = [];
+  if (fork.cacheUnread) said.push(`the cache file (SIGNING_PREVIEW_FORK_CACHE) was not read: ${fork.cacheUnread}. The caches start empty, and the next save writes over it.`);
+  if (env.TOKEN_LIST_FILE) tokenSources.push(tokenList(env.TOKEN_LIST_FILE, said));
   tokenSources.push(new OnchainTokenRegistry(rpc));
   const online = env.SIGNING_PREVIEW_OFFLINE_LOOKUPS !== '1';
   const abiSources: AbiSource[] = online ? [new SourcifyAbiSource(), ...(env.ETHERSCAN_API_KEY ? [new EtherscanAbiSource(env.ETHERSCAN_API_KEY)] : [])] : [];
@@ -487,7 +490,28 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
     ...(env.SIGNING_PREVIEW_PRICES !== 'off' && { prices: new ChainedPrices([new ChainlinkPrices(rpc), new HyperliquidPrices(mainnet)]) }),
     simulator: new RpcSimulator(rpcs, { fork, fetchImpl }),
   };
-  return { deps, nodes, fork };
+  return { deps, nodes, fork, said };
+}
+
+/**
+ * TOKEN_LIST_FILE's tokens. A file that isn't a token list, or one with no entry that can be read as a token, throws
+ * (naming the variable): amounts were shown by whatever each contract says of itself, with nothing said, because a
+ * list had its tokens under another name or its numbers written as strings. Entries left out of a list that has
+ * some are counted into `said`.
+ */
+function tokenList(file: string, said: string[]): TokenListRegistry {
+  const needs = 'each needs a whole-number "chainId", an "address", a "symbol" and whole-number "decimals" from 0 to 36';
+  let list: unknown;
+  try { list = JSON.parse(readFileSync(file, 'utf8')); } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    throw new Error(typeof code === 'string' ? `TOKEN_LIST_FILE couldn't be read (${code})` : 'TOKEN_LIST_FILE isn\'t JSON');
+  }
+  const tokens = (list as { tokens?: unknown } | null)?.tokens;
+  if (!list || typeof list !== 'object' || !Array.isArray(tokens)) throw new Error('TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)');
+  const registry = new TokenListRegistry(list as ConstructorParameters<typeof TokenListRegistry>[0]);
+  if (tokens.length && !registry.size) throw new Error(`TOKEN_LIST_FILE has no entry that can be read as a token, of ${tokens.length}: ${needs}`);
+  if (registry.skipped) said.push(`TOKEN_LIST_FILE: ${registry.skipped} of its ${tokens.length} entries can't be read as tokens and were left out (${needs})`);
+  return registry;
 }
 
 /**

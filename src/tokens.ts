@@ -76,10 +76,19 @@ export class OnchainTokenRegistry implements TokenRegistry {
 /** Standard token list (https://tokenlists.org schema: { tokens: [{ chainId, address, symbol, decimals, name }] }). */
 export class TokenListRegistry implements TokenRegistry {
   private map = new Map<string, TokenInfo>();
+  /**
+   * How many of the list's entries weren't read as tokens, and so were left out: each needs a whole-number
+   * `chainId`, a 20-byte `address`, a `symbol`, and whole-number `decimals` from 0 to 36. (A list whose numbers are
+   * written as strings loaded as no tokens at all, with nothing said.)
+   */
+  readonly skipped: number = 0;
   constructor(list: { tokens?: { chainId: number; address: string; symbol: string; decimals: number; name?: string }[] }) {
-    for (const t of list.tokens ?? []) {
-      if (!Number.isSafeInteger(t.chainId) || !/^0x[0-9a-fA-F]{40}$/.test(t.address) || typeof t.symbol !== 'string' || !Number.isInteger(t.decimals) || t.decimals < 0 || t.decimals > 36) continue;
-      this.map.set(`${t.chainId}:${t.address.toLowerCase()}`, { address: t.address.toLowerCase(), symbol: t.symbol, decimals: t.decimals, name: t.name, source: 'tokenlist' });
+    const tokens: unknown = (list as { tokens?: unknown } | null)?.tokens;
+    for (const t of Array.isArray(tokens) ? tokens as ({ chainId?: unknown; address?: unknown; symbol?: unknown; decimals?: unknown; name?: unknown } | null)[] : []) {
+      const decimals = t?.decimals;
+      if (!t || typeof t !== 'object' || !Number.isSafeInteger(t.chainId) || typeof t.address !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(t.address) || typeof t.symbol !== 'string'
+        || typeof decimals !== 'number' || !Number.isInteger(decimals) || decimals < 0 || decimals > 36) { this.skipped++; continue; }
+      this.map.set(`${t.chainId}:${t.address.toLowerCase()}`, { address: t.address.toLowerCase(), symbol: t.symbol, decimals, name: typeof t.name === 'string' ? t.name : undefined, source: 'tokenlist' });
     }
   }
   get size() { return this.map.size; }

@@ -226,6 +226,50 @@ test('The command doesn\'t start on a mode, a port or a node that is wrong, and 
   } finally { sepolia.close(); mainnet.close(); }
 });
 
+test('A token list that isn\'t one is refused by name, and entries left out of one are counted and said', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-list-'));
+  const file = join(dir, 'tokens.json');
+  const ARB_TOKEN = '0x912CE59144191C1204E64559FE8253a0e49E6548', OTHER = `0x${'c3'.repeat(20)}`;
+  const good = { chainId: 42161, address: ARB_TOKEN, symbol: 'ARB', decimals: 18, name: 'Arbitrum' };
+  const setup = (list: unknown, text = JSON.stringify(list)) => {
+    writeFileSync(file, text);
+    return liveSetup({ TOKEN_LIST_FILE: file, SIGNING_PREVIEW_PRICES: 'off', SIGNING_PREVIEW_OFFLINE_LOOKUPS: '1' }, { fetchImpl: nodes({}).fetchImpl });
+  };
+  const needs = 'each needs a whole-number "chainId", an "address", a "symbol" and whole-number "decimals" from 0 to 36';
+  // Each of these started the server with no token of the list loaded, and nothing said.
+  for (const [list, why] of [
+    [[good], 'TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)'],
+    [{ token: [good] }, 'TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)'],
+    [{ tokens: { 0: good } }, 'TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)'],
+    [null, 'TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)'],
+    [{ tokens: [{ ...good, chainId: '42161' }, { ...good, decimals: '18' }] }, `TOKEN_LIST_FILE has no entry that can be read as a token, of 2: ${needs}`],
+    [{ tokens: [null, 5, 'ARB', { ...good, address: ARB_TOKEN.slice(0, 40) }, { ...good, symbol: 5 }, { ...good, decimals: 37 }, { ...good, decimals: 1.5 }] }, `TOKEN_LIST_FILE has no entry that can be read as a token, of 7: ${needs}`],
+  ] as const) assert.throws(() => setup(list), (e: Error) => e.message === why, JSON.stringify(list));
+  assert.throws(() => setup(undefined, '{"tokens": ['), /^Error: TOKEN_LIST_FILE isn't JSON$/);
+  assert.throws(() => liveSetup({ TOKEN_LIST_FILE: join(dir, 'not-there.json') }, { fetchImpl: nodes({}).fetchImpl }), /^Error: TOKEN_LIST_FILE couldn't be read \(ENOENT\)$/);
+  assert.throws(() => liveSetup({ TOKEN_LIST_FILE: dir }, { fetchImpl: nodes({}).fetchImpl }), /^Error: TOKEN_LIST_FILE couldn't be read \(EISDIR\)$/);
+
+  // A list with some entries that can be read: those are its tokens, and the rest are counted.
+  const some = setup({ tokens: [good, { ...good, address: OTHER, chainId: '42161' }, { ...good, address: OTHER, symbol: 'OTH', decimals: 6, name: 7 }, null] });
+  assert.deepEqual(some.said, [`TOKEN_LIST_FILE: 2 of its 4 entries can't be read as tokens and were left out (${needs})`]);
+  assert.deepEqual(await some.deps.tokens!.get(42161, OTHER), { address: OTHER, symbol: 'OTH', decimals: 6, name: undefined, source: 'tokenlist' });
+  // A whole list, and an empty one, have nothing to say.
+  assert.deepEqual(setup({ tokens: [good] }).said, []);
+  assert.deepEqual(setup({ name: 'none yet', tokens: [] }).said, []);
+
+  // The command: refused before it listens, or started with the count on stderr.
+  writeFileSync(file, JSON.stringify([good]));
+  const refused = command({ PORT: port(), SIGNING_PREVIEW_MODE: 'live', TOKEN_LIST_FILE: file });
+  assert.equal(await refused.ended, 78);
+  assert.deepEqual([refused.said.err, refused.said.out], ['signing-preview: TOKEN_LIST_FILE isn\'t a token list: it must be an object with a "tokens" list (the tokenlists.org format)\n', '']);
+  writeFileSync(file, JSON.stringify({ tokens: [good, { ...good, decimals: '18' }] }));
+  const started = command({ PORT: port(), SIGNING_PREVIEW_MODE: 'live', TOKEN_LIST_FILE: file });
+  try {
+    await started.listening();
+    assert.match(started.said.err, new RegExp(`^signing-preview: TOKEN_LIST_FILE: 1 of its 2 entries can't be read as tokens and were left out \\(each needs [^\\n]*\\)\\n`));
+  } finally { started.child.kill('SIGKILL'); await started.ended; }
+});
+
 test('The command keeps the simulator\'s caches in a file: one it can\'t read is said and left out, and what it holds is saved when it is asked to stop', async () => {
   const mainnet = await node(1);
   const at = port();

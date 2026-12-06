@@ -879,7 +879,7 @@ A refusal is one line on stderr and exit status 78. Asked to stop (`SIGTERM`, `S
 | Variable | Effect |
 |---|---|
 | `ETHEREUM_RPC_URL`, `ARBITRUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `OPTIMISM_RPC_URL`, `POLYGON_RPC_URL`, `BSC_RPC_URL` | Simulation, `symbol()`/`decimals()` lookups and proxy detection on that chain (Ethereum, Arbitrum One, HyperEVM, Base, OP Mainnet, Polygon, BNB Chain); a chain without one isn't simulated. Any node with `eth_simulateV1` works: the public ones the scripts default to (`EVM_RPCS` in `src/chains.ts`: publicnode's for Ethereum, Base, OP Mainnet, Polygon and BNB Chain, Arbitrum's and Hyperliquid's own) all have it. |
-| `TOKEN_LIST_FILE` | A [tokenlists.org](https://tokenlists.org)-format JSON file, consulted after the built-in tokens. |
+| `TOKEN_LIST_FILE` | A [tokenlists.org](https://tokenlists.org)-format JSON file, consulted after the built-in tokens. Each entry needs a whole-number `chainId`, an `address`, a `symbol` and whole-number `decimals` from 0 to 36. A file that isn't such a list, or has no entry that can be read, is refused at start; entries left out of one that has some are counted on stderr (`liveSetup`'s `said`). |
 | `ETHERSCAN_API_KEY` | Adds Etherscan (API v2: Ethereum, Arbitrum and HyperEVM with one key) after Sourcify. |
 | `SEPOLIA_RPC_URL` | Ethereum Sepolia, the testnet that runs each Ethereum fork before mainnet does (Glamsterdam since 2026-10-06): simulated like the other chains. |
 | `PORT`, `HOST`, `CORS_ORIGIN` | Where the command listens (8787, 127.0.0.1) and the one origin its answers allow (`*`). |

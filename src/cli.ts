@@ -44,10 +44,11 @@ let nodes: CheckedFetch | undefined;
 let fork: ForkSimulator | undefined;
 let deps: Dependencies;
 if (mode === 'live') {
-  try { ({ deps, nodes, fork } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
-  // A cache file that can't be read as one is no reason not to start (the caches start empty), and is said: the
-  // next save writes over it.
-  if (fork.cacheUnread) process.stderr.write(`signing-preview: the cache file (SIGNING_PREVIEW_FORK_CACHE) was not read: ${fork.cacheUnread}. The caches start empty, and the next save writes over it.\n`);
+  let said: string[];
+  try { ({ deps, nodes, fork, said } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
+  // What is no reason not to start, and is said: a cache file that can't be read as one (the caches start empty, and
+  // the next save writes over it), entries of the token list that were left out.
+  for (const what of said) process.stderr.write(`signing-preview: ${what}\n`);
   // Each node is asked which chain it is on before the server listens. One on another chain than its variable's is a
   // deployment's mistake, and the server doesn't start on it: its previews of that chain would be of another's
   // state. One that doesn't answer is said, and asked again by the first preview that needs it.
