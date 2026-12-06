@@ -1,3 +1,5 @@
+import { answered, unsaid, withhold } from './upstream.ts';
+
 /** Minimal JSON-RPC client shared by token, proxy and ABI lookups. Read-only methods only. */
 export interface RpcClient {
   call(chainId: number, method: string, params: unknown[]): Promise<unknown>;
@@ -40,6 +42,7 @@ export class JsonRpcClient implements RpcClient {
   private retryDelayMs: number;
   constructor(urls: Record<number, string>, options: { fetchImpl?: typeof fetch; timeoutMs?: number; retries?: number; retryDelayMs?: number } = {}) {
     this.urls = urls;
+    withhold(...Object.values(urls));
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 8000;
     this.retries = options.retries ?? 3;
@@ -57,8 +60,9 @@ export class JsonRpcClient implements RpcClient {
     const url = this.urls[chainId];
     if (!url) throw new Error(`No RPC URL for chain ${chainId}`);
     for (let attempt = 0; ; attempt++) {
+      // (What a failure says is read without where the node is: src/upstream.ts.)
       const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(this.timeoutMs),
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }).catch((e: unknown) => { throw unsaid(e); });
       const limited = res.status === 429;
       // A gateway's passing failure (502, 503, 504: a load balancer with no backend for a moment) is asked again
       // too, twice at most. Thrown at once, most callers took it for "not read" and went on without what they
@@ -66,7 +70,7 @@ export class JsonRpcClient implements RpcClient {
       // operation previewed as its calls alone (an Alchemy Modular Account on Ethereum, 2026-11-30, in an hour its
       // public node answered 503 now and then; a fresh operation of the same account validated).
       const passing = (res.status === 502 || res.status === 503 || res.status === 504) && attempt < Math.min(this.retries, 2);
-      const body = limited ? undefined : res.ok ? await res.json() as { result?: unknown; error?: { code?: number; message?: string } } : undefined;
+      const body = limited ? undefined : res.ok ? answered(await res.json().catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string } }) : undefined;
       if (passing || ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries)) {
         // As long as the node asks (Retry-After, up to 30 seconds), else twice as long each time; spread by a
         // quarter either way, so that callers refused together don't all come back together.

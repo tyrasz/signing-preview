@@ -2,6 +2,7 @@
 // signature databases are a fallback and are marked unverified, because different functions can share a selector.
 import { keccak256, toFunctionSelector, toFunctionSignature, toHex } from 'viem';
 import { isRpcError, TtlCache, type RpcClient } from './rpc.ts';
+import { withhold } from './upstream.ts';
 import type { AbiResolver, ContractAbi, SignatureCandidate, SignatureResolver } from './types.ts';
 
 export interface AbiSource {
@@ -98,6 +99,7 @@ export class EtherscanAbiSource implements AbiSource {
   private fetchImpl: typeof fetch;
   constructor(apiKey: string, options: { baseUrl?: string; fetchImpl?: typeof fetch } = {}) {
     this.apiKey = apiKey;
+    withhold(apiKey);
     this.base = options.baseUrl ?? 'https://api.etherscan.io/v2/api';
     this.fetchImpl = options.fetchImpl ?? fetch;
   }

@@ -1,5 +1,6 @@
 import { attentionOf, formatUnits, MAX_UINT256, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { CHAINS, chainName, HYPERLIQUID } from '../chains.ts';
+import { withheld } from '../upstream.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, PreviewTrace, ReplayInfo, SimulationRequest, SimulationResult, SimulationSummary } from '../types.ts';
 import { blockText, namedBlock, pinLatest, type BlockAt, type Pinned } from '../block.ts';
 import { batchRefusal, OVER_THE_CAP_LOCALLY, withoutRefused } from '../simulation.ts';
@@ -376,7 +377,8 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
         } catch { /* the node refused the priced run (the balance doesn't cover its gas, say): the first stands */ }
       }
     } catch (error) {
-      outcome = { error: error instanceof Error ? error.message : String(error) };
+      // (A failure's text goes into the preview, which its caller reads: without where a node is, src/upstream.ts.)
+      outcome = { error: withheld(error instanceof Error ? error.message : String(error)) };
     }
   }
   // A call that runs code (calldata, or a contract's creation) and wasn't run is unchecked, and says so at caution:

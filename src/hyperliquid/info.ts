@@ -1,4 +1,5 @@
 import type { ClearinghouseState, HyperliquidInfo, OutcomeMeta, PerpAssetMeta, PerpDex, SpotBalance, SpotPair, SpotToken } from '../types.ts';
+import { unsaid, withhold } from '../upstream.ts';
 
 export const INFO_URLS = {
   mainnet: 'https://api.hyperliquid.xyz/info',
@@ -16,6 +17,7 @@ export class HttpHyperliquidInfo implements HyperliquidInfo {
   /** `retries` retries only HTTP 429 responses (off by default so previews stay fast). */
   constructor(url: string = INFO_URLS.mainnet, options: { fetchImpl?: typeof fetch; ttlMs?: number; retries?: number; retryDelayMs?: number } = {}) {
     this.url = url;
+    withhold(url);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.ttlMs = options.ttlMs ?? 30_000;
     this.retries = options.retries ?? 0;
@@ -26,7 +28,7 @@ export class HttpHyperliquidInfo implements HyperliquidInfo {
     const hit = this.cache.get(key);
     if (cacheable && hit && Date.now() - hit.at < this.ttlMs) return hit.value as Promise<T>;
     const attempt = async (n: number): Promise<T> => {
-      const res = await this.fetchImpl(this.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: key, signal: AbortSignal.timeout(10_000) });
+      const res = await this.fetchImpl(this.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: key, signal: AbortSignal.timeout(10_000) }).catch((e: unknown) => { throw unsaid(e); });
       if (res.status === 429 && n < this.retries) {
         await new Promise(r => setTimeout(r, this.retryDelayMs * (n + 1)));
         return attempt(n + 1);

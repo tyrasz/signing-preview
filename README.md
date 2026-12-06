@@ -895,6 +895,19 @@ What this doesn't do:
 - The server has no access control and no rate limit of its own. It is made to sit behind what has them.
 - The counts are of this process, since it started: several processes are several sets of counts, for whatever scrapes them to add.
 
+## What an answer says of the services behind it
+
+Nothing of where they are. A preview that couldn't be simulated says why in the node's words (`simulation.error`), a replay that couldn't read the chain says what the node answered, and a failure says where it happened: a gateway refusing a key quotes the key or the URL it came with, one that lost its backend names the backend, a refused connection names an address inside the operator's network, and a URL configured without its `https://` is quoted whole by `fetch`. All of those were answered to whoever asked for a preview: `"simulation":{"status":"unavailable","error":"RPC HTTP 401: invalid API key in https://…/v2/<the key> (upstream 10.1.2.3:8545)"}`.
+
+So a service's failure is read without them, where it is read and again where its text goes out (`src/upstream.ts`):
+
+- **What was configured** is taken out wherever it appears: each RPC URL, its host, its password, the parts of its path and query that could be a key (sixteen characters, or eight with letters and digits both: `mainnet` and `v2` are not), the Hyperliquid URL, and the Etherscan key.
+- **What looks like a place** is taken out: a URL of any scheme, a host with a port, an IPv4 or bracketed IPv6 address, and the name after a network error's code (`ECONNREFUSED`, `ENOTFOUND`).
+- **The chain's words stay**: `execution reverted: ERC20: transfer amount exceeds balance`, `insufficient funds for gas * price + value: address 0x… have 1 want 2`, `historical state … is not available`, `RPC HTTP 429`. An address, a hash, an amount and a revert string are none of the above. The example becomes `RPC HTTP 401: invalid API key in (withheld) (upstream (withheld))`.
+- **The server's own failure**, a `500`, says `Internal error (request <id>)` and nothing of the error: the ID is the `x-request-id` its operator finds the record by, and `onError` is handed the error itself.
+
+What this does not do: a gateway's other words are kept (an account's name in "quota exceeded for account acme-prod" is the gateway's to say or not), and so is a host named without a port in a sentence that isn't a network error's. A node whose URL holds a key is best put behind a name that doesn't.
+
 ## Contract and token lookups
 
 **HyperEVM simulation.** The public RPC (`rpc.hyperliquid.xyz/evm`) has no `eth_simulateV1`, `debug_traceCall`, `trace_call`, `eth_createAccessList` or `eth_getProof`, and serves only the latest state. It does have the plain state reads and `eth_call` with state overrides. `RpcSimulator` notices the missing method once and, in live mode, simulates with **`ForkSimulator`** (`signing-preview/fork`), falling back to **`SimulationProbe`**.

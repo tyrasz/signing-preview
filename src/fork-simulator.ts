@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2, PRECOMPILE_SCALE } from './chains.ts';
+import { answered, withheld, withhold } from './upstream.ts';
 import { headerAfter, NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates } from './simulation-probe.ts';
 import { ACTIVATION_REGISTRY_CODE, B20_ASSET_CODE, B20_BOOTSTRAP_SLOT, B20_FACTORY_CODE, B20_STABLECOIN_CODE, POLICY_REGISTRY_CODE } from './b20-reference.ts';
@@ -1246,9 +1247,10 @@ class StateSource {
         // (Cut short as the simulation's time ran out, the request no longer than that: said so, as a read asked past
         // it is. A caller can then keep an answer it had: an extra run's, with a later-seen token watched.)
         if (Date.now() >= this.deadline) throw new ForkTimeout(`the simulation ran out of time fetching chain state${throttled ? ' (the node rate limited its reads)' : ''}`);
-        throw new Error(`state fetch failed: ${e instanceof Error ? e.message : String(e)}`);
+        // (Without where the node is, which a failed connection names: src/upstream.ts.)
+        throw new Error(`state fetch failed: ${withheld(e instanceof Error ? e.message : String(e))}`);
       }
-      const body = res.ok ? await res.json().catch(() => undefined) as unknown : undefined;
+      const body = res.ok ? answered(await res.json().catch(() => undefined) as unknown) : undefined;
       // Rate limits, and load-balanced nodes a block behind ("invalid block height", reth's "block not found") are
       // worth retrying.
       const transient = /rate limit|too many requests|invalid block height|header not found|unknown block|block not found/i;
@@ -1257,7 +1259,7 @@ class StateSource {
       throttled = res.status === 429 || /rate limit|too many requests/i.test(text);
       asked = Number(res.headers?.get?.('retry-after'));
       if ((limited || res.status >= 500 || (res.ok && body === undefined)) && attempt < 8 && !ask.once) { await new Promise(r => setTimeout(r, wait())); continue; }
-      if (!Array.isArray(body)) throw new Error(`state fetch failed: HTTP ${res.status} ${text.slice(0, 160)}`);
+      if (!Array.isArray(body)) throw new Error(`state fetch failed: HTTP ${res.status} ${withheld(text.slice(0, 160))}`);
       const byId = new Map((body as { id: number; result?: unknown; error?: { code?: number; message?: string; data?: Hex } }[]).map(r => [r.id, r]));
       // (A request the answer left out is asked again too: its value is not known.)
       const retry = batch.filter((_, i) => !byId.has(i) || transient.test(byId.get(i)?.error?.message ?? ''));
@@ -2169,6 +2171,7 @@ export class ForkSimulator implements Simulator {
 
   constructor(urls: Record<number, string>, options: ForkSimulatorOptions = {}) {
     this.urls = urls;
+    withhold(...Object.values(urls));
     this.opts = { fetchImpl: options.fetchImpl ?? fetch, batchSize: options.batchSize ?? 20, concurrency: options.concurrency ?? 4, maxRounds: options.maxRounds ?? 24,
       timeoutMs: options.timeoutMs ?? 20_000, block: options.block, header: options.header, onRound: options.onRound, cacheFile: options.cacheFile ?? '', trace: options.trace ?? false, watchTokens: options.watchTokens ?? true, prefetch: options.prefetch ?? process.env.SIGNING_PREVIEW_FORK_PREFETCH !== 'off', profiles: { ...CHAIN_PROFILES, ...options.profiles } };
     if (this.opts.cacheFile) this.loaded = loadForkCache(this.opts.cacheFile);

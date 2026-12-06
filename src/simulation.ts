@@ -2,6 +2,7 @@ import { decodeAbiParameters, decodeErrorResult, encodeAbiParameters, keccak256,
 import { privateKeyToAccount } from 'viem/accounts';
 import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2 } from './chains.ts';
+import { answered, unsaid, withheld, withhold } from './upstream.ts';
 import { knownError } from './errors.ts';
 import { NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates, ProbeFailed, probeSimulate, ProbeUnsupported } from './simulation-probe.ts';
@@ -323,6 +324,7 @@ export class RpcSimulator implements Simulator {
   /** `urls`: an RPC per chain. See RpcSimulatorOptions for the fallback simulator and replays. */
   constructor(urls: Record<number, string>, options: RpcSimulatorOptions = {}) {
     this.urls = urls;
+    withhold(...Object.values(urls));
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.fork = options.fork;
     this.forkBudgetMs = options.forkBudgetMs ?? 3500;
@@ -789,15 +791,16 @@ export class RpcSimulator implements Simulator {
    */
   private async post(url: string, method: string, params: unknown[], limitIsAnswer = false): Promise<{ result?: unknown; error?: { code?: number; message?: string; data?: Hex } }> {
     for (let attempt = 0; ; attempt++) {
-      const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(20_000), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      // (What a failure says is read without where the node is: src/upstream.ts.)
+      const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(20_000), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }).catch((e: unknown) => { throw unsaid(e); });
       const retry = () => attempt < 4 && new Promise(r => setTimeout(r, 500 * 2 ** attempt)).then(() => true);
       if ((res.status === 429 || res.status >= 500) && await retry()) continue;
       if (!res.ok) {
         // A node that refuses says why in the body (a public node asked for a block it counts as archive answers 403).
         const why = await res.json().then(b => (b as { error?: { message?: string } })?.error?.message, () => undefined);
-        throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${why}` : ''}`);
+        throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${withheld(why)}` : ''}`);
       }
-      const body = await res.json() as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } };
+      const body = answered(await res.json().catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } });
       if (body.error && (body.error.code === -32005 || body.error.code === 429 || (limitIsAnswer ? /rate limit|too many requests/i : RATE_LIMITED).test(body.error.message ?? '')) && await retry()) continue;
       if (body.error && /block not found|header not found|unknown block/i.test(body.error.message ?? '') && attempt < 3 && await retry()) continue;
       // An OP Stack block's transactions count against its DA footprint (Jovian), and a simulated block's calls do

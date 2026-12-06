@@ -19,6 +19,7 @@
 import { encodeAbiParameters, keccak256, toFunctionSelector, toHex, type Hex } from 'viem';
 import { formatTimestamp, formatUnits, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
 import { chainName, CHAINS } from '../chains.ts';
+import { withheld } from '../upstream.ts';
 import { isRpcError } from '../rpc.ts';
 import { callerOverrides, decodeTransaction, previewTransaction, simulationRequest, warnOverridden, withOverrides, type PresetSimulation } from '../evm/transaction.ts';
 import type { Tx } from '../evm/common.ts';
@@ -238,7 +239,7 @@ export const metaTransactionAdapter: TypedAdapter = async (data, env) => {
       }
       preset = { result };
       warnOverridden(b, overrides);
-    } catch (e) { preset = { error: (e as Error).message }; }
+    } catch (e) { preset = { error: withheld(e instanceof Error ? e.message : String(e)) }; }
   }
   const p = await previewTransaction(tx, env.deps, context, 'eth_sendTransaction', preset, d);
   for (const detail of p.details) if (!TX_DETAILS.test(detail.label)) b.detail(detail.label, detail.value, detail.raw);

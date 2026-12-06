@@ -132,7 +132,9 @@ export function createPreviewServer(options: ServerOptions) {
     } catch (error) {
       s.error = errorPlace(error, ROOT);
       try { options.onError?.(error, { id, route: s.route }); } catch { /* as above */ }
-      if (!res.headersSent) json(res, 500, { error: { code: 'INTERNAL', message: error instanceof Error ? error.message : 'Internal error' } });
+      // (What went wrong is the operator's to read, in onError and the request's record: an error's text can say
+      // what the server is configured with, and a caller is told which request to ask about.)
+      if (!res.headersSent) json(res, 500, { error: { code: 'INTERNAL', message: `Internal error (request ${id})` } });
     }
   });
 }

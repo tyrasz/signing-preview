@@ -1,5 +1,6 @@
 import { attentionOf, PreviewBuilder, sameAddress, shortAddress } from './format.ts';
 import { chainName } from './chains.ts';
+import { withheld } from './upstream.ts';
 import { presentable, shown } from './names.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, SigningRequest, SimulationRequest, SimulationResult, SimulationSummary, Simulator, Warning } from './types.ts';
 import { accountApprovalWarnings, decodeTransaction, forAccount, normalizeTransaction, quantity, standInsNote, previewTransaction, RequestError, simulationNote, simulationRequest, type PresetSimulation, normalizeOverrides, overriddenWarning, partialWarning, inspectedWarning } from './evm/transaction.ts';
@@ -421,7 +422,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
         presets = txs.map((_, i) => ({ result: whole ? null : results?.[i] ?? null }));
       } catch (error) {
         results = null;
-        const message = error instanceof Error ? error.message : String(error);
+        const message = withheld(error instanceof Error ? error.message : String(error));
         presets = (error as Error)?.name === 'BatchSimulationUnsupported'
           ? txs.map((_, i) => (i === 0 ? undefined : { skipped: SKIPPED_IN_BATCH })) // e.g. HyperEVM: eth_call can check call 1 alone
           : txs.map(() => ({ error: message }));

@@ -10,6 +10,7 @@ import { authorityOf } from './authorization.ts';
 import { accessListChanges, afterParent, blobBaseFeeAfter, blockAccessList, headerOf, keepsToBlock, LATEST_ONLY, type BlockAt, type RpcHeader } from './block.ts';
 import { chainName, CHAINS, OP_STACK } from './chains.ts';
 import { pause } from './deadline.ts';
+import { withheld } from './upstream.ts';
 import { formatUnits } from './format.ts';
 import { previewRequest } from './preview.ts';
 import type { Dependencies, Preview, PreviewContext, ReplayContext, SimulationRequest } from './types.ts';
@@ -151,7 +152,7 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   if (!rpc?.has(chainId) || !deps.simulator) throw new ReplayError('UNAVAILABLE', `No RPC is configured for ${chainName(chainId)}, so its transactions can't be replayed.`);
   const read = async <T>(method: string, params: unknown[]): Promise<T> => {
     // (Given up on at the replay's own deadline, src/deadline.ts: said as that, not as the node's silence.)
-    try { return await rpc.call(chainId, method, params) as T; } catch (e) { if (e instanceof Error && e.name === 'PreviewTimeout') throw e; throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node didn't answer ${method}: ${e instanceof Error ? e.message : String(e)}`); }
+    try { return await rpc.call(chainId, method, params) as T; } catch (e) { if (e instanceof Error && e.name === 'PreviewTimeout') throw e; throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node didn't answer ${method}: ${withheld(e instanceof Error ? e.message : String(e))}`); }
   };
   // A public node is often several behind a load balancer, one of them a moment behind the others: a transaction
   // just mined, or its block or receipt, is asked for once more before it is said not to be there (two replays in 18
