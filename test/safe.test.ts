@@ -52,6 +52,18 @@ test('A delegatecall to anything but Safe’s libraries is danger (the Bybit pat
 test('Gas refunds to a named receiver, a used nonce, and a signer who is not an owner', async () => {
   const refund = await sign({ gasPrice: '1000000000', baseGas: '50000', refundReceiver: BOB });
   assert.ok(codes(refund).includes('safe_gas_refund'));
+  assert.match(detail(refund, 'Gas refund')!, /^up to 0\.00005 ETH for its base gas \(50000 × 1000000000: .*\) and up to 0\.000000001 ETH for each unit of gas it uses, paid by the Safe to 0xb0b0/i);
+  // With no receiver named the refund goes to whoever submits the transaction, and in a token at the price written:
+  // a base gas of 1,000,000 at 1,000,000 units of USDC each is 1,000,000 USDC, whatever the call does. It read
+  // "Send 1,000 USDC" with nothing to look at, the refund a row of two bare numbers.
+  const drain = await sign({ baseGas: '1000000', gasPrice: '1000000', gasToken: USDC });
+  assert.deepEqual([drain.title, drain.attention], ['Safe transaction: Send 1,000 USDC', 'caution']);
+  assert.match(drain.warnings.find(w => w.code === 'safe_gas_refund')!.message, /^The Safe pays a gas refund to whoever submits the transaction: 1,000,000 USDC for its base gas \(1000000 × 1000000: a number the transaction sets, paid whatever the call uses\) and 1 USDC for each unit of gas it uses\. /);
+  assert.match(detail(drain, 'Gas refund')!, /^1,000,000 USDC for its base gas .* paid by the Safe to whoever submits it$/);
+  // A token that isn't known is told in its own units; no base gas, by the price alone; no price, no refund.
+  assert.match(detail(await sign({ baseGas: '7', gasPrice: '3', gasToken: SAFE }), 'Gas refund')!, /^21 base units of 0x5afe…cafe for its base gas /);
+  assert.match(detail(await sign({ gasPrice: '1000000000' }), 'Gas refund')!, /^up to 0\.000000001 ETH for each unit of gas it uses, paid by the Safe to whoever submits it \(at the lower of this price and the transaction's own\)$/);
+  assert.ok(!codes(await sign({ baseGas: '1000000', gasToken: USDC })).includes('safe_gas_refund'));
   const rpc = { has: () => true, call: async (_c: number, _m: string, p: unknown[]) => ((p[0] as { data: string }).data === '0xaffed0e0' ? '0x9' : `0x${'0'.repeat(64)}`) };
   const stale = await sign({}, { ...deps, rpc });
   assert.ok(codes(stale).includes('safe_nonce_used'));

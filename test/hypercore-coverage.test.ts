@@ -12,11 +12,14 @@ import { codes, detail, mockDeps, NOW } from './helpers.ts';
 const ZERO = '0x0000000000000000000000000000000000000000';
 const VAULT = '0xdfc24b077bc1425ad1dea75bcb6f8158e10df303';
 
+// (The domain's type is declared, as a wallet is sent it: viem and ethers add it to what they hand a wallet.)
+const DOMAIN_TYPE = [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }];
+
 async function l1(action: Record<string, unknown>, signer = ALICE): Promise<Preview> {
   const nonce = NOW - 1000;
   const typed = {
     domain: { name: 'Exchange', version: '1', chainId: 1337, verifyingContract: ZERO },
-    types: { Agent: [{ name: 'source', type: 'string' }, { name: 'connectionId', type: 'bytes32' }] },
+    types: { EIP712Domain: DOMAIN_TYPE, Agent: [{ name: 'source', type: 'string' }, { name: 'connectionId', type: 'bytes32' }] },
     primaryType: 'Agent', message: { source: 'a', connectionId: l1ActionHash(action, nonce) },
   };
   return previewRequest({ method: 'eth_signTypedData_v4', params: [signer, JSON.stringify(typed)] }, { now: NOW, hyperliquid: { action, nonce } }, mockDeps());
@@ -35,7 +38,7 @@ const SDK_TYPES: Record<string, [string, string][]> = {
 function userSigned(primary: keyof typeof SDK_TYPES, message: Record<string, unknown>) {
   const typed = {
     domain: { name: 'HyperliquidSignTransaction', version: '1', chainId: 42161, verifyingContract: ZERO },
-    types: { [`HyperliquidTransaction:${primary}`]: SDK_TYPES[primary].map(([name, type]) => ({ name, type })) },
+    types: { EIP712Domain: DOMAIN_TYPE, [`HyperliquidTransaction:${primary}`]: SDK_TYPES[primary].map(([name, type]) => ({ name, type })) },
     primaryType: `HyperliquidTransaction:${primary}`,
     message: { hyperliquidChain: 'Mainnet', ...message },
   };

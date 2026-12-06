@@ -90,12 +90,39 @@ export const oneInchOrderAdapter: TypedAdapter = async (data, env) => {
   if (contract !== ONEINCH_V6) b.warn('caution', 'unknown_settlement', `${contract} is not 1inch's Aggregation Router v6, though the request calls it that.`);
   if (env.signer && !sameAddress(maker, env.signer)) b.warn('caution', 'order_maker_mismatch', `The order's maker is ${shortAddress(maker)}, not ${shortAddress(env.signer)}, who is asked to sign it.`);
   priceChecks(b, maker, receiver, taking, sell.text, '1inch');
-  if (!NATIVE.includes(makerAsset) && sell.decimals !== undefined) await canMoveNow(env, b, chainId, maker, makerAsset, { address: makerAsset, symbol: sell.symbol!, decimals: sell.decimals }, making, { address: ONEINCH_V6, name: "1inch's router" });
-  b.note('This is an off-chain signature; it costs no gas. Anyone can fill the order at this price until it expires or you cancel it.');
+  // The order's makerTraits (MakerTraitsLib, as the router's verified source has it): flags in its high bits, and in
+  // its low 200 the only taker allowed (the last ten bytes of an address), when it expires, a nonce and a series.
+  const traits = big(m.makerTraits) ?? 0n, flag = (bit: bigint) => ((traits >> bit) & 1n) === 1n;
+  const expires = (traits >> 80n) & ((1n << 40n) - 1n), taker = traits & ((1n << 80n) - 1n);
+  if (m.makerTraits !== undefined) {
+    b.detail('Valid until', expires ? formatTimestamp(Number(expires) * 1000) : 'no expiry (until it is filled or you cancel it)', expires.toString());
+    if (expires && Number(expires) * 1000 < env.now) b.warn('info', 'expired', 'This order has already expired.');
+    if (taker) b.detail('Can be filled by', `only an address ending in ${taker.toString(16).padStart(20, '0')}`);
+    if (flag(255n)) b.detail('Partial fills', 'not allowed');
+    if (flag(248n)) b.detail('Tokens taken through', 'Permit2 (your Permit2 allowance to the router, not the token\'s own)');
+    if (flag(252n) || flag(251n)) b.detail('Calls when filled', `${[flag(252n) && 'before', flag(251n) && 'after'].filter(Boolean).join(' and ')} the trade, to a contract its extension names`);
+  }
+  // An order with an extension (the flag at bit 249). The extension is bytes the order's salt commits to and this
+  // request doesn't carry: among them the contract that computes, at each fill, what the taker pays
+  // (OrderLib.calculateTakingAmount asks it where the extension names one, and the written takingAmount is then no
+  // part of the price). 1inch's Fusion orders are made so, with 1inch's own auction for the contract; so can an
+  // order be that sells for whatever its contract says. Shown as the plain order it isn't, "Sell 1 WETH for 3,500
+  // USDC" with nothing to look at, it could be filled for nothing.
+  const extended = flag(249n);
+  if (extended) {
+    b.detail('Price set by', "the order's extension, which this request doesn't show");
+    b.warn('caution', 'order_extension', `This order has an extension, which isn't part of what you are shown here: a contract it names can set what you are paid when the order is filled, and the ${buy.text} written in the order is then not a minimum. 1inch's Fusion swaps are orders like this (their extension is 1inch's auction); an order made to look like one can sell your ${sell.text} for far less.`);
+  }
+  // (With the Permit2 flag the router takes the tokens through Permit2, whose allowance is not read here.)
+  if (!NATIVE.includes(makerAsset) && sell.decimals !== undefined && !flag(248n)) await canMoveNow(env, b, chainId, maker, makerAsset, { address: makerAsset, symbol: sell.symbol!, decimals: sell.decimals }, making, { address: ONEINCH_V6, name: "1inch's router" });
+  b.note(`This is an off-chain signature; it costs no gas. Anyone can fill the order ${extended ? 'at the price its extension sets' : 'at this price'} until it expires or you cancel it.`);
+  const paid = sameAddress(receiver, maker) ? '' : `, paid to ${shortAddress(receiver)}`;
   return {
-    title: `Sell ${sell.text} for ${buy.text} (1inch limit order)`, summary: `Signs a 1inch limit order: ${sell.text} for ${buy.text}${sameAddress(receiver, maker) ? '' : `, paid to ${shortAddress(receiver)}`}.`,
-    decoder: 'oneinch_limit_order', status: sell.decimals !== undefined && buy.decimals !== undefined ? 'full' : 'partial', b, network: { kind: 'evm', chainId, name: chainName(chainId) },
-    assetChanges: changes(maker, { raw: making, token: makerAsset, a: sell }, { raw: taking, token: takerAsset, a: buy }, sameAddress(receiver, maker)),
+    title: extended ? `Sell ${sell.text} at a price its extension sets (1inch order; ${buy.text} written)` : `Sell ${sell.text} for ${buy.text} (1inch limit order)`,
+    summary: extended ? `Signs a 1inch order with an extension: ${sell.text} sold for what the extension's contract sets at each fill (the order writes ${buy.text})${paid}.` : `Signs a 1inch limit order: ${sell.text} for ${buy.text}${paid}.`,
+    decoder: 'oneinch_limit_order', status: sell.decimals !== undefined && buy.decimals !== undefined && !extended ? 'full' : 'partial', b, network: { kind: 'evm', chainId, name: chainName(chainId) },
+    // (What an order with an extension pays isn't known from the order: only what it sells is listed.)
+    assetChanges: changes(maker, { raw: making, token: makerAsset, a: sell }, { raw: taking, token: takerAsset, a: buy }, sameAddress(receiver, maker) && !extended),
   };
 };
 

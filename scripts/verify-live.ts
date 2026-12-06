@@ -26,7 +26,8 @@
 import { createPublicClient, http, formatUnits, toFunctionSelector, encodeFunctionData, decodeEventLog, decodeErrorResult, encodeAbiParameters, keccak256, pad as padHex, parseAbi, parseAbiItem, parseUnits, toHex, type Hex, type Address } from 'viem';
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts';
 import { previewRequest } from '../src/preview.ts';
-import { builtinTokens, CHAINS, EVM_RPCS, HYPERCORE_CCTP_WITHDRAWAL, StaticTokenRegistry } from '../src/chains.ts';
+import { builtinTokens, CHAINS, EVM_RPCS, HYPERCORE_CCTP_WITHDRAWAL, PERMIT2, StaticTokenRegistry } from '../src/chains.ts';
+import { UNISWAPX_REACTORS } from '../src/typed-data/permit.ts';
 import { LEAST_TIP } from '../src/evm/tx-checks.ts';
 import { RANGO } from '../src/evm/rango.ts';
 import { ChainedTokenRegistry, OnchainTokenRegistry } from '../src/tokens.ts';
@@ -720,6 +721,19 @@ console.log('\n# Contracts read from their layout or signed types: still the cod
   }
   const modules = await rpcCall(42161, 'eth_call', [{ to: '0x0000000000bbf5c5fd284e657f01bd000933c96d', data: '0xb2494df3' }, 'latest']);
   check(!!modules && modules.length > 130, 'Velora Delta adapter modules'.padEnd(34), modules ? `${(modules.length - 2) / 2} bytes` : 'no answer');
+  // UniswapX's reactors (UNISWAPX_REACTORS in src/typed-data/permit.ts), the only spenders a UniswapX order is shown
+  // as a swap for: each still takes its tokens through the Permit2 everyone uses (permit2()), and is the reactor
+  // its name says at Sourcify (an exact match of UniswapX's source).
+  for (const [id, reactors] of Object.entries(UNISWAPX_REACTORS)) for (const [reactor, reactorName] of Object.entries(reactors)) {
+    const permit2 = word(await rpcCall(Number(id), 'eth_call', [{ to: reactor, data: '0x12261ee7' }, 'latest']));
+    check(permit2 === PERMIT2.toLowerCase(), `UniswapX ${reactorName}, ${CHAINS[Number(id)].name}`.slice(0, 34).padEnd(34), `permit2() ${permit2 ?? 'no answer'}`);
+    // (Sourcify out of reach is passed over, unless VERIFY_LIVE_STRICT=1, as step 6's lookups are.)
+    let verified: { match?: string; compilation?: { name?: string } } | undefined;
+    try { const r = await fetch(`https://sourcify.dev/server/v2/contract/${id}/${reactor}?fields=compilation`, { signal: AbortSignal.timeout(15_000) }); verified = r.status === 403 || r.status === 407 ? undefined : await r.json() as typeof verified; } catch { verified = undefined; }
+    if (verified) check(verified.match === 'exact_match' && verified.compilation?.name === reactorName, `  at Sourcify: ${reactorName}`.slice(0, 34).padEnd(34), `${verified.match} ${verified.compilation?.name}`);
+    else if (process.env.VERIFY_LIVE_STRICT === '1') check(false, `  at Sourcify: ${reactorName}`.slice(0, 34).padEnd(34), 'sourcify.dev not reachable');
+    else console.log(`skip Sourcify's record of ${reactorName}: sourcify.dev not reachable from here`);
+  }
 }
 
 // The least fee a chain's nodes take (LEAST_TIP in src/evm/tx-checks.ts): a request naming less is told the network

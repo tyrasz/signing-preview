@@ -27,15 +27,18 @@ const SEND_TO_EVM_TYPES = {
   ],
 };
 
+// (The domain's type is declared, as a wallet is sent it: viem and ethers add it to what they hand a wallet.)
+const DOMAIN_TYPE = [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }];
+
 function sendToEvm(overrides: Record<string, unknown> = {}) {
   const message = { hyperliquidChain: 'Mainnet', token: 'USDC', amount: '10', sourceDex: 'spot', destinationRecipient: ALICE, addressEncoding: 'hex', destinationChainId: 3, gasLimit: 200000, data: '0x', nonce: NOW, ...overrides };
-  const typed = { domain: { name: 'HyperliquidSignTransaction', version: '1', chainId: 42161, verifyingContract: ZERO }, types: SEND_TO_EVM_TYPES, primaryType: 'HyperliquidTransaction:SendToEvmWithData', message };
+  const typed = { domain: { name: 'HyperliquidSignTransaction', version: '1', chainId: 42161, verifyingContract: ZERO }, types: { EIP712Domain: DOMAIN_TYPE, ...SEND_TO_EVM_TYPES }, primaryType: 'HyperliquidTransaction:SendToEvmWithData', message };
   return previewRequest({ method: 'eth_signTypedData_v4', params: [ALICE, JSON.stringify(typed)] }, { now: NOW, account: ALICE }, mockDeps());
 }
 
 function userSigned(primary: string, fields: [string, string][], message: Record<string, unknown>) {
   const typed = { domain: { name: 'HyperliquidSignTransaction', version: '1', chainId: 42161, verifyingContract: ZERO },
-    types: { [`HyperliquidTransaction:${primary}`]: fields.map(([name, type]) => ({ name, type })) }, primaryType: `HyperliquidTransaction:${primary}`, message: { hyperliquidChain: 'Mainnet', ...message } };
+    types: { EIP712Domain: DOMAIN_TYPE, [`HyperliquidTransaction:${primary}`]: fields.map(([name, type]) => ({ name, type })) }, primaryType: `HyperliquidTransaction:${primary}`, message: { hyperliquidChain: 'Mainnet', ...message } };
   return previewRequest({ method: 'eth_signTypedData_v4', params: [ALICE, JSON.stringify(typed)] }, { now: NOW, account: ALICE }, mockDeps());
 }
 

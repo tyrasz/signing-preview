@@ -142,6 +142,69 @@ export function mismatch(data: TypedData): string | null {
   }
 }
 
+/** How many structs and lists deep the signed part of a message is followed (signedPart). */
+const NESTED_MOST = 200;
+
+/** The fields a domain has where the types declare none (the digest's: viem's getTypesForEIP712Domain). */
+const DOMAIN_FIELDS = new Set(['name', 'version', 'chainId', 'verifyingContract', 'salt']);
+
+/**
+ * The typed data with nothing in its message and its domain but what a signature over it covers. A struct is hashed
+ * as the fields its type declares, and no other key of the object given for it is looked at: by this digest, by
+ * viem's, by ethers' or by MetaMask's. So a key the types don't declare is no part of what is signed, and anything
+ * that read one showed what the request said beside the message, not the message. A USDC permit for an unlimited
+ * amount, given an undeclared `allowed: false`, read "Revoke USDC permission" with nothing to look at, under the
+ * digest of the unlimited permit; an undeclared `deadline` hid a long one, and an undeclared list in a Permit2
+ * witness stood for what a swap would pay. Everything that reads typed data reads this (previewTypedData).
+ *
+ * `unsigned` names the first few keys left out (as text safe to show), `count` how many there were. The work is the
+ * message's length: each key of each object given for a struct is looked up once, and what the types don't declare
+ * is not gone into. Throws a RangeError where the declared part of the message is nested more than NESTED_MOST deep
+ * (Seaport's bulk order, the deepest in use, is 24 lists down): what is handed on can be followed by code that
+ * calls itself at each level, where a message 3,000 levels down ended one adapter with the stack and was a fault.
+ */
+export function signedPart(data: TypedData): { data: TypedData; unsigned: string[]; count: number } {
+  const unsigned: string[] = [], path: string[] = [];
+  let count = 0;
+  const declared = new Map<string, Map<string, string>>();
+  const fieldsOf = (type: string): Map<string, string> => {
+    let fields = declared.get(type);
+    if (!fields) declared.set(type, fields = new Map(data.types[type].map(f => [f.name, f.type])));
+    return fields;
+  };
+  const left = (key: string) => {
+    if (count++ < 4) unsigned.push([...path.slice(0, 6), shown(key, 40) || '(an empty name)'].join('.'));
+  };
+  const kept = (type: string, value: unknown, depth: number): unknown => {
+    if (depth > NESTED_MOST) throw new RangeError('the message is nested too deeply to follow');
+    if (Object.hasOwn(data.types, type)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      const fields = fieldsOf(type), own: [string, unknown][] = [];
+      for (const [key, inner] of Object.entries(value)) {
+        const of = fields.get(key);
+        if (of === undefined) { left(key); continue; }
+        path.push(shown(key, 40));
+        own.push([key, kept(of, inner, depth + 1)]);
+        path.pop();
+      }
+      // (Object.fromEntries defines each key as the object's own: a field named "__proto__" stays a field.)
+      return Object.fromEntries(own);
+    }
+    if (type.endsWith(']') && Array.isArray(value) && Object.hasOwn(data.types, elementType(type))) {
+      const of = type.slice(0, type.lastIndexOf('['));
+      return value.map(item => kept(of, item, depth + 1));
+    }
+    return value;
+  };
+  path.push('message');
+  const message = kept(data.primaryType, data.message, 0) as TypedData['message'];
+  path[0] = 'domain';
+  const domain = Object.hasOwn(data.types, 'EIP712Domain')
+    ? kept('EIP712Domain', data.domain, 0) as TypedData['domain']
+    : Object.fromEntries(Object.entries(data.domain).filter(([key]) => DOMAIN_FIELDS.has(key) || (left(key), false)));
+  return { data: { types: data.types, primaryType: data.primaryType, domain, message }, unsigned, count };
+}
+
 /**
  * The most characters of type strings hashed for one digest. A struct's type hash is over its own declaration and
  * that of every struct it refers to, directly or not, so a chain of n types referring each to the next has type

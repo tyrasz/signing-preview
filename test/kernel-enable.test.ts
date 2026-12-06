@@ -322,7 +322,8 @@ test('A malformed Kernel Enable message doesn\'t throw: it is a danger (whoever 
     assert.equal(p.decoding.status, 'opaque');
     assert.equal(p.title, 'Sign a Kernel Enable message for 0xacc0…0001 (contents unreadable)');
     assert.equal(p.attention, 'danger');
-    assert.deepEqual(codes(p).filter(c => c !== 'kernel_enable_type_mismatch'), ['kernel_enable_unreadable']);
+    // (With `typed_data_unfit` where the message isn't one its types describe: no digest, and that is said.)
+    assert.deepEqual(codes(p).filter(c => c !== 'kernel_enable_type_mismatch' && c !== 'typed_data_unfit'), ['kernel_enable_unreadable']);
   }
   const bad = await sign(enable({}, { verifyingContract: 'nope' }));
   assert.equal(bad.title, 'Sign a Kernel Enable message for a Kernel account (contents unreadable)');

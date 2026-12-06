@@ -12,7 +12,7 @@ import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
 import { simulatedCoreActions } from './evm/hyperliquid.ts';
-import { domainChainId, domainName, malformedTypes, mismatch, parseTypedData, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
+import { domainChainId, domainName, malformedTypes, mismatch, parseTypedData, signedPart, str, typedDataDigestOrWhy, type TypedAdapter } from './typed-data/common.ts';
 import { hyperliquidL1Adapter, hyperliquidUserSignedAdapter } from './typed-data/hyperliquid.ts';
 import { genericTypedDataAdapter, permitAdapter } from './typed-data/permit.ts';
 import { eip3009Adapter } from './typed-data/eip3009.ts';
@@ -198,8 +198,13 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   if (method === 'eth_signTypedData' && Array.isArray(signer ?? raw)) {
     throw new RequestError('Legacy eth_signTypedData (v1) is not supported; use eth_signTypedData_v4');
   }
-  let data;
-  try { data = parseTypedData(raw); } catch (error) { throw new RequestError(error instanceof Error ? error.message : String(error)); }
+  let data, unsigned: string[], unsignedCount: number;
+  try {
+    // What a signature covers, and nothing the request says beside it, is what is read from here on (signedPart).
+    ({ data, unsigned, count: unsignedCount } = signedPart(parseTypedData(raw)));
+  } catch (error) {
+    throw new RequestError(error instanceof RangeError ? "The typed data's message doesn't match its types: the message is nested too deeply to follow" : error instanceof Error ? error.message : String(error));
+  }
   const env = { deps, context, signer: typeof signer === 'string' && ADDRESS.test(signer) ? signer.toLowerCase() : null, now: context.now ?? Date.now() };
   // Types that declare a field twice are not followed down the message by anything (malformedTypes says why): the
   // request is shown as what it is, with nothing read from it but its domain.
@@ -237,9 +242,25 @@ async function previewTypedData(method: string, params: unknown[], context: Prev
   if (!result) throw new RequestError(`The typed data's message doesn't match its types: ${mismatch(data) ?? 'it could not be read'}`);
   const d = result;
   if (env.signer && context.account && env.signer !== context.account.toLowerCase()) d.b.warn('danger', 'signer_mismatch', `The request asks ${env.signer} to sign, but the connected account is ${context.account}.`);
+  if (unsignedCount) {
+    const more = unsignedCount - unsigned.length;
+    d.b.note(`The request carries ${unsignedCount === 1 ? 'a field' : `${unsignedCount} fields`} its types don't declare (${unsigned.join(', ')}${more > 0 ? ` and ${more} more` : ''}). A signature doesn't cover ${unsignedCount === 1 ? 'it' : 'them'}, so nothing shown here is read from ${unsignedCount === 1 ? 'it' : 'them'}.`);
+  }
+  // Types that declare no EIP712Domain. The digest here is under the domain's fields as they are given (viem's and
+  // ethers' reading, and the chain and contract shown are that domain's). MetaMask's signing library takes an
+  // undeclared domain type for one with no fields, and signs under an empty domain, whatever the request's domain
+  // holds: a signature tied to no chain and no contract, under another digest than the one shown.
+  if (!Object.hasOwn(data.types, 'EIP712Domain') && Object.keys(data.domain).length)
+    d.b.warn('caution', 'domain_undeclared', "The request's types don't declare its domain (they have no EIP712Domain). Wallets differ on what they sign then: some take the domain as it is given, which is what is shown here, and others (MetaMask's signing library among them) sign under an empty domain: a signature tied to no chain and no contract, with another digest than the one shown.");
   const hashed = typedDataDigestOrWhy(data);
   if (hashed.digest) d.b.detail('EIP-712 digest', hashed.digest);
-  else d.b.note(`The EIP-712 digest could not be computed: ${hashed.why}.`);
+  else {
+    d.b.note(`The EIP-712 digest could not be computed: ${hashed.why}.`);
+    // What a wallet signs for such a message, where it signs at all, is its encoder's choice and not the same in
+    // each: a true-or-false field given as the text "false" is signed as true by ethers' and by MetaMask's. Said
+    // in a note alone, a DAI permit so written read "Revoke DAI permission" with nothing to look at.
+    d.b.warn('caution', 'typed_data_unfit', `This message isn't one its types describe (${hashed.why}), so what a wallet would sign for it isn't known here: wallets that sign such a message don't all read it the same way. What is shown is a reading of the request, not of what gets signed.`);
+  }
   return {
     schema: 'signing-preview/1', method, kind: 'typed_data', network: d.network,
     title: d.title, summary: d.summary, details: d.b.details, assetChanges: d.assetChanges ?? [], ...(d.approvals?.length && { approvals: d.approvals }), warnings: d.b.warnings, attention: attentionOf(d.b.warnings),

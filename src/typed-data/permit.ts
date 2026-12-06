@@ -1,6 +1,6 @@
 import { shown as named } from '../names.ts';
 import { formatDuration, formatTimestamp, formatUnits, isUnlimited, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
-import { chainName, PERMIT2 } from '../chains.ts';
+import { chainName, CHAINS, PERMIT2 } from '../chains.ts';
 import { tokenSourceWarnings } from '../evm/common.ts';
 import type { TokenInfo } from '../types.ts';
 import { big, domainChainId, str, type TypedAdapter, type TypedDecoded, type TypedEnv, type TypedData, domainName } from './common.ts';
@@ -52,7 +52,11 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
   const network = chainId !== null ? { kind: 'evm' as const, chainId, name: chainName(chainId) } : null;
   const m = data.message;
   const b = new PreviewBuilder();
-  const result = (title: string, summary: string, decoder: string, status: TypedDecoded['status']): TypedDecoded => ({ title, summary, decoder, status, b, network });
+  // (Each of these is for the chain its domain names: one for another chain than the wallet's is said to be.)
+  const result = (title: string, summary: string, decoder: string, status: TypedDecoded['status']): TypedDecoded => {
+    if (env.context.chainId && chainId !== null && chainId !== env.context.chainId) b.warn('caution', 'chain_mismatch', `The signature is for ${chainName(chainId)}, but the wallet is on ${chainName(env.context.chainId)}.`);
+    return { title, summary, decoder, status, b, network };
+  };
   const offChainNote = () => b.note('This is an off-chain signature: it costs no gas now, but anyone holding it can submit it later to use the permission.');
 
   // ERC-721 permits (EIP-4494, Uniswap V3's positions: Permit(address spender,uint256 tokenId,uint256 nonce,uint256
@@ -76,11 +80,18 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
     if (chainId !== null) tokenSourceWarnings(b, chainId, info);
     const spender = str(m.spender);
     const daiStyle = m.allowed !== undefined;
-    const value = daiStyle ? (m.allowed === true || m.allowed === 'true' ? (1n << 256n) - 1n : 0n) : big(m.value);
+    // DAI's `allowed` is a bool. Given as anything but true or false, no digest is computed here, and the encoders
+    // wallets sign with (ethers', MetaMask's) take whatever JavaScript calls truthy for true: the texts "false", "0"
+    // and "no" among them. Read as false, such a permit was "Revoke DAI permission" with nothing to look at, for a
+    // signature that gave the spender everything. Anything but false is shown as the permission it can be signed
+    // as, and a value that is neither is said to be one.
+    const loose = daiStyle && typeof m.allowed !== 'boolean';
+    const value = daiStyle ? (m.allowed === false ? 0n : (1n << 256n) - 1n) : big(m.value);
     b.detail('Token', info ? `${info.symbol} (${tokenAddress})` : `${domainName(data)} (${tokenAddress})`, tokenAddress)
       .detail('Owner', str(m.owner ?? m.holder)).detail('Spender', spender).detail('Allowance', amountText(value, info, tokenAddress), value?.toString());
     deadline(b, env, 'Signature valid until', m.deadline ?? m.expiry);
     if (value !== null && isUnlimited(value)) b.warn('caution', 'unlimited_permit', `${shortAddress(spender)} will be able to move all of this token from your wallet.`);
+    if (loose) b.warn('danger', 'permit_allowed_unclear', `The permit's "allowed" is ${named(JSON.stringify(m.allowed) ?? '', 24) || 'unreadable'}, which is neither true nor false. Wallets sign anything that isn't empty or zero as true (the text "false" too), so this is shown as the unlimited permission it can be signed as, not as a revocation.`);
     if (env.signer && !sameAddress(str(m.owner ?? m.holder), env.signer)) b.warn('danger', 'permit_owner_mismatch', 'The permit owner is not the signing account.');
     if (!info) b.warn('caution', 'unknown_token', 'The token is not in the known-token list; its name comes from the signing domain and is unverified.');
     const owner = str(m.owner ?? m.holder);
@@ -133,7 +144,7 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
         const bitmap = (await words(env, chainId, PERMIT2, `0x4fe02b44${w(env.signer)}${w(nonce >> 8n)}`))?.[0];
         if (bitmap !== undefined && (bitmap >> (nonce & 0xffn)) & 1n) b.warn('info', 'signature_nonce_used', `This Permit2 transfer's nonce (${nonce}) has already been used, so the signature can't be used.`);
       }
-      const order = data.primaryType.includes('Witness') ? await uniswapXOrder(m.witness, env, chainId, spender, lines.join(', '), b) : null;
+      const order = data.primaryType.includes('Witness') ? await uniswapXOrder(m.witness, env, chainId, spender, lines.join(', '), b, sameAddress(str(data.domain.verifyingContract), PERMIT2)) : null;
       if (order) { offChainNote(); return result(order.title, order.summary, 'uniswapx_order', 'full'); }
       // 0x's gasless swap: the witness binds the recipient, the token bought and the least it gives (src/typed-data/settler.ts).
       const settler = settlerWitness(data.types, data.primaryType, m);
@@ -157,16 +168,37 @@ export const permitAdapter: TypedAdapter = async (data, env) => {
 };
 
 /**
+ * UniswapX's reactors: the contracts a UniswapX order's Permit2 signature names as its spender. A reactor takes an
+ * order's input only in a fill that pays the outputs the order signs for (and takes only a signature over its own
+ * order type). Nothing else that such a signature names is held to them: Permit2 hands the tokens to the spender, and
+ * the order is so much text beside it. Each of these is verified at Sourcify under the reactor's name (an exact
+ * match of UniswapX's source), with permit2() the Permit2 everyone uses (`npm run verify:live` reads both).
+ */
+export const UNISWAPX_REACTORS: Record<number, Record<string, string>> = {
+  1: { '0x6000da47483062a0d734ba3dc7576ce6a0b645c4': 'ExclusiveDutchOrderReactor', '0x00000011f84b9aa48e5f8aa8b9897600006289be': 'V2DutchOrderReactor' },
+  42161: { '0x1bd1aadc9e230626c44a139d7e70d842749351eb': 'V2DutchOrderReactor', '0xb274d5f4b833b61b340b654d600a864fb604a87c': 'V3DutchOrderReactor' },
+  8453: { '0x000000001ec5656dcdb24d90dfa42742738de729': 'PriorityOrderReactor' },
+};
+
+/**
  * A UniswapX order carried as a Permit2 witness (Dutch, V2/V3 Dutch, priority and limit orders all have an `info`
  * with the reactor and swapper, and outputs of token, amount and recipient). The swapper gets the outputs addressed to
  * it; others (an interface fee) are listed. Amounts are the least each output can decay to.
+ *
+ * It is a swap only where the spender is one of UniswapX's reactors (UNISWAPX_REACTORS). A witness of this shape
+ * signed for any other spender read "Swap 1,000 USDC for at least 0.5 WETH (UniswapX)" with nothing to look at, and
+ * let that spender take the 1,000 USDC for nothing: it is said to be that, and shown as the Permit2 transfer it is.
  */
-async function uniswapXOrder(witness: unknown, env: TypedEnv, chainId: number | null, spender: string, input: string, b: PreviewBuilder): Promise<{ title: string; summary: string } | null> {
+async function uniswapXOrder(witness: unknown, env: TypedEnv, chainId: number | null, spender: string, input: string, b: PreviewBuilder, permit2: boolean): Promise<{ title: string; summary: string } | null> {
   if (!witness || typeof witness !== 'object' || chainId === null) return null;
   const w = witness as Record<string, unknown>;
   const info = w.info as Record<string, unknown> | undefined;
   const outputs = (Object.values(w).find(v => Array.isArray(v) && v.every(o => o && typeof o === 'object' && 'token' in o && 'recipient' in o)) ?? null) as Record<string, unknown>[] | null;
-  if (!info || !info.swapper || !outputs?.length) return null;
+  if (!info || typeof info !== 'object' || !info.swapper || !outputs?.length) return null;
+  if (!permit2 || !Object.hasOwn(UNISWAPX_REACTORS[chainId] ?? {}, spender.toLowerCase())) {
+    b.warn('danger', 'uniswapx_unknown_reactor', `This is written as a UniswapX order, but it lets ${shortAddress(spender)} take the tokens, which isn't one of the UniswapX reactors known here${CHAINS[chainId] ? ` on ${chainName(chainId)}` : ''}. Only a reactor is held to what an order says you receive: this spender can take ${input} and pay nothing.`);
+    return null;
+  }
   const swapper = str(info.swapper).toLowerCase(), reactor = str(info.reactor).toLowerCase();
   const least = (o: Record<string, unknown>) => {
     const vals = ['minAmount', 'endAmount', 'startAmount', 'amount'].map(k => big(o[k])).filter((v): v is bigint => v !== null);

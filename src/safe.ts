@@ -10,7 +10,7 @@ import { CHAINS } from './chains.ts';
 import { callerOverrides, decodeTransaction, simulationNote, warnOverridden } from './evm/transaction.ts';
 import { netChanges, nftChanges } from './evm/effects.ts';
 import type { AdapterEnv, Decoded } from './evm/common.ts';
-import type { AssetChange, SimulationRequest, SimulationResult, Warning } from './types.ts';
+import type { AssetChange, SimulationRequest, SimulationResult, TokenInfo, Warning } from './types.ts';
 import { configChanges, SAFE_SINGLETONS, simulateSafeExecution, type SafeConfig } from './safe-sim.ts';
 import { namedBlock, pinLatest } from './block.ts';
 import { tracePreviews, noTrace, type TraceEnv } from './evm/trace.ts';
@@ -338,15 +338,25 @@ export async function describeSafeTx(t: SafeTx, chainId: number, env: AdapterEnv
     b.warn('danger', 'safe_calls_unread', `The batch has ${calls.length} calls, and the ${rest.length} after the first ${MAX_LISTED} aren't decoded here: any of them can move what the Safe holds, approve a spender or change the Safe. Don't sign it on the calls listed alone${env.deps.simulator ? ': what a simulation of the whole batch shows, if one is shown below, is all that is told of them' : ''}.`);
   }
 
-  // Gas refund: the Safe pays whoever executes (or refundReceiver) up to (safeTxGas + baseGas) × gasPrice of gasToken.
+  // Gas refund (the Safe's handlePayment): the Safe pays (gas used + baseGas) × gasPrice to refundReceiver, or to
+  // whoever submits the transaction where that is zero. In a token the price is the one written here, whatever the
+  // transaction itself pays; in the coin it is the lower of the two. baseGas is a number the transaction sets, not
+  // gas that gets used: baseGas × gasPrice is paid whatever the call does. A transfer of 1 USDC with a base gas of
+  // 1,000,000 at 1,000,000 units of USDC each pays 1,000,000 USDC to whoever submits it: with no receiver named it
+  // read "Send 1 USDC" with nothing to look at, the refund a row of two bare numbers.
   if (t.gasPrice > 0n) {
-    const native = /^0x0{40}$/.test(t.gasToken);
-    const who = /^0x0{40}$/.test(t.refundReceiver) ? 'whoever submits it' : t.refundReceiver;
-    b.detail('Gas refund', `up to ${(t.safeTxGas + t.baseGas).toString()} gas × ${t.gasPrice} in ${native ? CHAINS[chainId]?.nativeSymbol ?? 'native' : shortAddress(t.gasToken)}, paid by the Safe to ${who}`);
+    const native = /^0x0{40}$/.test(t.gasToken), toSubmitter = /^0x0{40}$/.test(t.refundReceiver);
+    const who = toSubmitter ? 'whoever submits it' : t.refundReceiver;
+    let token: TokenInfo | null | undefined;
+    if (!native) try { token = await env.deps.tokens?.get(chainId, t.gasToken); } catch { token = undefined; }
+    const paid = (v: bigint) => (native ? coin(v) : token ? `${formatUnits(v, token.decimals)} ${token.symbol}` : `${v} base units of ${shortAddress(t.gasToken)}`);
+    const fixed = t.baseGas * t.gasPrice, upTo = native ? 'up to ' : '';
+    const amount = `${fixed > 0n ? `${upTo}${paid(fixed)} for its base gas (${t.baseGas} × ${t.gasPrice}: a number the transaction sets, paid whatever the call uses) and ` : ''}${upTo}${paid(t.gasPrice)} for each unit of gas it uses`;
+    b.detail('Gas refund', `${amount}, paid by the Safe to ${who}${native ? " (at the lower of this price and the transaction's own)" : ''}`, fixed.toString());
     // (Said of this Safe whatever a call it makes warned of its own: a Safe transaction run on another Safe has a
     // refund too, and under the one code this Safe's went unsaid.)
-    const refund = `The Safe pays a gas refund to ${shortAddress(t.refundReceiver)}: check that the price and the receiver are what you expect.`;
-    if (!/^0x0{40}$/.test(t.refundReceiver) && !b.warnings.some(w => w.code === 'safe_gas_refund' && w.message === refund)) b.warnings.push({ severity: 'caution', code: 'safe_gas_refund', message: refund });
+    const refund = `The Safe pays a gas refund to ${toSubmitter ? 'whoever submits the transaction' : shortAddress(t.refundReceiver)}: ${amount}. Check that the price and the receiver are what you expect.`;
+    if (!b.warnings.some(w => w.code === 'safe_gas_refund' && w.message === refund)) b.warnings.push({ severity: 'caution', code: 'safe_gas_refund', message: refund });
   }
 
   let assetChanges: AssetChange[] = [];

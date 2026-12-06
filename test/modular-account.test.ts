@@ -309,8 +309,11 @@ test('Other deferred calls: the owner key, the code, a removal, and a call the a
 });
 
 test('The message itself: its domain, nonce and deadline', async () => {
-  // A name in the domain: not a hash the account computes.
-  assert.equal(warning(await sign(typed(MINED.call, {}, { name: 'Modular Account' })), 'deferred_action_domain')?.severity, 'caution');
+  // A name beside the domain, which its types don't declare: no part of what is signed (the hash is the account's
+  // own still), and said to be left out. A name the types declare: not a hash the account computes.
+  const beside = await sign(typed(MINED.call, {}, { name: 'Modular Account' }));
+  assert.equal(warning(beside, 'deferred_action_domain'), undefined);
+  assert.ok(beside.decoding.notes.some(n => n.includes("a field its types don't declare (domain.name)")));
   assert.equal(warning(await sign(typed(MINED.call, {}, {}, { EIP712Domain: [{ name: 'name', type: 'string' }, ...TYPES.EIP712Domain] })), 'deferred_action_domain')?.severity, 'caution');
   // A nonce without the deferred-action flag (its options byte 1, not 3).
   const plain = (BigInt(MINED.nonce) & ~(2n << 64n)).toString();
