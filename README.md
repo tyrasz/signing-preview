@@ -974,6 +974,15 @@ An answer is the service's to size and to shape, and each was read whole and use
   - A signature database's answer of another shape gave an error where it was sorted, outside what a failed lookup is caught by, and the selector's lookups were that error for the hour a result is kept. The strings among an answer are its signatures, and a failed lookup is asked again after 30 seconds.
 - **What a node was found not to do** is asked of it again after ten minutes. That a node has no `eth_simulateV1`, ignores state overrides, won't build a call with blob hashes or has no `eth_createAccessList` is learnt from what it says when asked, and was then held for the life of the process. A refusal of one call in the same words ("transaction type not supported") moved a chain onto the local EVM for good, with nothing to say so but each preview's `simulation.source`. A node that really lacks the method costs one request every ten minutes.
 
+### What is kept between requests
+
+What a lookup found is kept for the next request that needs it, and which contracts, accounts and factories are looked up is the requests' choice. Each of these is kept within a bound (2026-12-06):
+
+- **Contract ABIs**: 5,000 contracts and 64 MB of ABI, by the length of its JSON (`ContractAbiResolver`'s `cacheBytes`), the oldest going first. It was 5,000 of any size: with ABIs of 70 kB each that was half a gigabyte of heap, and an ABI can be megabytes.
+- **Lookups past their time** (an ABI after ten minutes, a signature after an hour, a failed lookup after 30 seconds) are let go of within a few hundred later lookups. One nobody asked for again used to stay until the count pushed it out.
+- **What an account abstraction lookup showed** (the bundlers that carry a paymaster's or a factory's operations, an account's last signature, whether a factory and its implementation are Coinbase's): 2,000, 10,000, 5,000 and 5,000 entries, the oldest going first. They had no bound: 200,000 last-signature lookups for different accounts were 59 MB, kept for the life of the process.
+- **The local EVM's caches** (contract code, and the last value seen of each account, slot and forwarded call) have their own bounds, given with the cache file under "HyperEVM simulation" below.
+
 ## Contract and token lookups
 
 **HyperEVM simulation.** The public RPC (`rpc.hyperliquid.xyz/evm`) has no `eth_simulateV1`, `debug_traceCall`, `trace_call`, `eth_createAccessList` or `eth_getProof`, and serves only the latest state. It does have the plain state reads and `eth_call` with state overrides. `RpcSimulator` notices the missing method (asking again every ten minutes) and, in live mode, simulates with **`ForkSimulator`** (`signing-preview/fork`), falling back to **`SimulationProbe`**.

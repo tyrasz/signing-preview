@@ -41,25 +41,69 @@ export class Lapsing<K> {
   clear(): void { this.until.clear(); }
 }
 
-/** A small TTL cache. Entries can shorten their own lifetime, so transient failures are retried soon. */
+/**
+ * A small TTL cache. Entries can shorten their own lifetime, so transient failures are retried soon.
+ *
+ * It holds `max` entries at most, and `maxWeight` of whatever its entries are said to weigh (`weigh`: nothing, unless
+ * said), letting go of the oldest. Entries past their time are let go of every few hundred sets, not only when their
+ * own key is asked for again. (It was bounded by count alone: 5,000 contract ABIs of 70 kB each were half a gigabyte,
+ * and an ABI can be megabytes. And an entry nobody asked for again stayed for good.)
+ */
 export class TtlCache<T> {
-  private map = new Map<string, { at: number; ttl: number; value: T }>();
+  private map = new Map<string, { at: number; ttl: number; value: T; weight: number }>();
   private max: number;
-  constructor(options: { max?: number } = {}) { this.max = options.max ?? 5000; }
+  private maxWeight: number;
+  private weight = 0;
+  private sets = 0;
+  constructor(options: { max?: number; maxWeight?: number } = {}) { this.max = options.max ?? 5000; this.maxWeight = options.maxWeight ?? Infinity; }
+  get size(): number { return this.map.size; }
   get(key: string): T | undefined {
     const e = this.map.get(key);
     if (!e) return undefined;
     if (Date.now() - e.at < e.ttl) return e.value;
-    this.map.delete(key);
+    this.drop(key);
     return undefined;
   }
   /** Stores value and returns a function that changes how long it is kept. */
   set(key: string, value: T, ttl: number): (ttl: number) => void {
-    this.map.delete(key);
-    const e = { at: Date.now(), ttl, value };
+    this.drop(key);
+    const e = { at: Date.now(), ttl, value, weight: 0 };
     this.map.set(key, e);
-    if (this.map.size > this.max) this.map.delete(this.map.keys().next().value!);
+    if (++this.sets % 256 === 0) for (const [k, old] of this.map) if (e.at - old.at >= old.ttl) this.drop(k);
+    this.trim();
     return t => { e.ttl = t; };
+  }
+  /** What the entry weighs, said once it is known (a lookup's answer has arrived): only while `value` is still what is kept for `key`. */
+  weigh(key: string, value: T, weight: number): void {
+    const e = this.map.get(key);
+    if (!e || e.value !== value) return;
+    this.weight += weight - e.weight;
+    e.weight = weight;
+    this.trim();
+  }
+  private drop(key: string): void {
+    const e = this.map.get(key);
+    if (!e) return;
+    this.weight -= e.weight;
+    this.map.delete(key);
+  }
+  private trim(): void {
+    while (this.map.size > this.max || (this.weight > this.maxWeight && this.map.size)) this.drop(this.map.keys().next().value!);
+  }
+}
+
+/**
+ * A Map that lets go of its oldest entry past `max`, for what is kept by a value a request chooses (an account, a
+ * factory, a paymaster). Setting a key again makes it the newest.
+ */
+export class BoundedMap<K, V> extends Map<K, V> {
+  private most: number;
+  constructor(most: number) { super(); this.most = most; }
+  override set(key: K, value: V): this {
+    super.delete(key);
+    super.set(key, value);
+    if (this.size > this.most) super.delete(this.keys().next().value as K);
+    return this;
   }
 }
 

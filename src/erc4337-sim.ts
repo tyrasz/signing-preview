@@ -16,6 +16,7 @@ import { bytesToHex, concatHex, decodeAbiParameters, decodeFunctionData, decodeF
 import { p256 } from '@noble/curves/nist';
 import type { Dependencies, SimulationRequest, SimulationResult } from './types.ts';
 import { pinLatest, type BlockAt } from './block.ts';
+import { BoundedMap } from './rpc.ts';
 import { left, pause } from './deadline.ts';
 import { decodeRevert } from './simulation.ts';
 import { chainName, ecrecoverPrice } from './chains.ts';
@@ -376,7 +377,7 @@ const LATE_LOOKUP_MS = 2500;
  * cosigned7702Stub) takes only its own bundlers, and its last operation was 6,600 blocks back on Ethereum (whose
  * public node answers 10,000 blocks back, no more) and 93,000 on Base when previewed (2026-11-15).
  */
-const RECENT_BUNDLERS = new Map<string, { at: number; bundlers: string[] }>();
+const RECENT_BUNDLERS = new BoundedMap<string, { at: number; bundlers: string[] }>(2_000);
 /** Lookups in flight, by key: concurrent operations of one paymaster share one (and so one node read), not one each. */
 const RECENT_BUNDLERS_INFLIGHT = new Map<string, Promise<string[]>>();
 /** What an empty answer is remembered for: a lull or a passing node failure stands only a minute, found bundlers ten. */
@@ -657,7 +658,7 @@ const HANDLE_OPS_V06 = parseAbi(['function handleOps((address sender, uint256 no
 const ZERODEV_WEBAUTHN_SIGNATURE = [{ type: 'bytes' }, { type: 'string' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bool' }] as const;
 /** What each account's latest earlier operation showed (see zeroDevPrecompiled), for ten minutes. */
 /** Each account's latest earlier operation's signature (see lastSignature), as of the block `head`. */
-const LAST_SIGNED = new Map<string, { at: number; head: bigint; signature: Hex | undefined }>();
+const LAST_SIGNED = new BoundedMap<string, { at: number; head: bigint; signature: Hex | undefined }>(10_000);
 /** A UserOperationEvent as eth_getLogs returns it: its transaction, and its topics (the operation's hash second). */
 type Logged = { transactionHash: string; topics: Hex[] };
 /** How far back an account's earlier operation is looked for, and in windows of at most how many blocks. */
@@ -1541,7 +1542,14 @@ const COINBASE_IMPLEMENTATIONS = new Set(['0x000100abaad02f1cfc8bbe32bd5a5648173
 const COINBASE_VIEWS = parseAbi(['function REPLAYABLE_NONCE_KEY() view returns (uint256)', 'function entryPoint() view returns (address)', 'function implementation() view returns (address)',
   'function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)']);
 /** What coinbaseLike and coinbaseFactoryOf found, by chain and address (only where the node answered). */
-const COINBASE_LIKE = new Map<string, Promise<boolean>>(), FACTORY_IMPLEMENTATIONS = new Map<string, Promise<string | undefined>>();
+const COINBASE_LIKE = new BoundedMap<string, Promise<boolean>>(5_000), FACTORY_IMPLEMENTATIONS = new BoundedMap<string, Promise<string | undefined>>(5_000);
+/**
+ * How many lookups are kept for later operations: by paymaster or factory (bundlers), account (its last signature),
+ * implementation and factory (whether they are Coinbase's). Each is kept by a value an operation chooses, and each
+ * lets go of its oldest past a count. (They were Maps nothing was taken from: 200,000 last-signature lookups for
+ * different senders were 59 MB, kept for the life of the process.)
+ */
+export const keptLookups = () => ({ bundlers: RECENT_BUNDLERS.size, signatures: LAST_SIGNED.size, implementations: COINBASE_LIKE.size, factories: FACTORY_IMPLEMENTATIONS.size });
 /** The node answered (an execution error, or nothing to decode), rather than failing to. */
 const answered = (e: unknown) => !!(e as { rpcError?: unknown })?.rpcError || /^Abi/.test(String((e as Error)?.name ?? ''));
 const coinbaseView = async (c: StubContext, to: string, functionName: 'REPLAYABLE_NONCE_KEY' | 'entryPoint' | 'implementation' | 'eip712Domain'): Promise<unknown> =>

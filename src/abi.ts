@@ -128,6 +128,11 @@ export class StaticAbiSource implements AbiSource {
   async lookup(chainId: number, address: string) { return this.map.get(`${chainId}:${address.toLowerCase()}`) ?? null; }
 }
 
+/** How much ABI a resolver keeps unless told otherwise (the length of its JSON). */
+export const ABI_CACHE_BYTES = 64 * 1024 * 1024;
+/** What an ABI weighs in the cache: the length of its JSON, or a megabyte for one that has none (it is kept as it came). */
+const weightOf = (abi: ContractAbi): number => { try { return JSON.stringify(abi.abi).length; } catch { return 1024 * 1024; } };
+
 /**
  * Resolves an address to its ABI: verified sources in order, plus the implementation's ABI when the address is a
  * proxy. The implementation's functions are added only where the proxy's own ABI lacks them.
@@ -135,15 +140,22 @@ export class StaticAbiSource implements AbiSource {
 export class ContractAbiResolver implements AbiResolver {
   private sources: AbiSource[];
   private rpc?: RpcClient;
-  private cache = new TtlCache<Promise<ContractAbi | null>>();
+  private cache: TtlCache<Promise<ContractAbi | null>>;
   private ttlMs: number;
   private retryMs: number;
-  constructor(options: { sources: AbiSource[]; rpc?: RpcClient; ttlMs?: number; retryMs?: number }) {
+  /**
+   * `cacheBytes`: how much ABI is kept, by the length of its JSON (64 MB; the oldest go first). An ABI can be
+   * megabytes, and which contracts are asked about is the requests' choice.
+   */
+  constructor(options: { sources: AbiSource[]; rpc?: RpcClient; ttlMs?: number; retryMs?: number; cacheBytes?: number }) {
     this.sources = options.sources;
     this.rpc = options.rpc;
     this.ttlMs = options.ttlMs ?? 10 * 60_000;
     this.retryMs = options.retryMs ?? 30_000;
+    this.cache = new TtlCache({ maxWeight: options.cacheBytes ?? ABI_CACHE_BYTES });
   }
+  /** How many contracts' ABIs (or the lack of one) are kept. */
+  get kept(): number { return this.cache.size; }
   private facets = new TtlCache<Promise<string | null>>();
 
   /**
@@ -192,6 +204,7 @@ export class ContractAbiResolver implements AbiResolver {
       r => { if (r.transient) expire(this.retryMs); return r.abi; },
       () => { expire(this.retryMs); return null; });
     expire = this.cache.set(key, value, this.ttlMs);
+    void value.then(abi => { if (abi) this.cache.weigh(key, value, weightOf(abi)); });
     return value;
   }
   private async first(chainId: number, address: string): Promise<{ abi: ContractAbi | null; failed: boolean }> {
