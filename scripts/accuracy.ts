@@ -175,9 +175,13 @@ async function replay(b: B, seen?: Set<string>) {
     // What actually moved: the sender's balance of each token across the block (it sent nothing else in it), which
     // for share-based tokens can differ from the Transfer events by a unit; the events where balanceOf can't be read.
     const balanceAt = async (token: string, tag: string) => { try { return BigInt(String(await rpc.call(CHAIN, 'eth_call', [{ to: token, data: `0x70a08231${from.slice(2).padStart(64, '0')}` }, tag]))); } catch { return undefined; } };
-    const actual = new Map<string, bigint>();
+    const actual = new Map<string, bigint>(), held = new Map<string, bigint>();
     const actualOf = async (a: string) => {
-      if (!actual.has(a)) { const x = await balanceAt(a, parent), y = await balanceAt(a, b.number); actual.set(a, x !== undefined && y !== undefined ? y - x : (logged.get(a) ?? 0n)); }
+      if (!actual.has(a)) {
+        const x = await balanceAt(a, parent), y = await balanceAt(a, b.number);
+        actual.set(a, x !== undefined && y !== undefined ? y - x : (logged.get(a) ?? 0n));
+        if (x !== undefined && y !== undefined) held.set(a, x);
+      }
       return actual.get(a)!;
     };
     // What the block's other transactions moved for the sender (a token it gets back later in the block, say), from
@@ -264,7 +268,12 @@ async function replay(b: B, seen?: Set<string>) {
         const tokenRows = [];
         for (const a of new Set([...logged.keys(), ...got.keys()])) {
           const want = await actualOfThis(a);
-          if (want !== 0n || got.has(a)) tokenRows.push({ token: a, actual: want.toString(), simulated: (got.get(a) ?? 0n).toString() });
+          // A token whose balance moved across the block by other than the block's events for the sender say is one
+          // that accrues (Aave's aTokens: a Transfer leaves out the interest since the holder's last action, and
+          // the balance grows each block with none at all). What the sender held is kept, to judge it by (below).
+          const moved = (logged.get(a) ?? 0n) + (others.get(a) ?? 0n), across = actual.get(a) ?? 0n, gap = across > moved ? across - moved : moved - across;
+          const accrues = held.has(a) && gap > 2n;
+          if (want !== 0n || got.has(a)) tokenRows.push({ token: a, actual: want.toString(), simulated: (got.get(a) ?? 0n).toString(), ...(accrues && { held: held.get(a)!.toString() }) });
         }
         row[name] = {
           outcome: res.status === row.receipt, status: res.status, revert: res.revertReason,
@@ -383,8 +392,16 @@ for (const row of rows) for (const name of SIMULATORS) {
   // A token movement within 2 base units (a share token's rounding), or within a millionth (an interest-bearing
   // token, whose balance at the block's end includes what later transactions accrued), is the receipt's; for a
   // transaction run a second after its block (timeBumped), within a ten-thousandth (a second's accrual).
+  // The millionth is of what moved or, for a token that accrues (`held`, above), of what the sender held: interest
+  // is earned on the whole balance, whatever part of it the transaction moves. (Ethereum, 2026-12-06: an Aave
+  // withdrawal of 0.01148 WETH by an account holding some 340 aWETH. The simulation had the withdrawal to the wei,
+  // as the receipt's WETH Transfer and Withdraw event have it; the balance across the block was 2.6e12 wei short of
+  // it, twelve seconds' interest on the 340, which is 0.02% of the amount and a hundred-millionth of the balance.)
   const share = row.timeBumped ? 10_000n : 1_000_000n;
-  const near = (by: bigint) => (d: { actual: string; simulated: string }) => { const a = BigInt(d.actual), x = a - BigInt(d.simulated), abs = (v: bigint) => (v < 0n ? -v : v); return abs(x) <= 2n || abs(x) * by <= abs(a); };
+  const near = (by: bigint) => (d: { actual: string; simulated: string; held?: string }) => {
+    const abs = (v: bigint) => (v < 0n ? -v : v), a = BigInt(d.actual), x = a - BigInt(d.simulated), of = d.held !== undefined && abs(BigInt(d.held)) > abs(a) ? abs(BigInt(d.held)) : abs(a);
+    return abs(x) <= 2n || abs(x) * by <= of;
+  };
   const close = near(share);
   // An outcome that differs for a transaction run a second after its block is reported, not failed: what it checks
   // can be that second (a deadline of the block's own timestamp).
