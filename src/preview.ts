@@ -9,6 +9,7 @@ import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './blo
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
 import { addUsdValues } from './prices.ts';
 import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
+import { leftOutMessage, sparing } from './allowance.ts';
 import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
@@ -63,16 +64,19 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
  * With `options.signal`, until it is aborted: the preview is given up on then (its promise rejects with the signal's
  * reason), what it was waiting on is too, nothing more is asked, and a run in the local EVM stops. For a caller
  * that no longer wants the answer: a dialog closed, a connection gone.
+ *
+ * A preview looks up 64 contracts and 64 function selectors, and says so of a request that names more
+ * (`lookups_limited`, src/allowance.ts). `options.lookups` is another allowance; Infinity for none.
  */
-export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Preview> {
+export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number; signal?: AbortSignal; lookups?: number } = {}): Promise<Preview> {
   const ms = options.timeoutMs, signal = options.signal;
   const timed = ms !== undefined && ms > 0 && Number.isFinite(ms);
-  if (!timed && !signal) return previewInTime(request, context, deps);
+  if (!timed && !signal) return previewInTime(request, context, deps, options.lookups);
   const abandoned = () => signal!.reason ?? new Error('The preview was given up on');
   if (signal?.aborted) throw abandoned();
   const held = deadline(deps, timed ? ms : Infinity);
   let timer: ReturnType<typeof setTimeout> | undefined, onAbort: (() => void) | undefined;
-  const work = previewInTime(request, context, held.deps);
+  const work = previewInTime(request, context, held.deps, options.lookups);
   const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(ms)), ms + DEADLINE_GRACE_MS); });
   const gone = new Promise<never>((_, reject) => { if (signal) signal.addEventListener('abort', onAbort = () => { held.cancel(); reject(abandoned()); }, { once: true }); });
   try { return await Promise.race([work, up, gone]); } finally {
@@ -82,7 +86,7 @@ export async function previewRequest(request: SigningRequest, context: PreviewCo
   }
 }
 
-async function previewInTime(request: SigningRequest, context: PreviewContext, deps: Dependencies): Promise<Preview> {
+async function previewInTime(request: SigningRequest, context: PreviewContext, deps: Dependencies, lookups?: number): Promise<Preview> {
   // The context's own account, chain, time and origin are an address, a chain ID, a number and text where they are
   // given. (The server keeps of a request's context only what is. As a library, an account that was an object was
   // a TypeError from wherever first read it.)
@@ -94,8 +98,10 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   if (given(context.chainId) && !(typeof context.chainId === 'number' && Number.isSafeInteger(context.chainId))) throw new RequestError('context.chainId must be a chain ID, a whole number');
   if (given(context.now) && !(typeof context.now === 'number' && Number.isFinite(context.now))) throw new RequestError('context.now must be a time, a number');
   if (given(context.origin) && typeof context.origin !== 'string') throw new RequestError('context.origin must be text');
-  // Names others chose (a token's symbol, a contract's name) are read fit to show: src/names.ts.
-  deps = presentable(deps);
+  // What a request names is looked up to an allowance (src/allowance.ts), and names others chose (a token's symbol,
+  // a contract's name) are read fit to show (src/names.ts).
+  const spared = sparing(deps, lookups);
+  deps = presentable(spared.deps);
   // A past block named for the simulation (PreviewContext.block) is read once, by whichever simulation needs it first.
   let ctx = context;
   // State the caller sets for the simulation: checked once, here.
@@ -120,6 +126,14 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   // from a simulator that couldn't have seen a token the request doesn't name move, is not a preview of no change.
   if (partial.length && !preview.warnings.some(w => w.code === 'simulation_partial')) {
     preview.warnings.push({ severity: 'caution', code: 'simulation_partial', message: partialWarning(partial) });
+    if (preview.attention === 'none' || preview.attention === 'info') preview.attention = 'caution';
+  }
+  // What wasn't looked up, for a request that names more than a preview looks up. Each call or token it was missing
+  // for says what it lacks as it always does (an unknown function, an unknown token): this says why. At caution:
+  // which contracts go unread is in the hands of whoever wrote the request, and few honest ones name so many.
+  const left = spared.left();
+  if (left.contracts + left.selectors > 0) {
+    preview.warnings.push({ severity: 'caution', code: 'lookups_limited', message: leftOutMessage(left) });
     if (preview.attention === 'none' || preview.attention === 'info') preview.attention = 'caution';
   }
   // Prices as of then: a replay's block, or the block named.

@@ -1,5 +1,6 @@
 export { previewRequest, SIGNING_METHODS, TYPED_DATA_ADAPTERS } from './preview.ts';
 export { PreviewTimeout, withDeadline, deadline, DEADLINE_GRACE_MS } from './deadline.ts';
+export { LOOKUPS_PER_PREVIEW, sparing, type LeftOut } from './allowance.ts';
 export { replayTransaction, ReplayError } from './replay.ts';
 export { ADAPTERS, RequestError } from './evm/transaction.ts';
 export { StaticTokenRegistry, CHAINS, HYPERLIQUID, CCTP, PERMIT2, spotSystemAddress } from './chains.ts';

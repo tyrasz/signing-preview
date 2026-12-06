@@ -812,6 +812,12 @@ export interface Dependencies {
   /** Dollar prices for balance changes (AssetChange.usd). Without it, amounts carry no dollar value. */
   prices?: PriceSource;
   /**
+   * What is known without asking anyone: a token list held in memory, signatures of the deployment's own. A preview
+   * looks up so many contracts and selectors and no more (src/allowance.ts), and past that names come from here
+   * alone. Without it, the built-in tokens and signatures.
+   */
+  offline?: { tokens?: TokenRegistry; signatures?: SignatureResolver };
+  /**
    * When this preview is no longer waited for (epoch ms: set by withDeadline, src/deadline.ts, which holds every
    * dependency above to it). The previewer's own pauses, before it asks a node once more, end there too.
    */

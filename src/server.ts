@@ -489,6 +489,8 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
   const said: string[] = [];
   if (fork.cacheUnread) said.push(`the cache file (SIGNING_PREVIEW_FORK_CACHE) was not read: ${fork.cacheUnread}. The caches start empty, and the next save writes over it.`);
   if (env.TOKEN_LIST_FILE) tokenSources.push(tokenList(env.TOKEN_LIST_FILE, said));
+  // What is known without asking a chain: where a preview's lookups stop (src/allowance.ts), these still answer.
+  const listed = new ChainedTokenRegistry([...tokenSources]);
   tokenSources.push(new OnchainTokenRegistry(rpc));
   const online = env.SIGNING_PREVIEW_OFFLINE_LOOKUPS !== '1';
   const abiSources: AbiSource[] = online ? [new SourcifyAbiSource(), ...(env.ETHERSCAN_API_KEY ? [new EtherscanAbiSource(env.ETHERSCAN_API_KEY)] : [])] : [];
@@ -498,6 +500,7 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
     abis: new ContractAbiResolver({ sources: abiSources, rpc }),
     signatures: new ChainedSignatures(online ? [new OpenChainSignatures(), new FourByteSignatures()] : []),
     hyperliquid: { mainnet, testnet: new HttpHyperliquidInfo(INFO_URLS.testnet) },
+    offline: { tokens: listed },
     // Dollar values: Chainlink's feeds through the same RPCs, Hyperliquid's mids on HyperEVM (SIGNING_PREVIEW_PRICES=off for none).
     ...(env.SIGNING_PREVIEW_PRICES !== 'off' && { prices: new ChainedPrices([new ChainlinkPrices(rpc), new HyperliquidPrices(mainnet)]) }),
     simulator: new RpcSimulator(rpcs, { fork, fetchImpl }),
