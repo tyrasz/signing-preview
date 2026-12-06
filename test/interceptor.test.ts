@@ -101,7 +101,8 @@ test('A request no preview could be made of is shown as not checked, at danger, 
 test('What the wallet gets is what was previewed: a request is read once, when it arrives', async () => {
   const previewed: SigningRequest[] = [];
   let during: () => void = () => { /* nothing */ };
-  const through = (w = wallet()) => ({ w, provider: withSigningPreview(w.provider, { preview: async r => { previewed.push(structuredClone(r)); return a('ok'); }, confirm: async (_, r) => { during(); const first = (r.params as unknown[])[0]; if (first && typeof first === 'object') (first as { to: string }).to = EVIL; return true; } }) });
+  // (nameChain: false, so that what is sent is what was written: the chain written into a transaction that names none has tests of its own.)
+  const through = (w = wallet()) => ({ w, provider: withSigningPreview(w.provider, { nameChain: false, preview: async r => { previewed.push(structuredClone(r)); return a('ok'); }, confirm: async (_, r) => { during(); const first = (r.params as unknown[])[0]; if (first && typeof first === 'object') (first as { to: string }).to = EVIL; return true; } }) });
 
   // Changed while the dialog is open: the caller's object, and the one the dialog was given.
   {
@@ -151,18 +152,20 @@ test('What the wallet gets is what was previewed: a request is read once, when i
     await assert.rejects(provider.request({ method: 'eth_sendTransaction', params: [loop] }), (e: unknown) => e instanceof InvalidRequestError && e.code === -32602);
     assert.deepEqual([w.asked, previewed.length], [[], before]);
   }
-  // What is passed after the request (WalletConnect's chain) goes with it, to the wallet's chain as to the request.
+  // What is passed after the request (WalletConnect's chain) goes with it, to the account asked for as to the request.
+  // (The chain it names is the request's: the wallet isn't asked which it is on. test/interceptor-plain.test.ts)
   {
     const { w, provider } = through();
     await (provider.request as (...x: unknown[]) => Promise<unknown>)({ method: 'personal_sign', params: ['0x68656c6c6f', ALICE] }, 'eip155:137', undefined);
-    assert.deepEqual(w.asked.map(c => [c.method, c.rest]), [['eth_chainId', ['eip155:137']], ['eth_accounts', ['eip155:137']], ['eth_chainId', ['eip155:137']], ['personal_sign', ['eip155:137']]]);
+    assert.deepEqual(w.asked.map(c => [c.method, c.rest]), [['eth_accounts', ['eip155:137']], ['personal_sign', ['eip155:137']]]);
   }
-  // A request that doesn't sign passes with the params it came with.
+  // A request that doesn't sign passes with the params it came with, as the data they are.
   {
     const { w, provider } = through();
     const params = [{ to: USDC, data: '0x18160ddd' }, 'latest'];
     assert.equal(await provider.request({ method: 'eth_call', params }), 'signed:eth_call');
-    assert.equal(w.asked[0].params, params);
+    assert.deepEqual(w.asked[0].params, params);
+    assert.notEqual(w.asked[0].params, params);
   }
 });
 
@@ -186,7 +189,7 @@ test('send and sendAsync, the calls before request, are previewed like it', asyn
         callback(null, Array.isArray(payload) ? payload.map(p => ({ id: p.id, jsonrpc: '2.0', result: w.answer(p.method) })) : { id: payload.id, jsonrpc: '2.0', result: w.answer(payload.method) });
       },
     });
-    const provider = withSigningPreview(w.provider, { preview: async r => a(`${r.method} ${JSON.stringify(r.params)}`), confirm: async p => { seen.push(p.title); return agree; } }) as Eip1193Provider & { send: (...x: unknown[]) => unknown; sendAsync: (...x: unknown[]) => unknown };
+    const provider = withSigningPreview(w.provider, { nameChain: false, preview: async r => a(`${r.method} ${JSON.stringify(r.params)}`), confirm: async p => { seen.push(p.title); return agree; } }) as Eip1193Provider & { send: (...x: unknown[]) => unknown; sendAsync: (...x: unknown[]) => unknown };
     return { w, sent, provider };
   };
   const called = (run: (callback: (e: unknown, r?: unknown) => void) => unknown) => new Promise<[unknown, unknown]>(resolve => { run((e, r) => resolve([e, r])); });

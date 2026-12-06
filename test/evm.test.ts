@@ -101,6 +101,22 @@ test('Sender/account mismatch and SIWE domain mismatch', async () => {
   assert.ok(codes(siwe).includes('siwe_domain_mismatch'));
 });
 
+test('A sign-in message whose asking site is not known says the two were not compared', async () => {
+  // From the site it names: nothing to say.
+  const same = await sample('siwe-phish', { origin: 'https://app.hyperliquid.xyz' });
+  assert.deepEqual([same.title, same.attention, codes(same)], ['Sign in to app.hyperliquid.xyz', 'none', []]);
+  // No origin given, and one that is no site's address (a sandboxed frame's is "null"): each read "Sign in to
+  // app.hyperliquid.xyz. No funds move." with no warning, which is what the phishing page's own request read as.
+  const untold = await sample('siwe-phish', { origin: undefined });
+  assert.deepEqual([untold.attention, untold.warnings], ['caution', [{ severity: 'caution', code: 'siwe_origin_unknown', message: "This sign-in message is for app.hyperliquid.xyz, and this previewer wasn't told which site is asking for it, so it wasn't checked that the two are the same. A page that asks you to sign another site's sign-in message is a common phishing pattern: sign only if the page you are on is app.hyperliquid.xyz." }]]);
+  for (const origin of ['null', 'app.hyperliquid.xyz', 'about:blank', 'file:///home/user/page.html', 'data:text/html,x', '   ']) {
+    const p = await sample('siwe-phish', { origin });
+    assert.deepEqual([p.attention, p.warnings], ['caution', [{ severity: 'caution', code: 'siwe_origin_unknown', message: "This sign-in message is for app.hyperliquid.xyz, and what this previewer was told of the site asking for it isn't a site's address, so it wasn't checked that the two are the same. A page that asks you to sign another site's sign-in message is a common phishing pattern: sign only if the page you are on is app.hyperliquid.xyz." }]], origin);
+  }
+  // An empty one is none given.
+  assert.match((await sample('siwe-phish', { origin: '' })).warnings[0].message, /this previewer wasn't told which site/);
+});
+
 test('eth_sign is always dangerous; malformed requests throw INVALID_REQUEST', async () => {
   const p = await previewRequest({ method: 'eth_sign', params: [ALICE, '0x' + '11'.repeat(32)] });
   assert.equal(p.attention, 'danger');

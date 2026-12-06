@@ -27,23 +27,27 @@ const provider = withSigningPreview(mockWallet, {
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const ATTENTION = { none: 'No warnings', info: 'Note', caution: 'Review', danger: 'Danger' };
+// A preview is the service's answer, and this page writes it as HTML: every value of it is escaped, and the ones
+// that become a class name or a count are one of the words, or a number, they are meant to be.
+const word = (value, words, otherwise) => (words.includes(value) ? value : otherwise);
+const count = value => (Number.isSafeInteger(Number(value)) ? Number(value) : 0);
 const CHAINS = { 1: 'Ethereum', 10: 'OP Mainnet', 56: 'BNB Chain', 137: 'Polygon', 999: 'HyperEVM', 8453: 'Base', 42161: 'Arbitrum One' };
 
 function renderBody(p) {
   const net = p.network ? `<span class="chip">${esc(p.network.name)}</span>` : '';
-  const warnings = p.warnings.map(w => `<div class="warning ${w.severity}" role="${w.severity === 'danger' ? 'alert' : 'note'}"><strong>${esc(w.severity)}:</strong> ${esc(w.message)}</div>`).join('');
+  const warnings = p.warnings.map(w => `<div class="warning ${word(w.severity, ['info', 'caution', 'danger'], 'caution')}" role="${w.severity === 'danger' ? 'alert' : 'note'}"><strong>${esc(w.severity)}:</strong> ${esc(w.message)}</div>`).join('');
   // Changes of several accounts (a supertransaction's operations) name the account; a change on another chain, its chain.
   const accounts = new Set(p.assetChanges.map(c => c.account.toLowerCase()));
   const who = c => accounts.size > 1 ? `Account ${esc(c.account.slice(0, 6))}…${esc(c.account.slice(-4))} ${c.direction === 'out' ? 'sends' : 'receives'}` : c.direction === 'out' ? 'You send' : 'You receive';
   const where = c => c.chainId !== undefined && c.chainId !== p.network?.chainId ? ` on ${esc(CHAINS[c.chainId] ?? `chain ${c.chainId}`)}` : '';
-  const changes = p.assetChanges.length ? `<div class="changes">${p.assetChanges.map(c => `<div class="change ${c.direction}"><span>${who(c)}${where(c)} <small>(${esc(c.basis.replace('_', ' '))})</small></span><span class="amt">${c.direction === 'out' ? '−' : '+'}${esc(c.amount)} ${esc(c.symbol)}${c.usd ? ` <small title="${esc(c.usdSource ?? '')}">≈ $${esc(c.usd)}</small>` : ''}</span></div>`).join('')}</div>` : '';
+  const changes = p.assetChanges.length ? `<div class="changes">${p.assetChanges.map(c => `<div class="change ${word(c.direction, ['in', 'out'], 'out')}"><span>${who(c)}${where(c)} <small>(${esc(c.basis.replace('_', ' '))})</small></span><span class="amt">${c.direction === 'out' ? '−' : '+'}${esc(c.amount)} ${esc(c.symbol)}${c.usd ? ` <small title="${esc(c.usdSource ?? '')}">≈ $${esc(c.usd)}</small>` : ''}</span></div>`).join('')}</div>` : '';
   const details = p.details.length ? `<dl>${p.details.map(d => `<dt>${esc(d.label)}</dt><dd>${/^0x[0-9a-f]{20,}$/i.test(d.value) ? `<code>${esc(d.value)}</code>` : esc(d.value)}</dd>`).join('')}</dl>` : '';
   const short = a => `${a.slice(0, 6)}…${a.slice(-4)}`;
   const approvals = p.approvals?.length ? `<div class="changes">${p.approvals.map(a => `<div class="change approval${a.revoked ? ' revoked' : ''}"><span>${a.revoked ? 'Permission removed' : 'Permission left in place'} <small>(${a.direct ? 'this call' : 'set along the way'})</small></span><span class="amt">${esc(short(a.spender))} → ${esc(a.allowance === 'unlimited' ? `unlimited ${a.symbol ?? ''}` : a.allowance)}</span></div>`).join('')}</div>` : '';
   const sim = p.simulation ? `<div class="network">Simulation: <span class="chip">${esc(p.simulation.status)}</span>${p.simulation.gasUsed ? `<span class="chip">gas ${esc(p.simulation.gasUsed)}</span>` : ''}</div>` : '';
   const calls = p.calls ? p.calls.map((c, i) => `<div class="call"><div class="network">Call ${i + 1}</div><div class="title" style="font-size:15px">${esc(c.title)}</div>${c.details.length ? `<dl>${c.details.map(d => `<dt>${esc(d.label)}</dt><dd>${esc(d.value)}</dd>`).join('')}</dl>` : ''}${renderTrace(c.trace)}</div>`).join('') : '';
   return `
-    <div class="network">${net}<span class="chip">${esc(p.method)}</span><span class="chip">decoded: ${esc(p.decoding.status)}</span><span class="badge ${p.attention}">${ATTENTION[p.attention]}</span></div>
+    <div class="network">${net}<span class="chip">${esc(p.method)}</span><span class="chip">decoded: ${esc(p.decoding.status)}</span><span class="badge ${word(p.attention, Object.keys(ATTENTION), 'danger')}">${ATTENTION[word(p.attention, Object.keys(ATTENTION), 'danger')]}</span></div>
     <div class="title">${esc(p.title)}</div>
     <p class="summary">${esc(p.summary)}</p>
     ${warnings}${changes}${approvals}${sim}${details}${calls}${renderTrace(p.trace)}
@@ -58,8 +62,8 @@ function renderTrace(t) {
     `${pad(c.depth)}<span class="${c.error ? 'failed' : ''}${c.named === 'signature' ? ' guess' : ''}">${esc(c.text ?? c.to ?? '')}</span>${c.returns ? ` → ${esc(c.returns.map(r => r.value).join(', ').slice(0, 80))}` : ''} <span class="gas">${esc(Number(c.gasUsed).toLocaleString('en-US'))} gas</span>`,
     ...(c.events ?? []).map(e => `${pad(c.depth + 1)}<span class="event">emits ${esc(e.label ?? e.address.slice(0, 10) + '…')}.${esc(e.name ?? e.topics[0]?.slice(0, 10) ?? 'anonymous')}(${esc((e.args ?? []).map(a => `${a.name ? a.name + ': ' : ''}${a.value}`).join(', ').slice(0, 160))})</span>`),
   ]);
-  const changes = (t.stateChanges ?? []).map(s => `${esc(s.label ?? s.address)}: ${[s.balance && esc(s.balance.change), s.nonce && `nonce ${esc(s.nonce.before)} → ${esc(s.nonce.after)}`, s.code && 'code set', s.storage && `${s.storageSlots ?? s.storage.length} storage slot${(s.storageSlots ?? s.storage.length) === 1 ? '' : 's'}`].filter(Boolean).join(', ')}`);
-  return `<details open><summary>Call trace: ${t.totalCalls ?? t.calls.length} call${(t.totalCalls ?? t.calls.length) === 1 ? '' : 's'}${t.truncated ? ` (the first ${t.calls.length} shown)` : ''}, from ${esc(t.source)}</summary>
+  const changes = (t.stateChanges ?? []).map(s => `${esc(s.label ?? s.address)}: ${[s.balance && esc(s.balance.change), s.nonce && `nonce ${esc(s.nonce.before)} → ${esc(s.nonce.after)}`, s.code && 'code set', s.storage && `${count(s.storageSlots ?? s.storage.length)} storage slot${count(s.storageSlots ?? s.storage.length) === 1 ? '' : 's'}`].filter(Boolean).join(', ')}`);
+  return `<details open><summary>Call trace: ${count(t.totalCalls ?? t.calls.length)} call${count(t.totalCalls ?? t.calls.length) === 1 ? '' : 's'}${t.truncated ? ` (the first ${t.calls.length} shown)` : ''}, from ${esc(t.source)}</summary>
     ${t.note ? `<div class="warning caution" role="note">${esc(t.note)}</div>` : ''}<div class="trace">${lines.join('\n')}</div>
     ${changes.length ? `<div class="network">State changed: ${changes.join('; ')}</div>` : ''}</details>`;
 }

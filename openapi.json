@@ -34,7 +34,7 @@
         ],
         "operationId": "preview",
         "summary": "Preview a signing request",
-        "description": "Returns a preview for any request. Methods that are not signing requests return `kind: \"unsupported\"`. Malformed requests return 400.",
+        "description": "Returns a preview for any request. A method this previewer does not read returns `kind: \"unsupported\"`: at danger, with the warning `unread_method`, where the method is named for signing, sending, granting or decrypting (`eth_sendUserOperation`, `wallet_sign`, `eth_decrypt`), as nothing was checked of a request that signs; at info, with `not_a_signing_request`, otherwise (`eth_chainId`). Malformed requests return 400.",
         "requestBody": {
           "required": true,
           "content": {
@@ -558,7 +558,7 @@
           "origin": {
             "type": "string",
             "maxLength": 256,
-            "description": "Origin of the dApp asking for the signature (checked against SIWE domains)."
+            "description": "Origin of the dApp asking for the signature, as a URL (https://app.example). A sign-in (SIWE) message is checked against it: a message for another site is a danger, and one previewed with no origin, or with one that is no site's address (a sandboxed frame's \"null\"), is a caution that the two were not compared."
           },
           "account": {
             "type": "string",

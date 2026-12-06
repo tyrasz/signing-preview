@@ -188,8 +188,31 @@ async function previewOf(request: SigningRequest, context: PreviewContext, deps:
       // A supertransaction's hash, with its operations (context.meeOperations); an operation's own hash (context.userOperation).
       return await previewSupertransaction(method, params, context, deps) ?? await previewSignedOperation(method, params, context, deps) ?? previewMessage(method, params, context);
   }
-  const b = new PreviewBuilder().warn('info', 'not_a_signing_request', `${method} is not a signing request, so there is nothing to preview.`);
-  return { schema: 'signing-preview/1', method, kind: 'unsupported', network: null, title: method, summary: 'Not a signing request.', details: [], assetChanges: [], warnings: b.warnings, attention: 'info', decoding: { status: 'opaque', decoder: 'none', notes: [] } };
+  // A method nothing here reads. "Not a signing request, so there is nothing to preview", at info, was the answer for
+  // every one of them, eth_sendUserOperation and eth_decrypt among them: read as nothing to see, of a request that
+  // signs. One that signs, sends, grants or decrypts by its name is said not to have been checked, at danger.
+  const b = new PreviewBuilder();
+  if (signsUnread(method)) {
+    b.warn('danger', 'unread_method', `${method} asks the wallet to sign, send, grant or decrypt something, and this previewer doesn't read it: nothing here says what approving it would do. Reject it unless you know exactly what it is.`);
+    let raw: string;
+    try { raw = JSON.stringify(request.params) ?? 'none'; } catch { raw = 'not shown: it is not JSON'; }
+    return { schema: 'signing-preview/1', method, kind: 'unsupported', network: null, title: method, summary: 'This request was not checked.', details: [{ label: 'Raw request', value: raw.length > RAW_SHOWN ? `${raw.slice(0, RAW_SHOWN)}… (the first ${RAW_SHOWN.toLocaleString('en-US')} of ${raw.length.toLocaleString('en-US')} characters)` : raw }], assetChanges: [], warnings: b.warnings, attention: 'danger', decoding: { status: 'opaque', decoder: 'none', notes: [] } };
+  }
+  b.warn('info', 'not_a_signing_request', `${method} is not a signing request this previewer knows, so nothing of it is previewed.`);
+  return { schema: 'signing-preview/1', method, kind: 'unsupported', network: null, title: method, summary: 'Not a signing request this previewer knows.', details: [], assetChanges: [], warnings: b.warnings, attention: 'info', decoding: { status: 'opaque', decoder: 'none', notes: [] } };
+}
+
+/** How much of a request that wasn't read is shown as it is: enough to recognise. */
+const RAW_SHOWN = 4000;
+/** Requests wallets answer by signing, sending, granting or decrypting, that nothing here reads. */
+const UNREAD_SIGNING = new Set(['eth_signTypedData_v1', 'eth_sendUserOperation', 'eth_signUserOperation', 'wallet_grantPermissions', 'wallet_sign', 'wallet_sendPreparedCalls', 'eth_decrypt']);
+/**
+ * Whether a method this previewer doesn't read signs, sends, grants or decrypts: one of those known to, or one named
+ * as they are (`wallet_signTransaction`, `personal_sendTransaction`, a wallet's own `…_signMessage`). Sending what is
+ * already signed (`eth_sendRawTransaction`) asks a wallet for nothing.
+ */
+export function signsUnread(method: string): boolean {
+  return UNREAD_SIGNING.has(method) || /^[a-z0-9]+_(?:sign|send(?!Raw)|grant|decrypt)/i.test(method);
 }
 
 async function previewTypedData(method: string, params: unknown[], context: PreviewContext, deps: Dependencies): Promise<Preview> {

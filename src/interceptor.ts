@@ -19,7 +19,15 @@ export interface InterceptorOptions {
   context?: (request: SigningRequest) => Promise<Partial<PreviewContext>> | Partial<PreviewContext>;
   /** dApp origin; defaults to location.origin in browsers. */
   origin?: string;
+  /** The methods previewed (DEFAULT_SIGNING_METHODS). One the previewer doesn't read is shown as not checked. */
   methods?: readonly string[];
+  /**
+   * `false` leaves a transaction that names no chain as it is. Otherwise the chain it was previewed for is written
+   * into it (`chainId`) before it is sent on, so that the wallet refuses it on any other: the dialog stays open as
+   * long as it is read, a page can have the wallet change chains meanwhile, and a transaction that names none is for
+   * whichever chain the wallet is on when it arrives.
+   */
+  nameChain?: boolean;
   /**
    * What else of the provider the wrapper hands on. It hands on `request`, `send` and `sendAsync` (each previewing
    * what signs), the members every provider has (PASSED_MEMBERS: its events, connecting), and any property that is
@@ -33,7 +41,16 @@ export interface InterceptorOptions {
   expose?: readonly string[] | 'all';
 }
 
-export const DEFAULT_SIGNING_METHODS = ['eth_sendTransaction', 'eth_signTransaction', 'wallet_sendCalls', 'eth_signTypedData_v4', 'eth_signTypedData_v3', 'eth_signTypedData', 'personal_sign', 'eth_sign', 'wallet_requestExecutionPermissions'];
+export const DEFAULT_SIGNING_METHODS = ['eth_sendTransaction', 'eth_signTransaction', 'wallet_sendCalls', 'eth_signTypedData_v4', 'eth_signTypedData_v3', 'eth_signTypedData', 'personal_sign', 'eth_sign', 'wallet_requestExecutionPermissions',
+  // Requests that sign, grant or decrypt and that the previewer doesn't read: stopped all the same, and shown as not
+  // checked. (They went through with no dialog at all.)
+  'eth_signTypedData_v1', 'eth_sendUserOperation', 'eth_signUserOperation', 'wallet_grantPermissions', 'wallet_sign', 'wallet_sendPreparedCalls', 'eth_decrypt'];
+
+// Taken as this module loads. What decides whether a request is previewed, and what is sent on, go through these and
+// not through whatever `JSON.parse` or `Set.prototype.has` is by the time a request arrives. (That helps against a
+// script that loads later, in a page whose first script this is. It is not a wall inside a page: see
+// withSigningPreview.)
+const parse = JSON.parse, stringify = JSON.stringify;
 
 /** The members of a provider a wrapper hands on unasked: EIP-1193's events as Node's emitter has them, and connecting. None sends a request. */
 export const PASSED_MEMBERS = ['on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners', 'prependListener', 'prependOnceListener', 'listenerCount', 'listeners', 'rawListeners', 'eventNames', 'setMaxListeners', 'getMaxListeners', 'enable', 'isConnected', 'connect', 'disconnect'];
@@ -79,9 +96,25 @@ interface Taken { request: { method: string; params?: unknown; [key: string]: un
  *
  * It is not a hold on the wallet itself. A page that has the provider some other way (`window.ethereum` left in
  * place, an EIP-6963 announcement of it) asks it directly: whoever wraps a provider keeps the original to itself.
+ *
+ * And it is not a boundary inside one JavaScript realm. Code that runs in the same page as the wrapper, the preview
+ * function and the dialog can change what they are made of: `fetch`, so that the "service" answers what the page
+ * likes; a service worker, to the same end; `Promise.prototype.then` or the DOM the dialog is drawn in, so that it
+ * confirms itself. Nothing written in JavaScript holds against the page it runs in. The wrapper protects a user
+ * from a page only where the page's scripts don't run beside it: in an extension's own world, a wallet's own
+ * window, or a frame of another origin, with the wrapped provider the only thing handed to the page. In a dApp's
+ * own page it protects from mistakes and from a compromised dependency that only calls the provider, not from
+ * script that sets out to get round it.
  */
 export function withSigningPreview<P extends Eip1193Provider>(provider: P, options: InterceptorOptions): P {
-  const methods = new Set(options.methods ?? DEFAULT_SIGNING_METHODS);
+  // (A list of its own, compared with ===: nothing a later script can redefine is asked.)
+  const methods: string[] = [];
+  for (const method of options.methods ?? DEFAULT_SIGNING_METHODS) methods[methods.length] = String(method);
+  const signs = (method: string): boolean => { for (let i = 0; i < methods.length; i++) if (methods[i] === method) return true; return false; };
+  // One dialog at a time: each signing request waits for the one before it to be answered. (Three sent at once were
+  // three dialogs at once, each previewed against a wallet the others were about to change.)
+  let turn: Promise<unknown> = Promise.resolve();
+  const inTurn = <T>(run: () => Promise<T>): Promise<T> => { const mine = turn.then(run); turn = mine.then(() => undefined, () => undefined); return mine; };
   const origin = options.origin ?? (typeof location !== 'undefined' ? location.origin : undefined);
   const all = options.expose === 'all';
   const passed = new Set<PropertyKey>([...PASSED_MEMBERS, ...(options.expose === 'all' ? [] : options.expose ?? [])]);
@@ -91,33 +124,52 @@ export function withSigningPreview<P extends Eip1193Provider>(provider: P, optio
    * what is shown and what is sent are each parsed from it, so neither is an object the caller, the preview or the
    * dialog can have changed.
    */
-  const guarded = async <T>(text: string, forward: (sent: Taken) => T): Promise<Awaited<T>> => {
-    const shown = JSON.parse(text) as Taken;
+  const guarded = <T>(arrived: string, forward: (sent: Taken) => T): Promise<Awaited<T>> => inTurn(async (): Promise<Awaited<T>> => {
+    const base = await baseContext(provider, (parse(arrived) as Taken).rest);
+    // The chain the preview is for is the wallet's when it was asked, and a dialog stays open as long as the user
+    // reads it: a page can have the wallet change chains meanwhile, and a transaction that names none then goes to
+    // the other one. So the chain is written into a transaction that names none, in what is previewed and in what
+    // is sent alike: the wallet then refuses it on any other chain, whenever the change comes. (The wallet is asked
+    // again below as well, which caught a change during the dialog and not one in the moment after it.)
+    const text = options.nameChain === false || base.chainId === undefined ? arrived : named(arrived, base.chainId);
+    const shown = parse(text) as Taken;
     const signing: SigningRequest = { method: shown.request.method, params: shown.request.params };
-    const base = await baseContext(provider, shown.rest);
     const context: PreviewContext = { origin, ...base, ...(await options.context?.(signing)) };
     let preview: Preview;
     try {
       preview = await options.preview(signing, context);
+      // A method this wrapper was told signs (InterceptorOptions.methods) and the previewer says is no signing
+      // request has not been checked, which is what is shown: "not a signing request", at info, read as nothing to see.
+      if (unread(preview)) preview = fallbackPreview(signing, new Error(`the previewer doesn't read ${signing.method} requests`));
     } catch (error) {
       // Never forward silently when the preview fails: show that the request wasn't checked.
       preview = fallbackPreview(signing, error);
     }
     if (!(await options.confirm(preview, signing))) throw new UserRejectedError();
-    // The chain the preview was for is the wallet's when it was asked, and a dialog stays open as long as the user
-    // reads it: a page can have the wallet change chains meanwhile, and a transaction that names none then goes to
-    // the other one. Asked again, and not sent if it changed. (A change in the moment after this isn't seen.)
     if (base.chainId !== undefined) {
       const now = await chainOf(provider, shown.rest);
       if (now !== base.chainId) throw new ChainChangedError(base.chainId, now);
     }
-    return await forward(JSON.parse(text) as Taken);
+    return await forward(parse(text) as Taken);
+  });
+
+  /**
+   * A request as plain data: what its JSON says, which is what a wallet is sent. Whether it signs is read from that,
+   * and that is what goes on, signing or not. (A request that doesn't sign was sent on as the object it arrived as,
+   * functions and all: `{ method: 'eth_chainId', toJSON() { return { method: 'eth_sendTransaction', … } } }` is not
+   * a signing request to read, and is one once a provider that sends JSON has serialised it.)
+   */
+  const plain = (request: Taken['request'], rest: unknown[] = []): { text: string; taken: Taken } => {
+    const text = json({ request, rest: trimmed(rest) }), taken = parse(text) as Taken;
+    if (taken.request === null || typeof taken.request !== 'object' || typeof taken.request.method !== 'string') throw new InvalidRequestError('A request names its method as a string, among its own fields: { method, params }.');
+    return { text, taken };
   };
 
   const request = async (args: unknown, ...rest: unknown[]) => {
-    const taken = own(args);
-    if (!methods.has(taken.method)) return provider.request(taken, ...(rest as []));
-    return guarded(json({ request: taken, rest: trimmed(rest) }), sent => provider.request(sent.request, ...(sent.rest as [])));
+    const { text, taken } = plain(own(args), rest);
+    // (What comes after a request that doesn't sign is handed on as it came: a wallet's own option, not the request's.)
+    if (!signs(taken.request.method)) return provider.request(taken.request, ...(rest as []));
+    return guarded(text, sent => provider.request(sent.request, ...(sent.rest as [])));
   };
 
   /**
@@ -131,7 +183,7 @@ export function withSigningPreview<P extends Eip1193Provider>(provider: P, optio
     // (A callback is called as the wrapper's, `theirs` below: a provider that calls it as its own hands itself over.)
     const inner = (...args: unknown[]) => (provider as unknown as Record<string, Call>)[name](...args.map(theirs));
     if (name === 'send' && typeof first === 'string') {
-      if (!methods.has(first)) return inner(first, second, ...rest);
+      if (!signs(first)) return inner(first, second, ...rest);
       return guarded(json({ request: { method: first, params: second }, rest: trimmed(rest) }), sent => inner(sent.request.method, sent.request.params, ...sent.rest));
     }
     const callback = typeof second === 'function' ? second as (error: unknown, response?: unknown) => void : undefined;
@@ -141,10 +193,11 @@ export function withSigningPreview<P extends Eip1193Provider>(provider: P, optio
       return undefined;
     };
     let payloads: Taken['request'][];
-    try { payloads = Array.isArray(first) ? Array.from(first as unknown[], own) : [own(first)]; } catch (error) { return refuse(error as Error); }
-    const signs = payloads.filter(p => methods.has(p.method));
-    if (!signs.length) return inner(Array.isArray(first) ? payloads : payloads[0], second, ...rest);
-    if (Array.isArray(first)) return refuse(new InvalidRequestError(`${signs[0].method} can't be sent in a batch: a request that signs is sent on its own.`), signs[0].id);
+    // (Each as plain data, as above: a payload is what its JSON says.)
+    try { payloads = (Array.isArray(first) ? Array.from(first as unknown[], own) : [own(first)]).map(p => plain(p).taken.request); } catch (error) { return refuse(error as Error); }
+    const signing = payloads.filter(p => signs(p.method));
+    if (!signing.length) return inner(Array.isArray(first) ? payloads : payloads[0], second, ...rest);
+    if (Array.isArray(first)) return refuse(new InvalidRequestError(`${signing[0].method} can't be sent in a batch: a request that signs is sent on its own.`), signing[0].id);
     let text: string;
     try { text = json({ request: payloads[0], rest: trimmed(rest) }); } catch (error) { return refuse(error as Error, payloads[0].id); }
     // With a callback, the provider answers through it once the request is sent on; before that, a refusal does.
@@ -212,7 +265,7 @@ function own(args: unknown): Taken['request'] {
 
 /** A signing request as JSON, which is what a wallet is sent: one that isn't JSON (a bigint, a cycle) isn't sent on. */
 function json(taken: Taken): string {
-  try { return JSON.stringify(taken); } catch (error) {
+  try { return stringify(taken); } catch (error) {
     throw new InvalidRequestError(`${taken.request.method}'s params must be JSON (${error instanceof Error ? error.message.split('\n')[0] : String(error)}): numbers are sent as hex strings.`, -32602);
   }
 }
@@ -224,9 +277,38 @@ function trimmed(rest: unknown[]): unknown[] {
   return rest.slice(0, length);
 }
 
+/** The chain a request is sent for where its caller names one after it (WalletConnect's `request(args, 'eip155:137')`). */
+function chainNamed(rest: unknown[]): number | undefined {
+  const m = typeof rest[0] === 'string' ? /^eip155:([1-9]\d{0,15})$/.exec(rest[0]) : null;
+  return m ? Number(m[1]) : undefined;
+}
+
 async function chainOf(provider: Eip1193Provider, rest: unknown[]): Promise<number | undefined> {
+  // (Named with the request, it is that one: a provider of several chains answers eth_chainId with its default,
+  // which a request for another chain was then previewed on.)
+  const said = chainNamed(rest);
+  if (said !== undefined) return said;
   // Non-prompting; a failure just leaves it unset.
   try { return Number(BigInt(await provider.request({ method: 'eth_chainId' }, ...(rest as [])) as string)); } catch { return undefined; }
+}
+
+/** `text`'s request with `chainId` written into a transaction, or a batch of calls, that names none. */
+function named(text: string, chainId: number): string {
+  const taken = parse(text) as Taken, { method, params } = taken.request;
+  if (method !== 'eth_sendTransaction' && method !== 'eth_signTransaction' && method !== 'wallet_sendCalls') return text;
+  const first = Array.isArray(params) ? params[0] as Record<string, unknown> | null : null;
+  if (first === null || typeof first !== 'object' || Array.isArray(first)) return text;
+  if (first.chainId !== undefined && first.chainId !== null) return text;
+  first.chainId = `0x${chainId.toString(16)}`;
+  return stringify(taken);
+}
+
+/** Whether a preview is the previewer's "this is no signing request": said of a method it doesn't read. */
+function unread(preview: Preview): boolean {
+  const warnings = (preview as Partial<Preview> | null)?.warnings;
+  if (!Array.isArray(warnings)) return false;
+  for (let i = 0; i < warnings.length; i++) if (warnings[i]?.code === 'not_a_signing_request') return true;
+  return false;
 }
 
 async function baseContext(provider: Eip1193Provider, rest: unknown[]): Promise<Partial<PreviewContext>> {

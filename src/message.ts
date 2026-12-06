@@ -41,11 +41,14 @@ export function previewMessage(method: string, params: unknown[], context: Previ
     b.detail('Website', siwe.domain).detail('Account', siwe.address);
     for (const [k, v] of Object.entries(siwe.fields)) b.detail(k, v);
     if (siwe.statement) b.detail('Statement', siwe.statement);
-    if (context.origin) {
-      let host: string | null = null;
-      try { host = new URL(context.origin).host; } catch { /* invalid origin */ }
-      if (host && host !== siwe.domain) b.warn('danger', 'siwe_domain_mismatch', `This sign-in message is for ${siwe.domain}, but the request comes from ${host}. This is a common phishing pattern.`);
-    }
+    // The site a sign-in message names is the whole of what it is checked for: a page that relays another site's
+    // message gets a signature that signs its user in there. Where the asking site isn't known, that check wasn't
+    // made, and the preview says so. (It said nothing: with no origin given, and with one that is no site's address,
+    // as a sandboxed frame's "null" is, a sign-in for any site read "Sign in to …. No funds move." with no warning.)
+    let host: string | null = null;
+    if (typeof context.origin === 'string') { try { host = new URL(context.origin).host || null; } catch { /* not a site's address */ } }
+    if (host && host !== siwe.domain) b.warn('danger', 'siwe_domain_mismatch', `This sign-in message is for ${siwe.domain}, but the request comes from ${host}. This is a common phishing pattern.`);
+    else if (!host) b.warn('caution', 'siwe_origin_unknown', `This sign-in message is for ${siwe.domain}, and ${context.origin ? "what this previewer was told of the site asking for it isn't a site's address" : "this previewer wasn't told which site is asking for it"}, so it wasn't checked that the two are the same. A page that asks you to sign another site's sign-in message is a common phishing pattern: sign only if the page you are on is ${siwe.domain}.`);
     if (address && !sameAddress(String(address), siwe.address)) b.warn('caution', 'siwe_account_mismatch', 'The account in the message is not the signing account.');
     return { ...base, title: `Sign in to ${siwe.domain}`, summary: `Proves to ${siwe.domain} that you control ${shortAddress(siwe.address)}. No funds move.`, details: b.details, warnings: b.warnings, attention: attentionOf(b.warnings), decoding: { status: 'full', decoder: 'siwe', notes: [] } };
   }
