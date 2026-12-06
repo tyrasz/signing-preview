@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
-import { createPreviewServer, previewFacts, RequestMetrics, type RequestLogEntry, type ServerOptions } from '../src/server.ts';
+import { createPreviewServer, packageVersion, previewFacts, RequestMetrics, type RequestLogEntry, type ServerOptions } from '../src/server.ts';
 import { previewRequest } from '../src/preview.ts';
 import { StaticTokenRegistry } from '../src/chains.ts';
 import type { Preview } from '../src/types.ts';
@@ -319,7 +319,9 @@ test('The command-line server writes its records as lines of JSON when asked, an
   const until = async (done: () => boolean, what: string) => { for (let i = 0; i < 1_500 && !done(); i++) await new Promise(r => setTimeout(r, 10)); assert.ok(done(), `${what}: ${out} ${err}`); };
   try {
     await until(() => out.includes('\n'), 'listening');
-    assert.deepEqual({ ...lines()[0], time: '' }, { time: '', event: 'listening', data: 'mock', host: '127.0.0.1', port, allowedHosts: ['localhost', '127.0.0.1', '[::1]'] });
+    // What it started as: the build, where it listens, and the limits it holds requests to.
+    assert.deepEqual({ ...lines()[0], time: '' }, { time: '', event: 'listening', data: 'mock', version: packageVersion(), host: '127.0.0.1', port, allowedHosts: ['localhost', '127.0.0.1', '[::1]'],
+      limits: { previewTimeoutMs: 30_000, replayTimeoutMs: 120_000, receiveTimeoutMs: 15_000, maxConcurrent: 16 }, metrics: true });
     const base = `http://127.0.0.1:${port}`;
     await (await post(base, '/v1/preview', { request: transfer, context: { account: ALICE, origin: 'https://secret.example' } })).arrayBuffer();
     await (await post(base, '/v1/preview', { request: { method: 'eth_sendTransaction', params: [{ to: 'SECRET' }] } })).arrayBuffer();

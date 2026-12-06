@@ -32,6 +32,15 @@ export function openApiDocument(): Record<string, unknown> {
   openapi ??= readFileSync(join(ROOT, 'openapi.json'), 'utf8');
   return JSON.parse(openapi);
 }
+let version: string | undefined;
+/** This package's version, as its package.json has it ("unknown" where that can't be read). */
+export function packageVersion(): string {
+  if (version === undefined) {
+    try { const v = (JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version?: unknown }).version; version = typeof v === 'string' && v ? v : 'unknown'; }
+    catch { version = 'unknown'; }
+  }
+  return version;
+}
 /**
  * The most a request's body may be. The largest transaction a node takes is 128 kB (four 32 kB slots of its pool;
  * 131,072 bytes is also the most initcode a creation may have under Amsterdam's rules), which is 262 kB as the hex of a

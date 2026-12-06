@@ -8,6 +8,7 @@
 //                              any). Unset: localhost, 127.0.0.1 and [::1] when HOST is a loopback address, any otherwise
 //   SIGNING_PREVIEW_MAX_CONCURRENT (16)  previews and replays worked on at once; as many wait, 5 s at most (503 BUSY)
 //   SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS (15000)  how long a request has to arrive (408 REQUEST_TIMEOUT)
+//   SIGNING_PREVIEW_BUILD          what the deployment calls its build (a commit, a tag): said by GET /v1/health and at start
 //   SIGNING_PREVIEW_FORK_CACHE  live mode's local EVM cache (~/.cache/signing-preview/fork-cache.json; "off" for none):
 //                              saved within a minute of a simulation and when the command is asked to stop
 //   SIGNING_PREVIEW_LOG=json    a line of JSON on stdout for each request answered: route, status, time taken and, for a
@@ -16,7 +17,7 @@
 //   SIGNING_PREVIEW_METRICS=1   counts of the requests answered at GET /v1/metrics (Prometheus text format)
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createPreviewServer, liveSetup, LOOPBACK_HOSTS } from './server.ts';
+import { createPreviewServer, liveSetup, LOOPBACK_HOSTS, MAX_CONCURRENT, packageVersion, PREVIEW_TIMEOUT_MS, RECEIVE_TIMEOUT_MS, REPLAY_TIMEOUT_MS } from './server.ts';
 import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
 import type { CheckedFetch } from './node-chain.ts';
@@ -33,6 +34,12 @@ function refuse(why: string): never {
 // event, and one with no listener ended the process.)
 for (const stream of [process.stdout, process.stderr]) stream.on('error', () => { /* nothing to tell it with */ });
 
+// Which build is answering: the package's version, and what the deployment calls its own build (a commit, a tag, an
+// image's), where it says. Both are in the health check's answer and the line written at start: during a rollout,
+// and when two instances answer differently, that is the first thing asked.
+const version = packageVersion();
+const build = process.env.SIGNING_PREVIEW_BUILD?.trim() || undefined;
+if (build !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._+:@/-]{0,79}$/.test(build)) refuse('SIGNING_PREVIEW_BUILD must be a build\'s name: up to 80 letters, digits and . _ + : @ / -');
 const asked = process.env.SIGNING_PREVIEW_MODE?.trim() ?? '';
 if (asked !== '' && asked !== 'mock' && asked !== 'live') refuse(`SIGNING_PREVIEW_MODE must be "live" or "mock" (it is ${JSON.stringify(asked.slice(0, 40))})`);
 const mode = asked === 'live' ? 'live' : 'mock';
@@ -88,15 +95,21 @@ try {
   ...limit('SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_MAX_CONCURRENT'), ...(allowedHosts && { allowedHosts }),
   // What its previews are made from, and how each chain's node stands: a health check that can't tell mock data from
   // a chain's says "ok" of a deployment that isn't one.
-  health: () => ({ data: mode, ...(nodes && { nodes: nodes.states() }) }),
+  health: () => ({ data: mode, version, ...(build && { build }), ...(nodes && { nodes: nodes.states() }) }),
   ...(log && { onRequest: entry => line(process.stdout, entry) }),
   ...(process.env.SIGNING_PREVIEW_LOG_ERRORS === '1' && { onError: (error, request) => line(process.stderr, { time: new Date().toISOString(), ...request, error: error instanceof Error ? error.stack ?? error.message : String(error) }) }),
   metrics: process.env.SIGNING_PREVIEW_METRICS === '1', ...(upstream && { upstream }),
   });
 } catch (e) { refuse(`CORS_ORIGIN: ${e instanceof Error ? e.message : String(e)}`); }
 server.on('error', e => refuse(`can't listen on ${host}:${port} (${(e as NodeJS.ErrnoException).code ?? e.message})`));
-server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), event: 'listening', data: mode, host, port, ...(allowedHosts && { allowedHosts }) })
-  : console.log(`signing-preview (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
+// What it starts as, for whoever reads the log: the build, where it listens, the chains it has a node for, and the
+// limits it holds requests to, as resolved (a variable that wasn't a number left its default).
+const limits = { previewTimeoutMs: PREVIEW_TIMEOUT_MS, replayTimeoutMs: REPLAY_TIMEOUT_MS, receiveTimeoutMs: RECEIVE_TIMEOUT_MS, maxConcurrent: MAX_CONCURRENT,
+  ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_MAX_CONCURRENT') };
+const started = () => ({ event: 'listening', data: mode, version, ...(build && { build }), host, port, ...(allowedHosts && { allowedHosts }),
+  ...(nodes && { chains: Object.keys(nodes.states()).map(Number) }), limits, metrics: process.env.SIGNING_PREVIEW_METRICS === '1' });
+server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), ...started() })
+  : console.log(`signing-preview ${version}${build ? ` (build ${build})` : ''} (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
 // Asked to stop (a deployment replacing it, Ctrl-C), it takes no new connections, lets the requests it has finish, and
 // ends; ten seconds on it ends whatever is left. (It had no handler: the process was killed with previews half
 // answered.) What the simulator's caches hold is saved to their file on the way out, so the next start is as fast as

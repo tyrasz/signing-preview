@@ -413,7 +413,7 @@
         ],
         "operationId": "health",
         "summary": "Liveness check",
-        "description": "The server is up. The `signing-preview` command also says what its previews are made from (`data`), and in live mode how each configured chain's node stands (`nodes`, by chain ID): each node is asked which chain it is on before anything is read from it, and one that answers as another chain is not read from.",
+        "description": "The server is up. The `signing-preview` command also says what its previews are made from (`data`), which build is answering (`version`, and `build` where the deployment names its own), and in live mode how each configured chain's node stands (`nodes`, by chain ID): each node is asked which chain it is on before anything is read from it, and one that answers as another chain is not read from.",
         "responses": {
           "200": {
             "description": "The server is up.",
@@ -434,6 +434,14 @@
                         "live"
                       ],
                       "description": "What previews are made from: `mock` is the demo's fixed data, which reads no chain."
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "The package's version."
+                    },
+                    "build": {
+                      "type": "string",
+                      "description": "What the deployment calls its build (`SIGNING_PREVIEW_BUILD`: a commit, a tag), where it says."
                     },
                     "nodes": {
                       "type": "object",

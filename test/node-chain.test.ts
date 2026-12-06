@@ -12,9 +12,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { chainChecked, WrongChain } from '../src/node-chain.ts';
-import { createPreviewServer, liveSetup } from '../src/server.ts';
+import { createPreviewServer, liveSetup, packageVersion } from '../src/server.ts';
 import { previewRequest } from '../src/preview.ts';
 import { mockDeps, NOW } from './helpers.ts';
+
+const VERSION = packageVersion();
 
 const ETH = 'https://eth.node.test/rpc', ARB = 'https://arb.node.test/rpc';
 const ME = `0x${'a1'.repeat(20)}`, USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', TO = `0x${'b2'.repeat(20)}`;
@@ -306,7 +308,7 @@ test('The command in live mode says so in its health check, with how each node s
     assert.match(run.said.err, /^signing-preview: BASE_RPC_URL \(Base\) didn't say which chain it is on \([^)]*\); nothing is read from it until it does\n$/);
     assert.doesNotMatch(run.said.err, /127\.0\.0\.1/);
     const health = await fetch(`http://127.0.0.1:${at}/v1/health`);
-    assert.deepEqual(await health.json(), { data: 'live', nodes: { 1: 'ok', 8453: 'unreachable' }, status: 'ok' });
+    assert.deepEqual(await health.json(), { data: 'live', version: VERSION, nodes: { 1: 'ok', 8453: 'unreachable' }, status: 'ok' });
     assert.equal(health.headers.get('access-control-allow-origin'), '*');
     assert.deepEqual(mainnet.asked, ['eth_chainId']);
     run.child.kill('SIGTERM');
@@ -316,8 +318,9 @@ test('The command in live mode says so in its health check, with how each node s
   const mock = command({ PORT: at });
   try {
     await mock.listening();
-    assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'mock', status: 'ok' });
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'mock', version: VERSION, status: 'ok' });
     assert.equal(mock.said.err, '');
+    assert.match(mock.said.out, new RegExp(`^signing-preview ${VERSION.replaceAll('.', '\\.')} \\(mock data\\) on http://127\\.0\\.0\\.1:${at} `));
     // On loopback it answers to loopback's names: a page whose own name was made to resolve here asks under that name.
     assert.deepEqual([await under(at, `localhost:${at}`), await under(at, `127.0.0.1:${at}`), await under(at, `evil.example:${at}`)], [200, 200, 403]);
   } finally { mock.child.kill('SIGKILL'); await mock.ended; }
@@ -333,6 +336,21 @@ test('The command in live mode says so in its health check, with how each node s
   try {
     await bare.listening();
     assert.match(bare.said.err, /^signing-preview: live mode with no RPC URL set \(ETHEREUM_RPC_URL, .*\): nothing is simulated, and each preview of a call that runs code says so\n$/);
-    assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'live', nodes: {}, status: 'ok' });
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'live', version: VERSION, nodes: {}, status: 'ok' });
   } finally { bare.child.kill('SIGKILL'); await bare.ended; }
+  // Which build is answering: the package's version, and what the deployment calls its own build where it says.
+  // (During a rollout, and when two instances answer differently, it is the first thing asked: nothing said.)
+  assert.match(VERSION, /^\d+\.\d+\.\d+/);
+  const built = command({ PORT: at, SIGNING_PREVIEW_BUILD: ' 3f9c2ab/2026-12-06 ' });
+  try {
+    await built.listening();
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'mock', version: VERSION, build: '3f9c2ab/2026-12-06', status: 'ok' });
+    assert.match(built.said.out, new RegExp(`^signing-preview ${VERSION.replaceAll('.', '\\.')} \\(build 3f9c2ab/2026-12-06\\) \\(mock data\\) on `));
+  } finally { built.child.kill('SIGKILL'); await built.ended; }
+  // A build's name that is no name (a line break, a quote: it goes into a log line and a JSON answer) is refused.
+  for (const bad of ['a b', 'x"y', `${'a'.repeat(81)}`, '-rf']) {
+    const refused = command({ PORT: at, SIGNING_PREVIEW_BUILD: bad });
+    assert.equal(await refused.ended, 78, bad);
+    assert.equal(refused.said.err, "signing-preview: SIGNING_PREVIEW_BUILD must be a build's name: up to 80 letters, digits and . _ + : @ / -\n");
+  }
 });
