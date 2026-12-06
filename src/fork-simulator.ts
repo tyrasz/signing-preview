@@ -10,7 +10,8 @@
 // Amounts come from the state, not the logs: the account's balance of each token its Transfer logs mention (and of
 // the native coin) is read before and after each call, so fee-on-transfer and rebasing tokens come out exact.
 // Approvals come from Approval logs and are read back from the token after each call.
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { createEVM, EVMError, getActivePrecompiles, paramsEVM, type EVM, type PrecompileInput } from '@ethereumjs/evm';
 import { Common, createCustomCommon, Hardfork, Mainnet } from '@ethereumjs/common';
@@ -438,8 +439,9 @@ export interface ForkSimulatorOptions {
   /**
    * A file to keep the caches shared by all simulations in (contract code and the last value seen of each slot), so
    * a restarted server's first previews are as fast as before it stopped. Loaded when the simulator is created,
-   * saved a few seconds after simulations. The values in it are only guesses, so a stale file costs rounds, never
-   * accuracy.
+   * saved within a minute of a simulation (in pieces, between other work) and by `persist()`. The values in it are
+   * only guesses, contract code included: each is asked of the chain before a run that used it is the answer, so a
+   * stale file costs rounds, never accuracy. A file that can't be read as one is left out (`cacheUnread`).
    */
   cacheFile?: string;
   /**
@@ -677,13 +679,57 @@ export function heavyPrecompile(address: string, data: Uint8Array, given?: bigin
 }
 /** EIP-1967 implementation and beacon slots, and ZeppelinOS's (USDC): fetched with every new contract, saving a round per proxy. */
 const PROXY_SLOTS = ['0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc', '0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50', '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3'];
+/** How long contract code is run as the chain last gave it, before the chain is asked for it again. */
+export const CODE_CHECK_MS = 10 * 60_000;
 /**
- * Contract code by chain and address, shared by all simulations: once deployed, code can't change (Cancun removed
- * self-destruct redeployment). Only non-empty code is kept, since an empty address can still be deployed to, and not
- * EIP-7702 delegations, which their account can change.
+ * Contract code by chain and address, shared by all simulations. Code at an address almost never changes (Cancun
+ * removed self-destruct redeployment), but it can: a chain replaces its own contracts in place at a hard fork, a
+ * deployment is reorganised away, a test network starts over. So code is run unasked only for CODE_CHECK_MS after the
+ * chain gave it. Older than that, or come from a cache file (which no chain has confirmed to this process), it is a
+ * guess like any other value: a speculative run may use it, and the chain is asked for it in the round that fetches
+ * the account. (It was kept for the life of the process and of the file: code replaced on the chain went on being
+ * run, through restarts, until someone deleted the file.)
+ *
+ * Only non-empty code is kept, since an empty address can still be deployed to, and not EIP-7702 delegations, which
+ * their account can change. Past `maxEntries` contracts or `maxBytes` of code, the least recently used goes. (It
+ * stopped admitting at 4,000 instead: the 4,001st contract and every one after were fetched whole for each preview.)
  */
-const CODE_CACHE = new Map<string, Uint8Array>();
-const CODE_CACHE_MAX = 4000;
+class CodeCache {
+  private map = new Map<string, { code: Uint8Array; at: number }>();
+  private bytes = 0;
+  private maxEntries: number; private maxBytes: number;
+  constructor(maxEntries: number, maxBytes: number) { this.maxEntries = maxEntries; this.maxBytes = maxBytes; }
+  get size() { return this.map.size; }
+  /** Bytes of code held. */
+  get held() { return this.bytes; }
+  clear() { this.map.clear(); this.bytes = 0; }
+  /** The code last seen there, however long ago: a guess. */
+  guess(k: string): Uint8Array | undefined { return this.map.get(k)?.code; }
+  /** The code there, where the chain gave it within CODE_CHECK_MS. */
+  checked(k: string): Uint8Array | undefined {
+    const e = this.map.get(k);
+    if (!e || Date.now() - e.at >= CODE_CHECK_MS) return undefined;
+    this.map.delete(k);
+    this.map.set(k, e);
+    return e.code;
+  }
+  /** What the chain has just given (`at` NEVER: from a file, to be asked for before it is relied on). */
+  set(k: string, code: Uint8Array, at: number = Date.now()) {
+    this.delete(k);
+    this.map.set(k, { code, at });
+    this.bytes += code.length;
+    while (this.map.size > this.maxEntries || this.bytes > this.maxBytes) this.delete(this.map.keys().next().value!);
+  }
+  delete(k: string) {
+    const e = this.map.get(k);
+    if (!e) return;
+    this.bytes -= e.code.length;
+    this.map.delete(k);
+  }
+}
+/** When code from a cache file was last given by the chain, as far as this process knows. */
+const NEVER = -Infinity;
+const CODE_CACHE = new CodeCache(4000, 64 * 1024 * 1024);
 
 /**
  * The last value seen of every balance, nonce, storage slot and forwarded call, by chain, shared by all simulations.
@@ -698,8 +744,13 @@ class Guesses<V> {
   constructor(max: number) { this.max = max; }
   get size() { return this.map.size; }
   clear() { this.map.clear(); }
-  /** Most recently set first. */
-  recent(): [string, V][] { return [...this.map].reverse(); }
+  /** Most recently set first, `most` of them at most. */
+  recent(most = Infinity): [string, V][] {
+    const skip = this.map.size - most, out: [string, V][] = [];
+    let i = 0;
+    for (const e of this.map) if (i++ >= skip) out.push(e);
+    return out.reverse();
+  }
   get(k: string) { return this.map.get(k); }
   set(k: string, v: V) {
     this.map.delete(k);
@@ -713,7 +764,15 @@ const GUESS_CALLS = new Guesses<{ ok: boolean; data: Uint8Array }>(20_000);
 /** Block hashes by chain and number, for BLOCKHASH: a past block's hash doesn't change. */
 const BLOCK_HASHES = new Guesses<Uint8Array>(5_000);
 
-/** What the cache file holds, most recent first, within these limits (about 25 MB). */
+/**
+ * A forwarded call is kept as a guess only when what was asked and what was answered are each this short (bytes).
+ * Its key holds all it was called with: 20,000 calls of a few hundred kilobytes each, which a contract can be
+ * written to make, were gigabytes that nothing let go of. One too long to keep costs a round, as any value not seen
+ * before does.
+ */
+const GUESS_CALL_MOST = 1024;
+
+/** What the cache file holds, most recent first, within these limits (about 40 MB at all of them, with forwarded calls of ordinary length). */
 const SAVED = { accounts: 20_000, storage: 100_000, calls: 10_000, codeHexChars: 16_000_000 };
 interface CacheFile {
   version: 1;
@@ -722,18 +781,56 @@ interface CacheFile {
   storage: [string, string][];
   calls: [string, boolean, string][];
 }
+const BYTES_HEX = /^0x(?:[0-9a-f]{2})*$/i, QUANTITY_HEX = /^0x[0-9a-f]{1,64}$/i;
+const savedBytes = (v: unknown) => typeof v === 'string' && BYTES_HEX.test(v), savedQuantity = (v: unknown) => typeof v === 'string' && QUANTITY_HEX.test(v);
+const rowsOf = (v: unknown, length: number, is: (row: unknown[]) => boolean) => Array.isArray(v) && v.every(row => Array.isArray(row) && row.length === length && typeof row[0] === 'string' && is(row));
 
-/** Loads a cache file written by saveForkCache into the shared caches. Returns the number of values loaded (0 when there is no file). */
-export function loadForkCache(file: string): number {
-  let c: CacheFile;
-  try { c = JSON.parse(readFileSync(file, 'utf8')); } catch { return 0; }
-  if (c?.version !== 1) return 0;
-  // Oldest first, so the most recent end up most recent again.
-  for (const [k, v] of c.code) if (CODE_CACHE.size < CODE_CACHE_MAX) CODE_CACHE.set(k, hexToBytes(v as Hex));
+/**
+ * What the cache file holds; undefined where there is none; or, in words, why it can't be read as one. Every value
+ * is looked at before any is loaded. (A file of the right version and another shape was a TypeError out of the
+ * simulator's constructor: the command ended on a stack trace at each start until someone deleted the file.)
+ */
+function readCacheFile(file: string): CacheFile | string | undefined {
+  let text: string;
+  try { text = readFileSync(file, 'utf8'); } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    return code === 'ENOENT' ? undefined : `it couldn't be read (${code ?? 'an error'})`;
+  }
+  try {
+    const c = JSON.parse(text) as CacheFile | null;
+    if (!c || typeof c !== 'object' || Array.isArray(c)) return 'it isn\'t a cache file';
+    if (c.version !== 1) return 'it is another version\'s';
+    const whole = rowsOf(c.code, 2, r => savedBytes(r[1]))
+      && rowsOf(c.accounts, 4, r => savedQuantity(r[1]) && savedQuantity(r[2]) && typeof r[3] === 'boolean')
+      && rowsOf(c.storage, 2, r => savedBytes(r[1]))
+      && rowsOf(c.calls, 3, r => typeof r[1] === 'boolean' && savedBytes(r[2]));
+    return whole ? c : 'what it holds isn\'t what a cache file does';
+  } catch { return 'it isn\'t whole'; }
+}
+
+/** A cache file's values into the shared caches, as guesses; how many. */
+function fillCaches(c: CacheFile): number {
+  // Oldest first, so the most recent end up most recent again. The code is no more than a guess either: the chain
+  // is asked for it the first time its account is fetched.
+  for (const [k, v] of [...c.code].reverse()) if (v.length > 2 && !CODE_CACHE.guess(k)) CODE_CACHE.set(k, hexToBytes(v as Hex), NEVER);
   for (const [k, b, n, hasCode] of [...c.accounts].reverse()) GUESS_ACCOUNTS.set(k, { balance: BigInt(b), nonce: BigInt(n), hasCode });
   for (const [k, v] of [...c.storage].reverse()) GUESS_STORAGE.set(k, hexToBytes(v as Hex));
   for (const [k, ok, v] of [...c.calls].reverse()) GUESS_CALLS.set(k, { ok, data: hexToBytes(v as Hex) });
   return c.code.length + c.accounts.length + c.storage.length + c.calls.length;
+}
+
+/**
+ * Loads a cache file written by saveForkCache into the shared caches. Returns the number of values loaded: 0 when
+ * there is no file, or one that can't be read as a cache file (it is left alone, and written over by the next save).
+ */
+export function loadForkCache(file: string): number {
+  const c = readCacheFile(file);
+  return c && typeof c === 'object' ? fillCaches(c) : 0;
+}
+
+/** How much the caches shared by all simulations hold: contracts' code (and its bytes), and the last values seen. */
+export function forkCacheSizes(): { code: number; codeBytes: number; accounts: number; storage: number; calls: number } {
+  return { code: CODE_CACHE.size, codeBytes: CODE_CACHE.held, accounts: GUESS_ACCOUNTS.size, storage: GUESS_STORAGE.size, calls: GUESS_CALLS.size };
 }
 
 /** Empties the caches shared by all simulations (code and last values seen). */
@@ -745,26 +842,91 @@ export function clearForkCaches(): void {
   WITHOUT_ACCESS_LISTS.clear();
 }
 
-/** Writes the shared caches to `file` (atomically: a temporary file, then a rename). */
-export function saveForkCache(file: string): void {
-  const accounts = GUESS_ACCOUNTS.recent().slice(0, SAVED.accounts);
+/** The cache file's text, a value at a time: the pieces, end to end, are one JSON document (CacheFile). */
+function* cacheText(): Generator<string> {
+  // What is saved is what there was when the save began, whatever simulations do while it is written.
+  const accounts = GUESS_ACCOUNTS.recent(SAVED.accounts), storage = GUESS_STORAGE.recent(SAVED.storage), calls = GUESS_CALLS.recent(SAVED.calls);
+  const row = (n: number, values: unknown[]) => (n ? ',' : '') + JSON.stringify(values);
+  yield '{"version":1,"code":[';
   // The code of recently seen contracts: without it, their guesses can't be used.
-  const code: [string, string][] = [];
-  let chars = 0;
+  let chars = 0, n = 0;
   for (const [k, a] of accounts) {
-    const c = a.hasCode && CODE_CACHE.get(k);
+    const c = a.hasCode && CODE_CACHE.guess(k);
     if (!c || chars + c.length * 2 > SAVED.codeHexChars) continue;
-    code.push([k, bytesToHex(c)]);
     chars += c.length * 2;
+    yield row(n++, [k, bytesToHex(c)]);
   }
-  const out: CacheFile = { version: 1, code,
-    accounts: accounts.map(([k, a]) => [k, `0x${a.balance.toString(16)}`, `0x${a.nonce.toString(16)}`, a.hasCode]),
-    storage: GUESS_STORAGE.recent().slice(0, SAVED.storage).map(([k, v]) => [k, bytesToHex(v)]),
-    calls: GUESS_CALLS.recent().slice(0, SAVED.calls).map(([k, v]) => [k, v.ok, bytesToHex(v.data)]) };
+  yield '],"accounts":[';
+  n = 0;
+  for (const [k, a] of accounts) yield row(n++, [k, `0x${a.balance.toString(16)}`, `0x${a.nonce.toString(16)}`, a.hasCode]);
+  yield '],"storage":[';
+  n = 0;
+  for (const [k, v] of storage) yield row(n++, [k, bytesToHex(v)]);
+  yield '],"calls":[';
+  n = 0;
+  for (const [k, v] of calls) yield row(n++, [k, v.ok, bytesToHex(v.data)]);
+  yield ']}';
+}
+
+/** The file a save in pieces writes before it takes the cache file's place. */
+const partOf = (file: string) => `${file}.${process.pid}.part`;
+
+/**
+ * Writes the shared caches to `file`, at once (atomically: a temporary file, then a rename). At their fullest that
+ * holds the thread for a second or two: for when a process is about to end. A server that goes on answering saves
+ * with saveForkCacheInPieces.
+ *
+ * The file is its owner's to read and write, nobody else's (mode 0600): it holds the addresses previews were asked
+ * about, with their balances.
+ */
+export function saveForkCache(file: string): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(out));
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, [...cacheText()].join(''), { mode: 0o600 });
   renameSync(tmp, file);
+}
+
+/** How long a save in pieces works before letting other work run, and the most text it hands the file at a time. */
+const PIECE_MS = 5, PIECE_CHARS = 1 << 18;
+/** How long after a simulation the caches are saved to the cache file (and no more often). */
+export const SAVE_AFTER_MS = 60_000;
+
+/**
+ * Writes the shared caches to `file` as saveForkCache does, a piece at a time: a few milliseconds of work, the piece
+ * handed to the file, and whatever else was waiting run before the next. (Saved at once, a server with full caches
+ * stopped answering for over a second every few seconds: a health check each 100 ms waited 1.8 s.)
+ *
+ * `stop` is asked between pieces: once it says so, the save is given up on and nothing takes the file's place.
+ * Resolves to whether the file was written.
+ */
+export async function saveForkCacheInPieces(file: string, stop: () => boolean = () => false): Promise<boolean> {
+  await mkdir(dirname(file), { recursive: true });
+  const part = partOf(file);
+  await rm(part, { force: true });
+  const out = await open(part, 'w', 0o600);
+  let written = false;
+  try {
+    let piece: string[] = [], chars = 0, since = performance.now();
+    for (const text of cacheText()) {
+      piece.push(text);
+      chars += text.length;
+      if (chars < PIECE_CHARS && performance.now() - since < PIECE_MS) continue;
+      await out.write(piece.join(''));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (stop()) return false;
+      piece = [];
+      chars = 0;
+      since = performance.now();
+    }
+    if (chars) await out.write(piece.join(''));
+    written = !stop();
+  } finally {
+    await out.close().catch(() => { /* nothing to do about it */ });
+    if (!written) await rm(part, { force: true }).catch(() => { /* left behind */ });
+  }
+  if (written) await rename(part, file);
+  return written;
 }
 
 const ZERO = '0x0000000000000000000000000000000000000000';
@@ -1147,14 +1309,17 @@ class StateSource {
     const jobs: Job[] = [];
     const pending: [string, AccountData][] = [];
     for (const a of m.accounts) {
-      const cached = this.codeOverrides.get(a) ?? (this.historic ? undefined : CODE_CACHE.get(`${this.chainId}:${a}`));
+      // Code the chain gave within CODE_CHECK_MS is not asked for again; any older is, with the balance and nonce.
+      const cached = this.codeOverrides.get(a) ?? (this.historic ? undefined : CODE_CACHE.checked(`${this.chainId}:${a}`));
       const acc: AccountData = { balance: 0n, nonce: 0n, code: cached ?? new Uint8Array(0) };
       pending.push([a, acc]);
       jobs.push({ method: 'eth_getBalance', params: [a, this.block], done: r => { acc.balance = BigInt(r as string); } });
       jobs.push({ method: 'eth_getTransactionCount', params: [a, this.block], done: r => { acc.nonce = BigInt(r as string); } });
       if (!cached) jobs.push({ method: 'eth_getCode', params: [a, this.block], done: r => {
         acc.code = hexToBytes(r as Hex);
-        if (acc.code.length && !isDelegation(acc.code) && CODE_CACHE.size < CODE_CACHE_MAX && !this.historic) CODE_CACHE.set(`${this.chainId}:${a}`, acc.code);
+        if (this.historic) return;
+        // What the chain has there now, in place of whatever was kept: nothing kept where it has no contract's code.
+        if (acc.code.length && !isDelegation(acc.code)) CODE_CACHE.set(`${this.chainId}:${a}`, acc.code); else CODE_CACHE.delete(`${this.chainId}:${a}`);
       } });
       // Most contracts are proxies: their implementation is the next thing a call reads. Only for an account not seen
       // before: one seen before is known to have no code, or its slots are guessed and fetched only if read.
@@ -1186,7 +1351,11 @@ class StateSource {
         if (r) BLOCK_HASHES.set(`${this.chainId}:${n}`, h);
       } });
     }
-    const answer = (k: string, v: { ok: boolean; data: Uint8Array }) => { this.calls.set(k, v); GUESS_CALLS.set(`${this.chainId}:${k}`, v); };
+    const answer = (k: string, v: { ok: boolean; data: Uint8Array }) => {
+      this.calls.set(k, v);
+      // (The key is `<address>_0x<data>`, with `_gas` after it for what a revert was charged: 45 characters and the data's.)
+      if (k.length - (k.endsWith('_gas') ? 49 : 45) <= 2 * GUESS_CALL_MOST && v.data.length <= GUESS_CALL_MOST) GUESS_CALLS.set(`${this.chainId}:${k}`, v);
+    };
     // What a forwarded call that reverted was charged (`<call>_gas`, REVERT_METER): the meter's two words, or nothing.
     const meter = (k: string): Job => {
       const [to, data] = k.split('_');
@@ -1221,7 +1390,7 @@ class StateSource {
         if (shown === undefined) jobs.push({ method: 'eth_getBalance', params: [a, this.block], done: r => { if (typeof r === 'string') this.hiddenBalances.set(a, BigInt(r)); } });
       }
       if (!code || this.hidden.has(a)) continue;
-      const cached = this.historic ? undefined : CODE_CACHE.get(`${this.chainId}:${a}`);
+      const cached = this.historic ? undefined : CODE_CACHE.checked(`${this.chainId}:${a}`);
       this.hidden.set(a, cached ?? new Uint8Array(0));
       if (!cached) jobs.push({ method: 'eth_getCode', params: [a, this.block], done: r => { if (typeof r === 'string') this.hidden.set(a, hexToBytes(r as Hex)); } });
     }
@@ -1248,7 +1417,7 @@ class StateSource {
     const g = GUESS_ACCOUNTS.get(`${this.chainId}:${a}`);
     if (!g) return undefined;
     // For a block asked for, code kept from another block isn't a guess worth running: the account is fetched first.
-    const code = this.codeOverrides.get(a) ?? (g.hasCode ? (this.historic ? undefined : CODE_CACHE.get(`${this.chainId}:${a}`)) : new Uint8Array(0));
+    const code = this.codeOverrides.get(a) ?? (g.hasCode ? (this.historic ? undefined : CODE_CACHE.guess(`${this.chainId}:${a}`)) : new Uint8Array(0));
     return code ? { balance: g.balance, nonce: g.nonce, code } : undefined;
   }
   guessStorage(k: string) { return GUESS_STORAGE.get(`${this.chainId}:${k}`); }
@@ -2200,27 +2369,57 @@ export class ForkSimulator implements Simulator {
   private seen = new Map<string, Set<string>>();
   /** Values loaded from the cache file when the simulator was created. */
   readonly loaded: number = 0;
+  /** Why the cache file wasn't read, where there is one and it couldn't be (the next save writes over it). */
+  readonly cacheUnread?: string;
   private saveTimer?: ReturnType<typeof setTimeout>;
+  /** The save in pieces under way, if any. */
+  private saving?: { stopped: boolean; done: Promise<void> };
 
   constructor(urls: Record<number, string>, options: ForkSimulatorOptions = {}) {
     this.urls = urls;
     withhold(...Object.values(urls));
     this.opts = { fetchImpl: options.fetchImpl ?? fetch, batchSize: options.batchSize ?? 20, concurrency: options.concurrency ?? 4, maxRounds: options.maxRounds ?? 24,
       timeoutMs: options.timeoutMs ?? 20_000, block: options.block, header: options.header, onRound: options.onRound, cacheFile: options.cacheFile ?? '', trace: options.trace ?? false, longPrecompileCalls: options.longPrecompileCalls ?? false, watchTokens: options.watchTokens ?? true, prefetch: options.prefetch ?? process.env.SIGNING_PREVIEW_FORK_PREFETCH !== 'off', profiles: { ...CHAIN_PROFILES, ...options.profiles } };
-    if (this.opts.cacheFile) this.loaded = loadForkCache(this.opts.cacheFile);
+    if (this.opts.cacheFile) {
+      const c = readCacheFile(this.opts.cacheFile);
+      if (typeof c === 'string') this.cacheUnread = c;
+      else if (c) this.loaded = fillCaches(c);
+    }
   }
 
-  /** Saves the shared caches to the cache file now (they are also saved a few seconds after each simulation). */
+  /**
+   * Saves the shared caches to the cache file now, at once: for a process about to end (the command does, when it
+   * is asked to stop). With full caches it holds the thread for a second or two; `save()` doesn't.
+   */
   persist(): void {
     if (!this.opts.cacheFile) return;
     clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
+    // A save in pieces under way is given up on: this one has everything it had, and more.
+    if (this.saving) { this.saving.stopped = true; try { rmSync(partOf(this.opts.cacheFile), { force: true }); } catch { /* left behind */ } }
     try { saveForkCache(this.opts.cacheFile); } catch { /* a cache, not a record */ }
+  }
+
+  /**
+   * Saves the shared caches to the cache file in pieces, with other work run between them (saveForkCacheInPieces).
+   * They are also saved this way within a minute of a simulation. Resolves when the file is written, or couldn't be
+   * (a cache, not a record).
+   */
+  save(): Promise<void> {
+    if (!this.opts.cacheFile) return Promise.resolve();
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    if (this.saving && !this.saving.stopped) return this.saving.done;
+    const saving = { stopped: false, done: Promise.resolve() };
+    saving.done = saveForkCacheInPieces(this.opts.cacheFile, () => saving.stopped).then(() => { /* written or not */ }, () => { /* a cache, not a record */ })
+      .finally(() => { if (this.saving === saving) this.saving = undefined; });
+    this.saving = saving;
+    return saving.done;
   }
 
   private schedulePersist() {
     if (!this.opts.cacheFile || this.saveTimer) return;
-    this.saveTimer = setTimeout(() => this.persist(), 5000);
+    this.saveTimer = setTimeout(() => { this.saveTimer = undefined; void this.save(); }, SAVE_AFTER_MS);
     this.saveTimer.unref?.();
   }
 

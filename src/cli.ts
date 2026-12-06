@@ -8,7 +8,8 @@
 //                              any). Unset: localhost, 127.0.0.1 and [::1] when HOST is a loopback address, any otherwise
 //   SIGNING_PREVIEW_MAX_CONCURRENT (16)  previews and replays worked on at once; as many wait, 5 s at most (503 BUSY)
 //   SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS (15000)  how long a request has to arrive (408 REQUEST_TIMEOUT)
-//   SIGNING_PREVIEW_FORK_CACHE  live mode's HyperEVM simulator cache (~/.cache/signing-preview/fork-cache.json; "off" for none)
+//   SIGNING_PREVIEW_FORK_CACHE  live mode's local EVM cache (~/.cache/signing-preview/fork-cache.json; "off" for none):
+//                              saved within a minute of a simulation and when the command is asked to stop
 //   SIGNING_PREVIEW_LOG=json    a line of JSON on stdout for each request answered: route, status, time taken and, for a
 //                               preview, its kind and how it went. Nothing of the request itself (src/request-log.ts)
 //   SIGNING_PREVIEW_LOG_ERRORS=1  what was thrown, for each 500, on stderr. Its message can quote the request
@@ -19,6 +20,7 @@ import { createPreviewServer, liveSetup, LOOPBACK_HOSTS } from './server.ts';
 import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
 import type { CheckedFetch } from './node-chain.ts';
+import type { ForkSimulator } from './fork-simulator.ts';
 import type { Dependencies } from './types.ts';
 
 /** What is wrong with how the command was started: said on stderr, and the command ends (status 78, a configuration error). */
@@ -39,9 +41,13 @@ const { buildSamples, mockHyperEvmRpc, mockHyperliquidInfo, mockPrices, mockSimu
 const cacheHome = process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache');
 const env = { ...process.env, SIGNING_PREVIEW_FORK_CACHE: process.env.SIGNING_PREVIEW_FORK_CACHE ?? join(cacheHome, 'signing-preview', 'fork-cache.json') };
 let nodes: CheckedFetch | undefined;
+let fork: ForkSimulator | undefined;
 let deps: Dependencies;
 if (mode === 'live') {
-  try { ({ deps, nodes } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
+  try { ({ deps, nodes, fork } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
+  // A cache file that can't be read as one is no reason not to start (the caches start empty), and is said: the
+  // next save writes over it.
+  if (fork.cacheUnread) process.stderr.write(`signing-preview: the cache file (SIGNING_PREVIEW_FORK_CACHE) was not read: ${fork.cacheUnread}. The caches start empty, and the next save writes over it.\n`);
   // Each node is asked which chain it is on before the server listens. One on another chain than its variable's is a
   // deployment's mistake, and the server doesn't start on it: its previews of that chain would be of another's
   // state. One that doesn't answer is said, and asked again by the first preview that needs it.
@@ -90,14 +96,16 @@ server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().t
   : console.log(`signing-preview (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
 // Asked to stop (a deployment replacing it, Ctrl-C), it takes no new connections, lets the requests it has finish, and
 // ends; ten seconds on it ends whatever is left. (It had no handler: the process was killed with previews half
-// answered.)
+// answered.) What the simulator's caches hold is saved to their file on the way out, so the next start is as fast as
+// this one had become. (They were saved only by a timer that a process ending doesn't wait for.)
 let stopping = false;
+const end = () => { fork?.persist(); process.exit(0); };
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
     if (stopping) process.exit(1);
     stopping = true;
-    server.close(() => process.exit(0));
+    server.close(end);
     server.closeIdleConnections();
-    setTimeout(() => process.exit(0), 10_000).unref();
+    setTimeout(end, 10_000).unref();
   });
 }

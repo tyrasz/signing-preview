@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer, request as httpRequest } from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { chainChecked, WrongChain } from '../src/node-chain.ts';
 import { createPreviewServer, liveSetup } from '../src/server.ts';
@@ -221,6 +224,32 @@ test('The command doesn\'t start on a mode, a port or a node that is wrong, and 
       + 'ARBITRUM_RPC_URL (Arbitrum One): the node configured for Arbitrum One (chain 42161) says it is on Ethereum (chain 1): nothing is read from it\n');
     assert.equal(run.said.out, '');
   } finally { sepolia.close(); mainnet.close(); }
+});
+
+test('The command keeps the simulator\'s caches in a file: one it can\'t read is said and left out, and what it holds is saved when it is asked to stop', async () => {
+  const mainnet = await node(1);
+  const at = port();
+  const file = join(mkdtempSync(join(tmpdir(), 'command-cache-')), 'cache.json');
+  // The right version and another shape. (The command ended on a stack trace at every start until the file was deleted.)
+  writeFileSync(file, JSON.stringify({ version: 1, code: 5 }));
+  const run = command({ PORT: at, SIGNING_PREVIEW_MODE: 'live', ETHEREUM_RPC_URL: mainnet.url, SIGNING_PREVIEW_FORK_CACHE: file });
+  try {
+    await run.listening();
+    assert.equal(run.said.err, 'signing-preview: the cache file (SIGNING_PREVIEW_FORK_CACHE) was not read: what it holds isn\'t what a cache file does. The caches start empty, and the next save writes over it.\n');
+    assert.equal((await fetch(`http://127.0.0.1:${at}/v1/health`)).status, 200);
+    // Asked to stop, it saves on the way out. (It saved on a timer alone, which a process ending doesn't wait for.)
+    run.child.kill('SIGTERM');
+    assert.equal(await run.ended, 0);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { version: 1, code: [], accounts: [], storage: [], calls: [] });
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dirname(file)), ['cache.json']);
+  } finally { run.child.kill('SIGKILL'); mainnet.close(); }
+  // On the file it saved, the next start has nothing to say.
+  const again = command({ PORT: at, SIGNING_PREVIEW_MODE: 'live', ETHEREUM_RPC_URL: 'http://127.0.0.1:9/', SIGNING_PREVIEW_FORK_CACHE: file });
+  try {
+    await again.listening();
+    assert.doesNotMatch(again.said.err, /cache file/);
+  } finally { again.child.kill('SIGKILL'); await again.ended; }
 });
 
 test('The command in live mode says so in its health check, with how each node stands, and stops when asked', async () => {

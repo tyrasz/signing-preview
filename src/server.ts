@@ -455,7 +455,7 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
  * runs code says it wasn't simulated. (There was none, and such a preview said nothing: "Send 1,000,000 USDC", with
  * no warning and no simulation, read the same as one that had been run.)
  */
-export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch } {
+export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch; fork: ForkSimulator } {
   const rpcs: Record<number, string> = {};
   for (const [chainId, { env: name }] of Object.entries(EVM_RPCS)) {
     const value = env[name]?.trim();
@@ -487,7 +487,7 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
     ...(env.SIGNING_PREVIEW_PRICES !== 'off' && { prices: new ChainedPrices([new ChainlinkPrices(rpc), new HyperliquidPrices(mainnet)]) }),
     simulator: new RpcSimulator(rpcs, { fork, fetchImpl }),
   };
-  return { deps, nodes };
+  return { deps, nodes, fork };
 }
 
 /**
@@ -510,7 +510,7 @@ export async function warmHyperEvm(rpcs: Record<number, string>, fork: ForkSimul
   batches[0].push(...reserves.flatMap(r => [...view(pool, `0x35ea6a75${word(r)}`), ...view(oracle, `0xb3596f07${word(r)}`)])); // getReserveData, getAssetPrice
   await fork.warm(batches);
   if (traffic) await warmFromTraffic(rpcs, rpc, 999);
-  fork.persist();
+  await fork.save();
 }
 
 /**
