@@ -177,3 +177,95 @@ test('A traced call\'s tree keeps 20,000 calls at most: past that there is no tr
   assert.equal(few.revertReason, 'out of gas');
   assert.ok(few.trace && (few.trace.calls?.length ?? 0) > 1000, `${few.trace?.calls?.length} calls traced`);
 });
+
+// The count of frames didn't bound what they hold. A loop handing the identity precompile 16 kB of memory is 19,000
+// calls on 30 million gas, under the count, and each frame kept its input and its output as hex: 600 MB of them, and
+// each of those strings, built a byte at a time, was a chain of its pieces sixteen times its size. One request of 380
+// bytes ended the server (exit 134, out of memory); stopped at 16 MB, the run still held a gigabyte.
+test('A run\'s traces keep 16 MB of the calls\' input and output at most: past that there is no trace, and the run without one is as it was', async () => {
+  const BYTES = 'the calls made pass over 16 MB of input and output between them, more than is traced here';
+  // STATICCALL(gas, 0x04, 0, 0x4000, 0, 0) in a loop; with calldata it stops at once, as above.
+  const copying = await at(`36${push(0x13)}575b5f5f${push(0x4000)}5f${push(4)}5afa50${push(4)}565b00`);
+  const before = process.memoryUsage().heapUsed;
+  const traced = await turning(() => fork().simulateBatch([call(copying, 30_000_000n, { trace: true })]));
+  assert.ok(traced.out instanceof Error && traced.out.name === 'ForkUnsupported', String(traced.out));
+  assert.equal((traced.out as Error).message, BYTES);
+  // (The frames kept are 16 MB of bytes, 32 MB of hex, twice over as the run is made twice: 70 MB measured.)
+  const grew = process.memoryUsage().heapUsed - before;
+  assert.ok(grew < 250 << 20, `the heap grew by ${Math.round(grew / (1 << 20))} MB`);
+  const [plain] = (await fork().simulateBatch([call(copying, 30_000_000n)]))!;
+  assert.equal(plain.revertReason, 'out of gas');
+  // What a call returns counts as what it is given does: here nothing is passed in, and 16 kB comes back each time.
+  const returner = await at(`${push(0x4000)}5ff3`);
+  const asking = await at(`36${push(0x24)}575b5f5f5f5f73${returner.slice(2)}5afa50${push(4)}565b00`);
+  const back = await turning(() => fork().simulateBatch([call(asking, 30_000_000n, { trace: true })]));
+  assert.ok(back.out instanceof Error && back.out.name === 'ForkUnsupported', String(back.out));
+  assert.equal((back.out as Error).message, BYTES);
+  // A megabyte and a half is traced as before, each frame with all of its bytes.
+  const [some] = (await fork().simulateBatch([call(copying, 100_000n, { trace: true })]))!;
+  assert.equal(some.revertReason, 'out of gas');
+  const frames = some.trace?.calls ?? [];
+  assert.ok(frames.length > 40 && frames.length < 500, `${frames.length} calls traced`);
+  // (The last call is the one the gas ran out in: it returned nothing.)
+  assert.ok(frames.every(f => f.input.length === 2 + 2 * 0x4000 && (f.error ? f.output === undefined : f.output === f.input)));
+  assert.ok(frames.filter(f => f.error).length <= 1);
+  // The bound is the run's, as a batch's traces are all held until its last call has run: 300 calls of 100,000 gas
+  // are each a tenth of it.
+  const many = await turning(() => fork().simulateBatch(Array.from({ length: 300 }, () => call(copying, 100_000n, { trace: true }))));
+  assert.ok(many.out instanceof Error && many.out.name === 'ForkUnsupported', String(many.out));
+  assert.equal((many.out as Error).message, BYTES);
+});
+
+// With no trace asked for, a run keeps each call's events and what it returned, as hex, until its last call has run. A
+// call on the gas ceiling can emit 127 MB of event data (four gigabytes as the strings were built) and return 23 MB
+// in a seventh of a second, and a batch is as many of those as fit in a request.
+test('A run keeps 16 MB of event data and 16 MB of return data between its calls', async () => {
+  // A hundred LOG0s of a megabyte of memory each, then STOP.
+  const emitting = await at(`${`${push(0x100000)}5fa0`.repeat(100)}00`);
+  const loud = await turning(() => fork().simulateBatch([call(emitting, ALL)]));
+  assert.ok(loud.out instanceof Error && loud.out.name === 'ForkUnsupported', String(loud.out));
+  assert.equal((loud.out as Error).message, 'the calls emit over 16 MB of event data between them, more than the local EVM keeps of one run');
+  // On a block's gas the same code runs out of it, as on the chain; and ten megabytes of events are kept.
+  const [mined] = (await fork().simulateBatch([call(emitting, 30_000_000n)]))!;
+  assert.equal(mined.revertReason, 'out of gas');
+  const ten = await at(`${`${push(0x100000)}5fa0`.repeat(10)}00`);
+  const before = process.memoryUsage().heapUsed;
+  const [kept] = (await fork().simulateBatch([call(ten, ALL)]))!;
+  assert.equal(kept.status, 'success');
+  // (Ten megabytes are twenty of hex: built a byte at a time they were 320.)
+  const grew = process.memoryUsage().heapUsed - before;
+  assert.ok(grew < 200 << 20, `the heap grew by ${Math.round(grew / (1 << 20))} MB`);
+  // RETURN of 12 MB of memory: one call's is kept whole, two calls' are over what a run keeps.
+  const returning = await at(`${push(0xc00000)}5ff3`);
+  const [one] = (await fork().simulateBatch([call(returning, ALL)]))!;
+  assert.equal(one.status, 'success');
+  assert.equal(one.returnData?.length, 2 + 2 * 0xc00000);
+  assert.match(one.returnData!, /^0x0+$/);
+  const two = await turning(() => fork().simulateBatch([call(returning, ALL), call(returning, ALL)]));
+  assert.ok(two.out instanceof Error && two.out.name === 'ForkUnsupported', String(two.out));
+  assert.equal((two.out as Error).message, 'the calls return over 16 MB between them, more than the local EVM keeps of one run');
+});
+
+// What the strings are built from: every byte value, at the lengths either side of where the one-piece form starts.
+test('Return data is the bytes returned, whatever its length', async () => {
+  for (const length of [0, 1, 31, 32, 33, 64, 65, 66, 255, 256, 1000]) {
+    // CODECOPY(0, 12, length) then RETURN(0, length): the code's own tail, every byte value in turn.
+    const tail = Array.from({ length }, (_, i) => hex((i * 7 + 3) % 256).padStart(2, '0')).join('');
+    const code = `${push(length).padEnd(6, '5b')}600c5f39${push(length).padEnd(6, '5b')}5ff3`;
+    assert.equal(code.length, 24);
+    const [r] = (await fork().simulateBatch([call(await at(code + tail), 1_000_000n)]))!;
+    assert.equal(r.returnData, `0x${tail}`, `${length} bytes`);
+  }
+});
+
+test('A run\'s traces keep 60,000 calls between them: a batch of calls each under its own 20,000 is not traced past that', async () => {
+  const calling = await at(`36${push(0x11)}575b5f5f5f5f${push(4)}5afa50${push(4)}565b00`);
+  const [one] = (await fork().simulateBatch([call(calling, 2_000_000n, { trace: true })]))!;
+  const each = one.trace?.calls?.length ?? 0;
+  assert.ok(each > 12_000 && each < 20_000, `${each} calls traced in one`);
+  const three = (await fork().simulateBatch(Array.from({ length: 3 }, () => call(calling, 2_000_000n, { trace: true }))))!;
+  assert.deepEqual(three.map(r => r.trace?.calls?.length), [each, each, each]);
+  const many = await turning(() => fork().simulateBatch(Array.from({ length: Math.ceil(60_000 / each) + 1 }, () => call(calling, 2_000_000n, { trace: true }))));
+  assert.ok(many.out instanceof Error && many.out.name === 'ForkUnsupported', String(many.out));
+  assert.equal((many.out as Error).message, 'the calls make over 60,000 calls of their own between them, more than are traced here');
+});

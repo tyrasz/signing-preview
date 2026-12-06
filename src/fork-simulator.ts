@@ -15,7 +15,7 @@ import { dirname } from 'node:path';
 import { createEVM, EVMError, getActivePrecompiles, paramsEVM, type EVM, type PrecompileInput } from '@ethereumjs/evm';
 import { Common, createCustomCommon, Hardfork, Mainnet } from '@ethereumjs/common';
 import { SimpleStateManager } from '@ethereumjs/statemanager';
-import { Account, bigIntToBytes, bytesToHex, createAddressFromString, hexToBytes, setLengthLeft, unpadBytes, type Address } from '@ethereumjs/util';
+import { Account, bigIntToBytes, bytesToHex as shortHex, createAddressFromString, hexToBytes, setLengthLeft, unpadBytes, type Address } from '@ethereumjs/util';
 import { decodeAbiParameters, encodeAbiParameters, keccak256 } from 'viem';
 import { createHash } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
@@ -30,6 +30,19 @@ import { approvalKey, authorizationsForNode, decodeRevert, decodeState, ELSEWHER
 import type { SimulatedApproval, SimulatedTransfer, SimulationRequest, SimulationResult, Simulator, StateChange, TraceCall } from './types.ts';
 
 type Hex = `0x${string}`;
+const HEX_DIGITS = Uint8Array.from('0123456789abcdef', c => c.charCodeAt(0)), ASCII = new TextDecoder();
+/**
+ * `bytes` as hex. Past a couple of words, in a string that is one piece: a string built a byte at a time, as the
+ * library's is, stays a chain of its pieces until something reads it, which is 32 bytes of heap for each byte it
+ * says where this is two. (A traced call handed 16 kB kept a megabyte so, and 16 MB returned kept half a gigabyte.)
+ */
+function bytesToHex(bytes: Uint8Array): Hex {
+  if (bytes.length <= 64) return shortHex(bytes);
+  const out = new Uint8Array(2 + 2 * bytes.length);
+  out[0] = 0x30; out[1] = 0x78;
+  for (let i = 0, o = 2; i < bytes.length; i++) { out[o++] = HEX_DIGITS[bytes[i] >> 4]; out[o++] = HEX_DIGITS[bytes[i] & 15]; }
+  return ASCII.decode(out) as Hex;
+}
 interface AccountData { balance: bigint; nonce: bigint; code: Uint8Array }
 /** A call's result in eth_simulateV1's answer. */
 interface NodeCallResult { status: string; returnData: Hex; gasUsed: Hex; maxUsedGas?: Hex; logs?: { address: string; topics: string[]; data: string }[]; error?: { message?: string; data?: Hex } }
@@ -486,10 +499,23 @@ const HASHED_AT_ONCE = 4n << 20n;
 const EVENTS_KEPT = 50_000;
 /** The most calls one traced call's tree keeps (a frame is a kilobyte and a half; a preview shows 400 of them). */
 const TRACED_CALLS = 20_000;
+/**
+ * What one run keeps between all its calls, as each call of a batch is held until the last has run. A count of calls
+ * or of events doesn't bound the bytes they carry, and a request names its own gas:
+ * - a run's traces keep three calls' worth of frames, and 16 MB of the frames' input and output. (A loop handing the
+ *   identity precompile 16 kB of memory is 19,000 calls on 30 million gas, 600 MB of them: one request of 380 bytes
+ *   ended the process, out of memory.)
+ * - its events keep 16 MB of data: a block of 30 million gas can emit 3.7 MB, a call on LOCAL_GAS_CEILING 127 MB.
+ * - its calls return 16 MB: a call on LOCAL_GAS_CEILING can return 23 MB, in a seventh of a second, and a batch is
+ *   as many of those as fit in a request.
+ * (A transaction's own calldata is 128 kB at most, passed down a few frames; a contract's creation code is 49 kB.)
+ */
+const RUN_TRACED_CALLS = 3 * TRACED_CALLS;
+const RUN_KEPT_BYTES = 16 << 20;
 const megabytes = (bytes: bigint | number) => `${(Number(bytes) / (1 << 20)).toLocaleString('en-US', { maximumFractionDigits: 1 })} MB`;
 
 /** What watchRun counts in the call being run: set to nothing as each call starts. */
-type Watch = { events: number };
+type Watch = { events: number; /** The bytes of event data the run's calls have emitted between them: not set to nothing between calls. */ eventBytes: number };
 
 /**
  * A run in the local EVM is on the only thread there is, and until this was added nothing looked at the clock while
@@ -528,7 +554,7 @@ function watchRun(evm: EVM, source: StateSource, tooMuch: (what: string) => Erro
   type Frame = { gasLeft: bigint; stack: { peek(n: number): bigint[] } };
   type Entry = { opcodeInfo: object; opHandler: (frame: Frame, common: unknown) => unknown; gasHandler?: (frame: Frame, gas: bigint, common: unknown) => bigint | Promise<bigint> };
   const map = (evm as unknown as { _opcodeMap: Entry[] })._opcodeMap;
-  const watch: Watch = { events: 0 };
+  const watch: Watch = { events: 0, eventBytes: 0 };
   const turn = () => new Promise<void>(resolve => {
     const on = () => { source.yielded = Date.now(); resolve(); };
     const immediate = (globalThis as { setImmediate?: (f: () => void) => unknown }).setImmediate;
@@ -584,6 +610,8 @@ function watchRun(evm: EVM, source: StateSource, tooMuch: (what: string) => Erro
     const inner = entry.opHandler;
     entry.opHandler = (frame, common) => {
       if (++watch.events > EVENTS_KEPT) throw tooMuch(`a call emits over ${EVENTS_KEPT.toLocaleString('en-US')} events, more than the local EVM keeps of one`);
+      // (Its gas is paid by here, so the length is one the call could afford.)
+      if ((watch.eventBytes += Number(frame.stack.peek(2)[1])) > RUN_KEPT_BYTES) throw tooMuch(`the calls emit over ${megabytes(RUN_KEPT_BYTES)} of event data between them, more than the local EVM keeps of one run`);
       return inner(frame, common);
     };
   }
@@ -2914,13 +2942,25 @@ export class ForkSimulator implements Simulator {
     // call that failed aren't in any result, as on the chain.
     type Frame = { call: TraceCall; context: string; isStatic: boolean; own: unknown[]; under: Set<unknown> };
     const frames: Frame[] = [];
-    let root: Frame | undefined, tracedCalls = 0;
+    let root: Frame | undefined, tracedCalls = 0, runCalls = 0, runBytes = 0, returned = 0;
+    /** No trace of this run: what was kept of one is let go at once (an error holds what threw it for as long as it is held itself). */
+    const untraced = (what: string): Error => {
+      for (const f of frames) f.call = { ...f.call, input: '0x', calls: undefined, output: undefined };
+      frames.length = 0; root = undefined; owned.clear();
+      return tooMuch(what);
+    };
+    const carried = (bytes: number) => {
+      if ((runBytes += bytes) > RUN_KEPT_BYTES) throw untraced(`the calls made pass over ${megabytes(RUN_KEPT_BYTES)} of input and output between them, more than is traced here`);
+    };
     const owned = new Map<TraceCall, unknown[]>();
     if (reqs.some(r => r.trace)) {
       evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; value: bigint; data: Uint8Array; gasLimit: bigint; isStatic: boolean; isCompiled: boolean; delegatecall: boolean; salt?: Uint8Array }, next?: () => void) => {
         if (recording) {
           // (A loop of calls on 30 million gas is 230,000 of them, a third of a gigabyte of frames.)
-          if (++tracedCalls > TRACED_CALLS) throw tooMuch(`the call makes over ${TRACED_CALLS.toLocaleString('en-US')} calls of its own, more than are traced here`);
+          if (++tracedCalls > TRACED_CALLS) throw untraced(`the call makes over ${TRACED_CALLS.toLocaleString('en-US')} calls of its own, more than are traced here`);
+          if (++runCalls > RUN_TRACED_CALLS) throw untraced(`the calls make over ${RUN_TRACED_CALLS.toLocaleString('en-US')} calls of their own between them, more than are traced here`);
+          // (Counted before the bytes become a frame's hex: see RUN_KEPT_BYTES.)
+          carried(m.data.length);
           const parent = frames.at(-1);
           const to = m.to?.toString(), code = (m._codeAddress ?? m.to)?.toString() ?? null;
           const callcode = !!parent && !m.delegatecall && !!to && to === parent.context && code !== to;
@@ -2937,8 +2977,10 @@ export class ForkSimulator implements Simulator {
           const ex = r.execResult, parent = frames.at(-1);
           f.call.gasUsed = ex.executionGasUsed;
           if (r.createdAddress) f.call.to = r.createdAddress.toString();
+          // (A creation's result is the code it left, which the trace doesn't keep.)
+          if (ex.exceptionError || (f.call.type !== 'create' && f.call.type !== 'create2')) carried(ex.returnValue.length);
           if (ex.exceptionError) {
-            const data = bytesToHex(ex.returnValue) as Hex;
+            const data = bytesToHex(ex.returnValue);
             f.call.error = ex.exceptionError.error === 'revert' ? decodeRevert(data) ?? 'reverted' : ex.exceptionError.error;
             if (ex.returnValue.length) f.call.output = data;
           } else {
@@ -3357,6 +3399,7 @@ export class ForkSimulator implements Simulator {
         : await evm.runCall({ caller: sender, origin: sender, ...(req.to && { to: createAddressFromString(req.to) }), skipNonceIncrement: true,
         data: hexToBytes(req.data as Hex), value: req.value, gasLimit: gasLimit > 0n ? gasLimit : 0n, gasPrice: req.gasPrice ?? 0n, block, ...(req.blobVersionedHashes?.length && { blobVersionedHashes: req.blobVersionedHashes as Hex[] }) });
       recording = false;
+      if ((returned += res.execResult.returnValue.length) > RUN_KEPT_BYTES) throw tooMuch(`the calls return over ${megabytes(RUN_KEPT_BYTES)} between them, more than the local EVM keeps of one run`);
       state.inspecting = undefined;
       const inspected = looks.length ? { inspected: [...looks] } : undefined;
       state.at.call = false;
