@@ -29,15 +29,25 @@ const isFungible = (i: SeaportItem) => i.itemType === 0 || i.itemType === 1;
 
 interface Env { deps: Dependencies; chainId: number }
 
+/** An amount of a fungible item's coin or token: "1.5 ETH", "250 USDC". */
+async function amountOf(i: SeaportItem, raw: bigint, env: Env): Promise<string> {
+  const chain = CHAINS[env.chainId];
+  if (i.itemType === 0) return `${formatUnits(raw, chain?.nativeDecimals ?? 18)} ${chain?.nativeSymbol ?? 'native'}`;
+  let t;
+  try { t = await env.deps.tokens?.get(env.chainId, i.token); } catch { t = undefined; }
+  return t ? `${formatUnits(raw, t.decimals)} ${t.symbol}` : `${raw} base units of ${shortAddress(i.token)}`;
+}
+
+/**
+ * An item's amount runs from startAmount to endAmount over the order's time (a falling or rising price), and whoever
+ * fills the order picks when: what its signer receives is counted at the least of the two, what they give at the most.
+ */
+const least = (i: SeaportItem) => (i.startAmount < i.endAmount ? i.startAmount : i.endAmount);
+const most = (i: SeaportItem) => (i.startAmount > i.endAmount ? i.startAmount : i.endAmount);
+
 /** Formats one item: "1.5 ETH", "250 USDC", "BAYC #42", "3 × Parallel #10", "any BAYC" (a collection offer). */
 export async function itemLabel(i: SeaportItem, env: Env): Promise<string> {
-  const chain = CHAINS[env.chainId];
-  const amount = async (raw: bigint) => {
-    if (i.itemType === 0) return `${formatUnits(raw, chain?.nativeDecimals ?? 18)} ${chain?.nativeSymbol ?? 'native'}`;
-    let t;
-    try { t = await env.deps.tokens?.get(env.chainId, i.token); } catch { t = undefined; }
-    return t ? `${formatUnits(raw, t.decimals)} ${t.symbol}` : `${raw} base units of ${shortAddress(i.token)}`;
-  };
+  const amount = (raw: bigint) => amountOf(i, raw, env);
   if (isFungible(i)) return i.startAmount === i.endAmount ? amount(i.startAmount) : `${await amount(i.startAmount)} → ${await amount(i.endAmount)} over the order's time`;
   const { label } = await collectionLabel(env.deps, env.chainId, i.token);
   const count = i.startAmount === i.endAmount ? i.startAmount : i.endAmount;
@@ -46,10 +56,10 @@ export async function itemLabel(i: SeaportItem, env: Env): Promise<string> {
   return `${many}${label} #${i.identifierOrCriteria}`;
 }
 
-/** Fungible amounts by token ('native' or address). */
-function sums(items: SeaportItem[]): Map<string, bigint> {
+/** Fungible amounts by token ('native' or address), each item counted as `of` says (its most, unless told). */
+function sums(items: SeaportItem[], of: (i: SeaportItem) => bigint = most): Map<string, bigint> {
   const m = new Map<string, bigint>();
-  for (const i of items) if (isFungible(i)) { const k = i.itemType === 0 ? 'native' : i.token.toLowerCase(); m.set(k, (m.get(k) ?? 0n) + (i.startAmount > i.endAmount ? i.startAmount : i.endAmount)); }
+  for (const i of items) if (isFungible(i)) { const k = i.itemType === 0 ? 'native' : i.token.toLowerCase(); m.set(k, (m.get(k) ?? 0n) + of(i)); }
   return m;
 }
 
@@ -78,9 +88,12 @@ export async function describeOrder(o: SeaportOrder, signer: string | null, env:
     b.detail(`${p}Also paid by the buyer`, `${await itemLabel(i, env)} to ${who}`, i.recipient);
   }
 
-  // Giving items away: nothing (or dust) back to the offerer.
+  // Giving items away: nothing (or dust) back to the offerer. Counted at the least the order can pay: a listing
+  // whose price fell from 1.95 ETH to 1 wei over its time was counted at 1.95 ETH, and read as an ordinary one.
   const giving = o.offer.length > 0;
-  const back = sums(toOfferer);
+  const back = sums(toOfferer, least);
+  const falling = toOfferer.filter(i => isFungible(i) && i.startAmount !== i.endAmount), rising = o.offer.filter(i => isFungible(i) && i.startAmount !== i.endAmount);
+  const leastBack = falling.length ? (await Promise.all(toOfferer.filter(isFungible).map(i => amountOf(i, least(i), env)))).join(', ') : '';
   let dust = back.size > 0;
   for (const [token, raw] of back) {
     const d = await decimalsOf(token, env);
@@ -88,10 +101,17 @@ export async function describeOrder(o: SeaportOrder, signer: string | null, env:
   }
   const nftBack = toOfferer.some(isNft);
   if (giving && !toOfferer.length) b.warn('danger', 'seaport_nothing_in_return', `${p}This order gives away ${gives.join(', ')}, and nothing the buyer pays goes to you. Signing an order like this is how NFT drainers take NFTs.`);
-  else if (giving && dust && !nftBack) b.warn('danger', 'seaport_almost_nothing', `${p}This order gives ${gives.join(', ')} for ${gets.join(', ')}: almost nothing. Signing an order like this is how NFT drainers take NFTs.`);
-  // Most of the payment to others, in the same token.
-  const others = sums(toOthers);
-  for (const [token, raw] of others) if (raw > (back.get(token) ?? 0n) && back.size) b.warn('caution', 'seaport_payment_elsewhere', `${p}Most of what the buyer pays goes to ${toOthers.map(i => KNOWN_RECIPIENTS[(i.recipient ?? '').toLowerCase()] ?? shortAddress(i.recipient ?? ZERO)).join(', ')}, not to you.`);
+  else if (giving && dust && !nftBack) b.warn('danger', 'seaport_almost_nothing', `${p}This order gives ${gives.join(', ')} for ${leastBack ? `as little as ${leastBack}` : gets.join(', ')}: almost nothing. Signing an order like this is how NFT drainers take NFTs.`);
+  // Amounts that change over the order's time: whoever fills it picks when.
+  if (falling.length || rising.length) {
+    const mostOut = rising.length ? (await Promise.all(rising.map(i => amountOf(i, most(i), env)))).join(', ') : '';
+    b.warn('caution', 'seaport_amounts_change', `${p}This order's amounts change over its time, and whoever fills it picks when: count on ${[leastBack && `receiving as little as ${leastBack}`, mostOut && `giving as much as ${mostOut}`].filter(Boolean).join(', and on ')}.`);
+  }
+  // Most of the payment to others, in the same token (at the order's start, or at its end).
+  for (const at of [(i: SeaportItem) => i.startAmount, (i: SeaportItem) => i.endAmount]) {
+    const mine = sums(toOfferer, at);
+    for (const [token, raw] of sums(toOthers, at)) if (raw > (mine.get(token) ?? 0n) && mine.size) b.warn('caution', 'seaport_payment_elsewhere', `${p}Most of what the buyer pays goes to ${toOthers.map(i => KNOWN_RECIPIENTS[(i.recipient ?? '').toLowerCase()] ?? shortAddress(i.recipient ?? ZERO)).join(', ')}, not to you.`);
+  }
   if (o.offer.some(i => i.itemType >= 4)) b.warn('caution', 'seaport_criteria_offer', `${p}The order offers "any" token of a collection: whoever fills it picks which of your tokens to take.`);
   if (signer && !sameAddress(offerer, signer)) b.warn('caution', 'seaport_offerer_mismatch', `${p}The order's offerer is ${shortAddress(offerer)}, not ${shortAddress(signer)}, who is asked to sign it.`);
 
@@ -100,7 +120,8 @@ export async function describeOrder(o: SeaportOrder, signer: string | null, env:
   for (const [k, i] of o.offer.entries()) if (isNft(i)) assetChanges.push(nftChange(i, 'out', gives[k]));
   for (const [k, i] of toOfferer.entries()) if (isNft(i)) assetChanges.push(nftChange(i, 'in', gets[k]));
   for (const [dir, list, labels] of [['out', o.offer, gives], ['in', toOfferer, gets]] as const) for (const [k, i] of list.entries()) if (isFungible(i)) {
-    const raw = i.startAmount > i.endAmount ? i.startAmount : i.endAmount;
+    // (What comes in at its least, what goes out at its most.)
+    const raw = dir === 'in' ? least(i) : most(i);
     const d = await decimalsOf(i.itemType === 0 ? 'native' : i.token, env);
     if (d === undefined) continue;
     const symbol = labels[k].replace(/^[\d,.]+ /, '').replace(/ → .*$/, '');
@@ -144,7 +165,8 @@ export async function describeFill(o: SeaportOrder, fulfiller: string, env: Env,
     const who = sameAddress(i.recipient ?? '', o.offerer) ? 'the seller' : KNOWN_RECIPIENTS[(i.recipient ?? '').toLowerCase()] ?? shortAddress(i.recipient ?? ZERO);
     b.detail(`${p}You provide`, `${pays[k]} to ${who}`, i.recipient);
   }
-  const received = sums(o.offer), paid = sums(o.consideration);
+  // (Amounts that change over the order's time: what comes at its least, what is paid at its most.)
+  const received = sums(o.offer, least), paid = sums(o.consideration);
   const net: string[] = [];
   for (const token of new Set([...received.keys(), ...paid.keys()])) {
     const d = await decimalsOf(token, env);

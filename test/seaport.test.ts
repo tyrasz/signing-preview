@@ -56,6 +56,41 @@ test('The drainer pattern: NFTs for nothing, or for dust, is danger; payment mos
   assert.ok(codes(await sign(components([nft(42)], [eth(10n * E, ALICE)]), 'OrderComponents', TYPES, BOB)).includes('unknown_seaport'));
 });
 
+test("Amounts that change over an order's time are counted at the least received and the most given", async () => {
+  const falls = (from: bigint, to: bigint, recipient: string) => ({ ...eth(from, recipient), endAmount: to.toString() });
+  // A listing whose price falls from 1.95 ETH to 1 wei: whoever holds the signature fills it at the end, for
+  // nothing. It was counted at its start, and read as an ordinary listing with no warning.
+  const drained = await sign(components([nft(42)], [falls(1_950_000_000_000_000_000n, 1n, ALICE), falls(50_000_000_000_000_000n, 1n, FEE)]));
+  assert.equal(drained.attention, 'danger');
+  assert.deepEqual(codes(drained).filter(c => c.startsWith('seaport_')), ['seaport_almost_nothing', 'seaport_amounts_change']);
+  assert.match(drained.warnings.find(w => w.code === 'seaport_almost_nothing')!.message, /^This order gives BAYC #42 for as little as 0\.000000000000000001 ETH: almost nothing\./);
+  assert.deepEqual(drained.assetChanges.map(c => `${c.direction} ${c.amount} ${c.symbol}`), ['out 1 BAYC #42', 'in 0.000000000000000001 ETH']);
+  assert.equal(detail(drained, 'You receive'), "1.95 ETH → 0.000000000000000001 ETH over the order's time");
+
+  // A falling-price listing with a floor worth having: a caution, and the floor is what is counted.
+  const auction = await sign(components([nft(42)], [falls(2n * E, E, ALICE), falls(E / 20n, E / 40n, FEE)]));
+  assert.equal(auction.attention, 'caution');
+  assert.deepEqual(codes(auction), ['seaport_amounts_change']);
+  assert.match(auction.warnings[0].message, /amounts change over its time, and whoever fills it picks when: count on receiving as little as 1 ETH\.$/);
+  assert.deepEqual(auction.assetChanges.map(c => `${c.direction} ${c.amount} ${c.symbol}`), ['out 1 BAYC #42', 'in 1 ETH']);
+  // (The fee is the larger part at neither end: the steepest fall isn't "payment elsewhere".)
+  const steep = await sign(components([nft(42)], [falls(10n * E, E / 10n, ALICE), falls(E / 4n, E / 400n, FEE)]));
+  assert.ok(!codes(steep).includes('seaport_payment_elsewhere'));
+  // One where the fee outgrows the payment by the end is.
+  const skewed = await sign(components([nft(42)], [falls(10n * E, E / 10n, ALICE), falls(E / 4n, E, FEE)]));
+  assert.ok(codes(skewed).includes('seaport_payment_elsewhere'));
+
+  // An offer whose payment rises: what you give is counted at its most.
+  const weth = (from: bigint, to: bigint) => ({ itemType: '1', token: WETH, identifierOrCriteria: '0', startAmount: from.toString(), endAmount: to.toString() });
+  const bid = await sign(components([weth(E, 5n * E)], [{ ...nft(42), recipient: ALICE }]));
+  assert.deepEqual(codes(bid), ['seaport_amounts_change']);
+  assert.match(bid.warnings[0].message, /count on giving as much as 5 WETH\.$/);
+  assert.deepEqual(bid.assetChanges.filter(c => c.direction === 'out').map(c => `${c.amount} ${c.symbol}`), ['5 WETH']);
+
+  // Amounts that don't change say nothing of it.
+  assert.deepEqual(codes(await sign(components([nft(42)], [eth(2n * E, ALICE)]))), []);
+});
+
 test('A collection offer: WETH offered for any BAYC', async () => {
   const offer = await sign(components([{ itemType: '1', token: WETH, identifierOrCriteria: '0', startAmount: (5n * E).toString(), endAmount: (5n * E).toString() }],
     [{ itemType: '4', token: APES, identifierOrCriteria: '0', startAmount: '1', endAmount: '1', recipient: ALICE }]));
