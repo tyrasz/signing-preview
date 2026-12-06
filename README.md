@@ -26,7 +26,7 @@ npm install github:tyrasz/signing-preview
 npx signing-preview
 ```
 
-The second command starts the HTTP API and demo, with mock data unless `SIGNING_PREVIEW_MODE=live` is set. Installed packages need Node.js 22 or later.
+The second command starts the HTTP API and demo, with mock data unless `SIGNING_PREVIEW_MODE=live` is set (any other value is refused: see [what the command checks](#what-the-command-checks-before-it-serves)). Installed packages need Node.js 22 or later.
 
 **Work on it.** Developing needs Node.js 22.18 or later, which runs the TypeScript sources directly.
 
@@ -68,7 +68,7 @@ curl -s localhost:8787/v1/preview -H 'content-type: application/json' -d '{
 | `POST /v1/preview` | Body `{ request, context? }` returns a `Preview`. Malformed requests return `400 INVALID_REQUEST`. A preview answers within 30 seconds with what it has by then (see [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do)); `504 TIMEOUT` if it can't even then: the request was not checked. |
 | `GET /v1/openapi.json` | The OpenAPI 3.1 document for this API. |
 | `POST /v1/replay` | Body `{ chainId, hash, trace? }` returns a `Preview` of a mined transaction, run again where it ran (see [Replaying a mined transaction](#replaying-a-mined-transaction)). `404 NOT_FOUND`, `409 PENDING`, `422 UNSUPPORTED` (the chain's own transactions), `503 UNAVAILABLE` (no RPC for the chain), `504 TIMEOUT` (not read and run within 120 seconds). A transaction, block or receipt the node didn't have is asked for once more a second later before it is said not to be there: a public node behind a load balancer can be a moment behind the newest block. |
-| `GET /v1/health` | Liveness check. |
+| `GET /v1/health` | Liveness check: `{"status":"ok"}`. The command adds what its previews are made from and how each chain's node stands: `{"data":"live","nodes":{"1":"ok","8453":"unreachable"},"status":"ok"}`. |
 | `GET /v1/metrics` | Counts of the requests answered, in Prometheus's text format, when the server is started with them (`SIGNING_PREVIEW_METRICS=1`); `404` otherwise. See [Logs and counts](#logs-and-counts). |
 | `GET /v1/samples` | The demo's mock requests. |
 
@@ -138,11 +138,13 @@ import { liveDependencies } from 'signing-preview/server';
 const deps = liveDependencies({ ARBITRUM_RPC_URL, HYPEREVM_RPC_URL });
 ```
 
+`liveSetup(env)` returns the same dependencies as `deps`, with `nodes`: `await nodes.check()` asks each node which chain it is on before you serve from it, and `nodes.states()` is how each stands, for a health check ([below](#what-the-command-checks-before-it-serves)).
+
 | Import | Contents | Runs in |
 |---|---|---|
 | `signing-preview` | `previewRequest`, registries, simulators, ABI and signature sources, all types | Node and browsers |
 | `signing-preview/interceptor` | `withSigningPreview`, `remotePreview` | Browsers (no dependencies) |
-| `signing-preview/server` | `createPreviewServer`, `liveDependencies`, `openApiDocument` | Node |
+| `signing-preview/server` | `createPreviewServer`, `liveDependencies`, `liveSetup`, `openApiDocument` | Node |
 | `signing-preview/openapi.json` | The OpenAPI document | anywhere |
 | `npx signing-preview` | The HTTP API and demo | Node |
 
@@ -827,12 +829,26 @@ SIGNING_PREVIEW_MODE=live ETHEREUM_RPC_URL=… ARBITRUM_RPC_URL=… HYPEREVM_RPC
 
 Live mode reads Hyperliquid's public `/info` API and simulates on any chain that has an RPC URL configured: with `eth_simulateV1`, or, where the RPC lacks it, in a local EVM over the chain's state (every supported chain; what HyperEVM, whose public RPC has no `eth_simulateV1`, uses), with `eth_call` and a state override answering if that takes too long. Chains without one are previewed from the decoded request only. The RPC URLs also enable on-chain token metadata and proxy detection.
 
+### What the command checks before it serves
+
+A previewer started wrong answers like one started right. Each of these was a deployment that served, said `{"status":"ok"}`, and was not what its operator meant:
+
+- **A node on another chain.** A node's URL was taken as its chain's on the variable's word. With Sepolia's node set as `ETHEREUM_RPC_URL` (two variables swapped, a provider's default network changed), every Ethereum preview was made of Sepolia's state: "Send 1,000,000 USDC", simulated as succeeding, no warning. Each node is now asked `eth_chainId` before anything is read from it (`src/node-chain.ts`). The command asks them all before it listens, and doesn't start on one that answers as another chain: `signing-preview: ETHEREUM_RPC_URL (Ethereum): the node configured for Ethereum (chain 1) says it is on Ethereum Sepolia (chain 11155111): nothing is read from it`. A node that doesn't answer then is said on stderr and the server starts: the first request that needs it asks again, and until it has said, nothing is read from it. As a library (`liveSetup`, `liveDependencies`), the first read of each node waits for its answer, and a preview on a chain whose node is another's says it couldn't be simulated and why. One URL set for two chains is refused.
+- **A URL that isn't one.** `ETHEREUM_RPC_URL=eth-mainnet.example/v2/<key>`, without its `https://`, was a node that never answered, and each preview's error quoted it. It is refused at start, by the variable's name and not its value.
+- **A mode mistyped.** `SIGNING_PREVIEW_MODE=Live`, or `production`, served mock data: every request answered as if a chain had been read. Unset or `mock` is mock data, `live` is live, and anything else is refused.
+- **Live mode with no node.** With no RPC URL set there was no simulator at all, and a preview said nothing of it: "Send 1,000,000 USDC", attention none. There is now always one, covering no chain, so a call that runs code says at caution that it wasn't simulated and that this previewer has no node for its chain; and the command says so once on stderr.
+- **A health check that can't tell.** `GET /v1/health` said `{"status":"ok"}` of all of the above. The command's now says `data` (`mock` or `live`) and, in live mode, `nodes`: each configured chain's node as `ok`, `unchecked`, `unreachable` or `wrong_chain`. A deployment's check can require `"data":"live"` and the chains it means to serve.
+- **`CORS_ORIGIN`, `PORT`.** An origin a header can't hold (a list of two, a line break inside it) ended the process at its first request: it is refused at start, and spaces or a trailing carriage return round it are dropped. An empty `PORT` was port 0, any free port: it is 8787, and one that is no port's number is refused.
+
+A refusal is one line on stderr and exit status 78. Asked to stop (`SIGTERM`, `SIGINT`), the command takes no new connections, lets the requests it has finish, and ends; ten seconds on it ends regardless. A log reader that has gone away (`| head`) no longer ends it.
+
 | Variable | Effect |
 |---|---|
 | `ETHEREUM_RPC_URL`, `ARBITRUM_RPC_URL`, `HYPEREVM_RPC_URL`, `BASE_RPC_URL`, `OPTIMISM_RPC_URL`, `POLYGON_RPC_URL`, `BSC_RPC_URL` | Simulation, `symbol()`/`decimals()` lookups and proxy detection on that chain (Ethereum, Arbitrum One, HyperEVM, Base, OP Mainnet, Polygon, BNB Chain); a chain without one isn't simulated. Any node with `eth_simulateV1` works: the public ones the scripts default to (`EVM_RPCS` in `src/chains.ts`: publicnode's for Ethereum, Base, OP Mainnet, Polygon and BNB Chain, Arbitrum's and Hyperliquid's own) all have it. |
 | `TOKEN_LIST_FILE` | A [tokenlists.org](https://tokenlists.org)-format JSON file, consulted after the built-in tokens. |
 | `ETHERSCAN_API_KEY` | Adds Etherscan (API v2: Ethereum, Arbitrum and HyperEVM with one key) after Sourcify. |
 | `SEPOLIA_RPC_URL` | Ethereum Sepolia, the testnet that runs each Ethereum fork before mainnet does (Glamsterdam since 2026-10-06): simulated like the other chains. |
+| `PORT`, `HOST`, `CORS_ORIGIN` | Where the command listens (8787, 127.0.0.1) and the one origin its answers allow (`*`). |
 | `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` | Don't call Sourcify, Etherscan, OpenChain or 4byte. The built-in signature list still works. |
 | `SIGNING_PREVIEW_PRICES=off` | No dollar values (otherwise Chainlink's feeds through the configured RPCs, and Hyperliquid's mid prices on HyperEVM). |
 | `SIGNING_PREVIEW_TIMEOUT_MS`, `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` | How long a preview may take before it answers with what it has (30000), and how long a replay or a preview on a past block may (120000). See [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do). |

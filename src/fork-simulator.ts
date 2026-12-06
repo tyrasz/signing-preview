@@ -1242,7 +1242,9 @@ class StateSource {
       } catch (e) {
         // The request itself failed: it timed out (BNB Chain's public node left eleven of a run's replays without an
         // answer for 15 seconds, 2026-11-14, and each failed the whole simulation), or the connection was reset.
-        // Asked again, like an HTTP 5xx, while there is time.
+        // Asked again, like an HTTP 5xx, while there is time. (Not a node that is on another chain than it was
+        // configured as, src/node-chain.ts: it is not read from, however often it is asked.)
+        if (e instanceof Error && e.name === 'WrongChain') throw e;
         if (!ask.once && attempt < 8 && Date.now() < this.deadline) { await new Promise(r => setTimeout(r, wait())); continue; }
         // (Cut short as the simulation's time ran out, the request no longer than that: said so, as a read asked past
         // it is. A caller can then keep an answer it had: an extra run's, with a later-seen token watched.)

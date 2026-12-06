@@ -389,6 +389,7 @@
         ],
         "operationId": "health",
         "summary": "Liveness check",
+        "description": "The server is up. The `signing-preview` command also says what its previews are made from (`data`), and in live mode how each configured chain's node stands (`nodes`, by chain ID): each node is asked which chain it is on before anything is read from it, and one that answers as another chain is not read from.",
         "responses": {
           "200": {
             "description": "The server is up.",
@@ -402,9 +403,27 @@
                   "properties": {
                     "status": {
                       "const": "ok"
+                    },
+                    "data": {
+                      "enum": [
+                        "mock",
+                        "live"
+                      ],
+                      "description": "What previews are made from: `mock` is the demo's fixed data, which reads no chain."
+                    },
+                    "nodes": {
+                      "type": "object",
+                      "description": "Live mode: each configured chain's node, by chain ID. `ok`: it said it is on that chain. `unchecked`: not asked yet. `unreachable`: it didn't say when last asked, and is asked again by the next request. `wrong_chain`: it said it is on another chain, and nothing is read from it.",
+                      "additionalProperties": {
+                        "enum": [
+                          "ok",
+                          "unchecked",
+                          "unreachable",
+                          "wrong_chain"
+                        ]
+                      }
                     }
-                  },
-                  "additionalProperties": false
+                  }
                 }
               }
             }

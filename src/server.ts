@@ -9,6 +9,7 @@ import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
 import { ReplayError, replayTransaction } from './replay.ts';
 import { RequestError } from './evm/transaction.ts';
 import { EVM_RPCS, StaticTokenRegistry } from './chains.ts';
+import { chainChecked, type CheckedFetch } from './node-chain.ts';
 import { HttpHyperliquidInfo, INFO_URLS } from './hyperliquid/info.ts';
 import { RpcSimulator } from './simulation.ts';
 import { ForkSimulator } from './fork-simulator.ts';
@@ -49,6 +50,11 @@ export interface ServerOptions {
   /** What the demo page says its previews are made from (served at /demo/config.json). Default "mock". */
   demoData?: 'mock' | 'live';
   /**
+   * More for `GET /v1/health` to say, beside `status: "ok"`: what its previews are made from, and how each chain's
+   * node stands (the command says `{ data, nodes }`: src/cli.ts). It is as open as the other routes.
+   */
+  health?: () => Record<string, unknown>;
+  /**
    * How long a preview may take (ms; default PREVIEW_TIMEOUT_MS, 0 for no limit): when it is up, the preview says
    * what it has (previewRequest's `timeoutMs`), and one that still can't is answered `504 TIMEOUT`. A preview on a
    * past block (context.block), whose state is fetched as the transaction runs, has `replayTimeoutMs`, as has
@@ -88,7 +94,10 @@ const note = (res: ServerResponse): Seen => seen.get(res) ?? { route: 'other', r
 const HTTP_METHODS = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
 
 export function createPreviewServer(options: ServerOptions) {
-  const cors = options.corsOrigin ?? '*';
+  // (Set as a header on every answer: a value a header can't hold, a trailing carriage return from a file of
+  // variables say, threw there, outside any request's own handling, and ended the process at its first request.)
+  const cors = (options.corsOrigin ?? '*').trim();
+  if (!/^[\x21-\x7e]+$/.test(cors)) throw new Error('corsOrigin must be "*" or one origin (https://app.example), with no spaces or other characters a header can\'t hold');
   const metrics = options.metrics ? new RequestMetrics() : undefined;
   let inFlight = 0;
   return createServer(async (req, res) => {
@@ -120,7 +129,7 @@ export function createPreviewServer(options: ServerOptions) {
       let url: URL;
       try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'The request\'s target is not a path' } }); }
       if (req.method === 'OPTIONS' && at('preflight')) return void res.writeHead(204).end();
-      if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { status: 'ok' });
+      if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { ...options.health?.(), status: 'ok' });
       if (req.method === 'GET' && url.pathname === '/v1/openapi.json' && at('openapi')) return json(res, 200, openApiDocument());
       if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight }), 'text/plain; version=0.0.4; charset=utf-8');
       if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS });
@@ -311,19 +320,45 @@ function text(res: ServerResponse, status: number, body: string, type: string) {
  * file that keeps the HyperEVM simulator's caches across restarts.
  */
 export function liveDependencies(env = process.env, options: { warmUp?: boolean } = {}): Dependencies {
+  return liveSetup(env, options).deps;
+}
+
+/**
+ * Live mode's dependencies, and its nodes as they stand (`nodes.states()`, for a health check; `nodes.check()`, to
+ * ask them all before serving).
+ *
+ * Each `*_RPC_URL` must be an http(s) URL, or this throws, naming the variable and not its value: one written
+ * without its scheme was a node that never answered, and every preview on its chain an error quoting the URL. And
+ * each node is asked which chain it is on before anything is read from it (src/node-chain.ts): one that answers as
+ * another chain is not read from.
+ *
+ * With no RPC URL at all there is still a simulator, one that covers no chain, so that a preview of a call that
+ * runs code says it wasn't simulated. (There was none, and such a preview said nothing: "Send 1,000,000 USDC", with
+ * no warning and no simulation, read the same as one that had been run.)
+ */
+export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch } {
   const rpcs: Record<number, string> = {};
-  for (const [chainId, { env: name }] of Object.entries(EVM_RPCS)) if (env[name]) rpcs[Number(chainId)] = env[name]!;
-  const rpc = new JsonRpcClient(rpcs);
+  for (const [chainId, { env: name }] of Object.entries(EVM_RPCS)) {
+    const value = env[name]?.trim();
+    if (!value) continue;
+    let url: URL | undefined;
+    try { url = new URL(value); } catch { /* said below */ }
+    if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) throw new Error(`${name} isn't an http(s) URL (it must start with https:// or http://)`);
+    rpcs[Number(chainId)] = value;
+  }
+  const nodes = chainChecked(rpcs, options.fetchImpl ?? fetch);
+  const fetchImpl = nodes.fetch;
+  const rpc = new JsonRpcClient(rpcs, { fetchImpl });
   const mainnet = new HttpHyperliquidInfo(INFO_URLS.mainnet);
   const cacheFile = env.SIGNING_PREVIEW_FORK_CACHE && env.SIGNING_PREVIEW_FORK_CACHE !== 'off' ? env.SIGNING_PREVIEW_FORK_CACHE : undefined;
-  const fork = new ForkSimulator(rpcs, { cacheFile });
+  const fork = new ForkSimulator(rpcs, { cacheFile, fetchImpl });
   if (options.warmUp && rpcs[999]) setTimeout(() => warmHyperEvm(rpcs, fork, rpc).catch(() => { /* only warming */ }), 0).unref?.();
   const tokenSources: TokenRegistry[] = [new StaticTokenRegistry()];
   if (env.TOKEN_LIST_FILE) tokenSources.push(new TokenListRegistry(JSON.parse(readFileSync(env.TOKEN_LIST_FILE, 'utf8'))));
   tokenSources.push(new OnchainTokenRegistry(rpc));
   const online = env.SIGNING_PREVIEW_OFFLINE_LOOKUPS !== '1';
   const abiSources: AbiSource[] = online ? [new SourcifyAbiSource(), ...(env.ETHERSCAN_API_KEY ? [new EtherscanAbiSource(env.ETHERSCAN_API_KEY)] : [])] : [];
-  return {
+  const deps: Dependencies = {
     rpc,
     tokens: new ChainedTokenRegistry(tokenSources),
     abis: new ContractAbiResolver({ sources: abiSources, rpc }),
@@ -331,8 +366,9 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
     hyperliquid: { mainnet, testnet: new HttpHyperliquidInfo(INFO_URLS.testnet) },
     // Dollar values: Chainlink's feeds through the same RPCs, Hyperliquid's mids on HyperEVM (SIGNING_PREVIEW_PRICES=off for none).
     ...(env.SIGNING_PREVIEW_PRICES !== 'off' && { prices: new ChainedPrices([new ChainlinkPrices(rpc), new HyperliquidPrices(mainnet)]) }),
-    ...(Object.keys(rpcs).length && { simulator: new RpcSimulator(rpcs, { fork }) }),
+    simulator: new RpcSimulator(rpcs, { fork, fetchImpl }),
   };
+  return { deps, nodes };
 }
 
 /**

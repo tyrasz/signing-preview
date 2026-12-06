@@ -393,6 +393,8 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     simulation = { status: 'unavailable', source: 'simulator', error: outcome.error };
     // (With why, where it is the node's doing and passes: a public RPC limiting requests, or not answering.)
     const why = outcome.error === noNodeFor(tx.chainId) ? noNodeNote(tx.chainId)
+      // (src/node-chain.ts: a node that answers as another chain is not read from.)
+      : /^the node configured for .* says it is on /.test(outcome.error) ? ` The node this previewer was given for ${chainName(tx.chainId)} is on another chain, so nothing is read from it: that is the previewer's configuration to fix.`
       : /\b429\b|rate limit|too many requests/i.test(outcome.error) ? " The chain's node is limiting requests (a public RPC's limits): try again in a moment, or use an RPC of your own."
       : /the preview's time \(/.test(outcome.error) ? ` The simulation hadn't finished when ${outcome.error.replace(/ before this finished$/, '')}.`
       : /timed? ?out|timeout|aborted|fetch failed|ECONN|ENOTFOUND|socket/i.test(outcome.error) ? " The chain's node didn't answer: try again in a moment." : '';

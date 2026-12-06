@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // `signing-preview` (npx signing-preview, or npm start): the HTTP API and demo.
-//   SIGNING_PREVIEW_MODE=live  use real RPCs and Hyperliquid's /info API (see liveDependencies) instead of mock data
+//   SIGNING_PREVIEW_MODE=live  use real RPCs and Hyperliquid's /info API (see liveSetup) instead of mock data. Unset
+//                              or "mock" is mock data; anything else is refused (a mistyped "Live" served mock data,
+//                              which answers every request as if it had read a chain)
 //   PORT (8787), HOST (127.0.0.1), CORS_ORIGIN (*)
 //   SIGNING_PREVIEW_FORK_CACHE  live mode's HyperEVM simulator cache (~/.cache/signing-preview/fork-cache.json; "off" for none)
 //   SIGNING_PREVIEW_LOG=json    a line of JSON on stdout for each request answered: route, status, time taken and, for a
@@ -9,28 +11,78 @@
 //   SIGNING_PREVIEW_METRICS=1   counts of the requests answered at GET /v1/metrics (Prometheus text format)
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createPreviewServer, liveDependencies } from './server.ts';
-import { StaticTokenRegistry } from './chains.ts';
+import { createPreviewServer, liveSetup } from './server.ts';
+import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
+import type { CheckedFetch } from './node-chain.ts';
 import type { Dependencies } from './types.ts';
 
-const mode = process.env.SIGNING_PREVIEW_MODE === 'live' ? 'live' : 'mock';
+/** What is wrong with how the command was started: said on stderr, and the command ends (status 78, a configuration error). */
+function refuse(why: string): never {
+  process.stderr.write(`signing-preview: ${why}\n`);
+  process.exit(78);
+}
+// (A log's reader that has gone away, `| head`, is not the server's failure: a write to a closed pipe is an error
+// event, and one with no listener ended the process.)
+for (const stream of [process.stdout, process.stderr]) stream.on('error', () => { /* nothing to tell it with */ });
+
+const asked = process.env.SIGNING_PREVIEW_MODE?.trim() ?? '';
+if (asked !== '' && asked !== 'mock' && asked !== 'live') refuse(`SIGNING_PREVIEW_MODE must be "live" or "mock" (it is ${JSON.stringify(asked.slice(0, 40))})`);
+const mode = asked === 'live' ? 'live' : 'mock';
 const { buildSamples, mockHyperEvmRpc, mockHyperliquidInfo, mockPrices, mockSimulator } = await import('../mocks/data.ts');
 // Live mode warms the HyperEVM simulator's caches in the background, so first previews there are fast.
 // It also keeps that simulator's caches in a file (SIGNING_PREVIEW_FORK_CACHE, "off" for none), so restarts stay fast.
 const cacheHome = process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache');
 const env = { ...process.env, SIGNING_PREVIEW_FORK_CACHE: process.env.SIGNING_PREVIEW_FORK_CACHE ?? join(cacheHome, 'signing-preview', 'fork-cache.json') };
-const deps: Dependencies = mode === 'live' ? liveDependencies(env, { warmUp: true })
-  : { tokens: new StaticTokenRegistry(), signatures: new ChainedSignatures([]), simulator: mockSimulator(), hyperliquid: { mainnet: mockHyperliquidInfo() }, rpc: mockHyperEvmRpc(), prices: mockPrices() };
-const port = Number(process.env.PORT ?? 8787);
-const host = process.env.HOST ?? '127.0.0.1';
+let nodes: CheckedFetch | undefined;
+let deps: Dependencies;
+if (mode === 'live') {
+  try { ({ deps, nodes } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
+  // Each node is asked which chain it is on before the server listens. One on another chain than its variable's is a
+  // deployment's mistake, and the server doesn't start on it: its previews of that chain would be of another's
+  // state. One that doesn't answer is said, and asked again by the first preview that needs it.
+  const stand = await nodes.check();
+  const named = (chainId: number) => `${EVM_RPCS[chainId].env} (${chainName(chainId)})`;
+  const wrong = stand.filter(n => n.state === 'wrong_chain');
+  if (wrong.length) refuse(wrong.map(n => `${named(n.chainId)}: ${n.error}`).join('; '));
+  for (const n of stand) if (n.state !== 'ok') process.stderr.write(`signing-preview: ${named(n.chainId)} didn't say which chain it is on (${n.error}); nothing is read from it until it does\n`);
+  if (!stand.length) process.stderr.write(`signing-preview: live mode with no RPC URL set (${Object.values(EVM_RPCS).map(c => c.env).join(', ')}): nothing is simulated, and each preview of a call that runs code says so\n`);
+} else {
+  deps = { tokens: new StaticTokenRegistry(), signatures: new ChainedSignatures([]), simulator: mockSimulator(), hyperliquid: { mainnet: mockHyperliquidInfo() }, rpc: mockHyperEvmRpc(), prices: mockPrices() };
+}
+// (An empty PORT is unset, as an unset secret is: it was port 0, any free port.)
+const portAsked = process.env.PORT?.trim() || '8787';
+if (!/^\d{1,5}$/.test(portAsked) || Number(portAsked) > 65535) refuse(`PORT must be a port's number (it is ${JSON.stringify(portAsked.slice(0, 20))})`);
+const port = Number(portAsked);
+const host = process.env.HOST?.trim() || '127.0.0.1';
 const limit = (name: string) => { const v = process.env[name]; return v !== undefined && /^\d+$/.test(v) ? { [name === 'SIGNING_PREVIEW_TIMEOUT_MS' ? 'previewTimeoutMs' : 'replayTimeoutMs']: Number(v) } : {}; };
 const log = process.env.SIGNING_PREVIEW_LOG === 'json';
 const line = (stream: NodeJS.WriteStream, record: object) => void stream.write(`${JSON.stringify(record)}\n`);
-createPreviewServer({
-  deps, corsOrigin: process.env.CORS_ORIGIN ?? '*', samples: () => buildSamples(), serveDemo: true, demoData: mode, ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS'),
+let server: ReturnType<typeof createPreviewServer>;
+try {
+  server = createPreviewServer({
+  deps, corsOrigin: process.env.CORS_ORIGIN?.trim() || '*', samples: () => buildSamples(), serveDemo: true, demoData: mode, ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS'),
+  // What its previews are made from, and how each chain's node stands: a health check that can't tell mock data from
+  // a chain's says "ok" of a deployment that isn't one.
+  health: () => ({ data: mode, ...(nodes && { nodes: nodes.states() }) }),
   ...(log && { onRequest: entry => line(process.stdout, entry) }),
   ...(process.env.SIGNING_PREVIEW_LOG_ERRORS === '1' && { onError: (error, request) => line(process.stderr, { time: new Date().toISOString(), ...request, error: error instanceof Error ? error.stack ?? error.message : String(error) }) }),
   metrics: process.env.SIGNING_PREVIEW_METRICS === '1',
-}).listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), event: 'listening', data: mode, host, port })
+  });
+} catch (e) { refuse(`CORS_ORIGIN: ${e instanceof Error ? e.message : String(e)}`); }
+server.on('error', e => refuse(`can't listen on ${host}:${port} (${(e as NodeJS.ErrnoException).code ?? e.message})`));
+server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), event: 'listening', data: mode, host, port })
   : console.log(`signing-preview (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
+// Asked to stop (a deployment replacing it, Ctrl-C), it takes no new connections, lets the requests it has finish, and
+// ends; ten seconds on it ends whatever is left. (It had no handler: the process was killed with previews half
+// answered.)
+let stopping = false;
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(signal, () => {
+    if (stopping) process.exit(1);
+    stopping = true;
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+    setTimeout(() => process.exit(0), 10_000).unref();
+  });
+}
