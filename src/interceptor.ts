@@ -363,6 +363,9 @@ function isPreview(body: unknown): body is Preview {
  *
  * `timeoutMs` is 35 seconds unless given: the service answers a preview within 30, with what it has by then, and an
  * interceptor that stops waiting sooner shows nothing of it.
+ *
+ * A service that says it is busy and when to ask again (`503` with a `retry-after` of five seconds or less) is asked
+ * once more then, within the same time: its answer to a request it had no turn for says nothing of the request.
  */
 export function remotePreview(endpoint: string, init: { headers?: Record<string, string>; timeoutMs?: number } = {}): PreviewFn {
   const limit = init.timeoutMs ?? 35_000;
@@ -373,12 +376,15 @@ export function remotePreview(endpoint: string, init: { headers?: Record<string,
   return async (request, context) => {
     let res: Response;
     try {
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...init.headers },
-        body: JSON.stringify({ request, context }),
-        signal: AbortSignal.timeout(limit),
-      });
+      const signal = AbortSignal.timeout(limit), body = JSON.stringify({ request, context });
+      const ask = () => fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', ...init.headers }, body, signal });
+      res = await ask();
+      const after = res.status === 503 ? Number(res.headers.get('retry-after') ?? NaN) : NaN;
+      if (after >= 0 && after <= 5) {
+        await res.arrayBuffer().catch(() => { /* the answer isn't used */ });
+        await new Promise(r => setTimeout(r, after * 1000));
+        res = await ask();
+      }
     } catch (error) { throw failed(error); }
     let body: unknown;
     try { body = await res.json(); } catch (error) {

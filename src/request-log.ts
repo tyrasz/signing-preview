@@ -172,9 +172,10 @@ export class RequestMetrics {
 
   /**
    * The counts in Prometheus's text format (version 0.0.4), which OpenMetrics readers take too.
-   * `now.inFlight`: the requests being answered at this moment, which only the server knows.
+   * `now`: the requests being answered at this moment, the previews and replays among them being worked on, and
+   * those waiting their turn, which only the server knows.
    */
-  text(now: { inFlight?: number } = {}): string {
+  text(now: { inFlight?: number; working?: number; waiting?: number } = {}): string {
     const out: string[] = [];
     const family = (name: string, type: 'counter' | 'gauge' | 'histogram', help: string, lines: string[]) => {
       if (lines.length) out.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`, ...lines);
@@ -193,6 +194,8 @@ export class RequestMetrics {
     family('signing_preview_request_bytes_total', 'counter', 'Bytes of request bodies read.', [`signing_preview_request_bytes_total ${this.bytesIn}`]);
     family('signing_preview_response_bytes_total', 'counter', 'Bytes of answers\' bodies written.', [`signing_preview_response_bytes_total ${this.bytesOut}`]);
     if (now.inFlight !== undefined) family('signing_preview_requests_in_flight', 'gauge', 'Requests being answered now.', [`signing_preview_requests_in_flight ${now.inFlight}`]);
+    if (now.working !== undefined) family('signing_preview_requests_working', 'gauge', 'Previews and replays being worked on now.', [`signing_preview_requests_working ${now.working}`]);
+    if (now.waiting !== undefined) family('signing_preview_requests_waiting', 'gauge', 'Previews and replays waiting their turn now.', [`signing_preview_requests_waiting ${now.waiting}`]);
     family('signing_preview_previews_total', 'counter', 'Previews made, by kind and chain.',
       [...this.previews.values()].map(p => `signing_preview_previews_total${labels({ kind: p.kind, chain: p.chain })} ${p.n}`));
     const counted = (name: string, label: string, help: string, map: Map<string, number>) =>

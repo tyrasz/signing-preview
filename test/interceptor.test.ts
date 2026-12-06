@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
+import { Writable } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import { ChainChangedError, InvalidRequestError, PASSED_MEMBERS, remotePreview, UserRejectedError, withSigningPreview, type Eip1193Provider } from '../src/interceptor.ts';
 import { createPreviewServer } from '../src/server.ts';
@@ -32,16 +33,33 @@ function wallet(extra: Record<string, unknown> = {}) {
 test('A request no preview could be made of is shown as not checked, at danger, whatever kept the preview from being made', async () => {
   const server = createPreviewServer({ deps: mockDeps() });
   // A service that answers something else than a preview, each way it can.
+  const busyAsks: string[] = [];
   const stub = createServer((req, res) => {
     req.resume();
     if (req.url === '/504') return void res.writeHead(504, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'TIMEOUT', message: "No preview: the preview's time (30 s) was up before this finished. The request was not checked." } }));
     if (req.url === '/empty') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
     if (req.url === '/html') return void res.writeHead(502, { 'content-type': 'text/html' }).end('<html>Bad gateway</html>');
     if (req.url === '/500') return void res.writeHead(500, { 'content-type': 'application/json' }).end('{"oops":true}');
+    // Busy: for the first ask of '/busy-once', every ask of '/busy', and with no word of when to ask again at '/503'.
+    if (req.url?.startsWith('/busy') || req.url === '/503') {
+      busyAsks.push(req.url);
+      if (req.url === '/busy-once' && busyAsks.filter(u => u === '/busy-once').length > 1) return void req.pipe(forward(res));
+      return void res.writeHead(503, { 'content-type': 'application/json', ...(req.url !== '/503' && { 'retry-after': req.url === '/busy-long' ? '60' : '0' }) }).end(JSON.stringify({ error: { code: 'BUSY', message: 'The server is working on as many requests as it takes at once.' } }));
+    }
     // '/silent': no answer.
   });
   await Promise.all([server, stub].map(s => new Promise<void>(resolve => s.listen(0, '127.0.0.1', resolve))));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/preview`, other = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+  // (What the stub sends on to the real service, for the ask it isn't busy at.)
+  function forward(res: ServerResponse) {
+    const chunks: Buffer[] = [];
+    return new Writable({
+      write(chunk, _encoding, done) { chunks.push(chunk); done(); },
+      final(done) {
+        fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks) }).then(async r => { res.writeHead(r.status, { 'content-type': 'application/json' }).end(await r.text()); done(); }, done);
+      },
+    });
+  }
   try {
     const shown: Preview[] = [];
     let agree = false;
@@ -90,6 +108,19 @@ test('A request no preview could be made of is shown as not checked, at danger, 
     const { provider: odd } = through(async () => { throw 'no'; });
     await assert.rejects(odd.request({ method: 'personal_sign', params: ['0x68656c6c6f', ALICE] }), UserRejectedError);
     assert.match(shown.pop()!.warnings[0].message, /could be made \(no\)\./);
+    // A service that is busy and says when to ask again is asked once more: the second answer is the preview.
+    {
+      const { provider: once } = through(remotePreview(`${other}/busy-once`));
+      await assert.rejects(once.request(drain as never), UserRejectedError);
+      const p = shown.pop()!;
+      assert.ok(p.title !== 'Preview unavailable' && p.warnings.some(x => x.code === 'unlimited_approval'), p.title);
+      assert.deepEqual(busyAsks, ['/busy-once', '/busy-once']);
+    }
+    // Once more and no more; not at all where it doesn't say when, or says a time not worth holding the request for.
+    await unchecked(remotePreview(`${other}/busy`), drain, /\(HTTP 503: The server is working on as many requests as it takes at once\.\)/);
+    await unchecked(remotePreview(`${other}/503`), drain, /\(HTTP 503: /);
+    await unchecked(remotePreview(`${other}/busy-long`), drain, /\(HTTP 503: /);
+    assert.deepEqual(busyAsks.slice(2), ['/busy', '/busy', '/503', '/busy-long']);
     // It is still the user's to decide: agreed to, the request goes to the wallet.
     agree = true;
     const { w, provider } = through(remotePreview(`${other}/empty`));

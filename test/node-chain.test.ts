@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { chainChecked, WrongChain } from '../src/node-chain.ts';
@@ -189,6 +189,12 @@ async function node(chainId: number) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, asked, close: () => { server.close(); server.closeAllConnections(); } };
 }
 const port = () => String(20_000 + Math.floor(Math.random() * 20_000));
+/** The status of the health check asked under a Host header of the caller's choosing (which fetch doesn't allow). */
+const under = (at: string, host: string) => new Promise<number>((resolve, reject) => {
+  const req = httpRequest({ port: Number(at), host: '127.0.0.1', path: '/v1/health', headers: { host }, agent: false }, res => { res.resume(); resolve(res.statusCode ?? 0); });
+  req.on('error', reject);
+  req.end();
+});
 
 test('The command doesn\'t start on a mode, a port or a node that is wrong, and says which', async () => {
   // "Live", mistyped, served mock data: every request answered as if a chain had been read.
@@ -199,6 +205,8 @@ test('The command doesn\'t start on a mode, a port or a node that is wrong, and 
     [{ PORT: '99999' }, 'signing-preview: PORT must be a port\'s number (it is "99999")\n'],
     [{ SIGNING_PREVIEW_MODE: 'live', ETHEREUM_RPC_URL: 'eth.example/v2/SECRETKEY0123456789' }, "signing-preview: ETHEREUM_RPC_URL isn't an http(s) URL (it must start with https:// or http://)\n"],
     [{ CORS_ORIGIN: 'https://a.example, https://b.example' }, 'signing-preview: CORS_ORIGIN: corsOrigin must be "*" or one origin (https://app.example), with no spaces or other characters a header can\'t hold\n'],
+    [{ ALLOWED_HOSTS: 'preview.example, https://app.example' }, 'signing-preview: ALLOWED_HOSTS must be host names or addresses with no port, separated by commas, or "*" (it has "https://app.example")\n'],
+    [{ ALLOWED_HOSTS: 'localhost:8787' }, 'signing-preview: ALLOWED_HOSTS must be host names or addresses with no port, separated by commas, or "*" (it has "localhost:8787")\n'],
   ] as const) {
     const run = command({ PORT: port(), ...env });
     assert.equal(await run.ended, 78, JSON.stringify(env));
@@ -237,7 +245,17 @@ test('The command in live mode says so in its health check, with how each node s
     await mock.listening();
     assert.deepEqual(await (await fetch(`http://127.0.0.1:${at}/v1/health`)).json(), { data: 'mock', status: 'ok' });
     assert.equal(mock.said.err, '');
+    // On loopback it answers to loopback's names: a page whose own name was made to resolve here asks under that name.
+    assert.deepEqual([await under(at, `localhost:${at}`), await under(at, `127.0.0.1:${at}`), await under(at, `evil.example:${at}`)], [200, 200, 403]);
   } finally { mock.child.kill('SIGKILL'); await mock.ended; }
+  // Told its names, it answers to those; told "*", or listening wider than loopback, to any.
+  for (const [env, statuses] of [[{ ALLOWED_HOSTS: ' Preview.Example , localhost ' }, [200, 200, 403]], [{ ALLOWED_HOSTS: '*' }, [200, 200, 200]], [{ HOST: '0.0.0.0' }, [200, 200, 200]]] as const) {
+    const named = command({ PORT: at, ...env });
+    try {
+      await named.listening();
+      assert.deepEqual([await under(at, 'preview.example'), await under(at, `localhost:${at}`), await under(at, 'evil.example')], statuses, JSON.stringify(env));
+    } finally { named.child.kill('SIGKILL'); await named.ended; }
+  }
   const bare = command({ PORT: at, SIGNING_PREVIEW_MODE: 'live' });
   try {
     await bare.listening();

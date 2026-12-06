@@ -38,7 +38,7 @@ test('Each request answered has one record: its route, status, error code and ti
     // The ID is the answer's own, and the caller can read it from a page (CORS).
     assert.match(first.id, /^[0-9a-f-]{36}$/);
     assert.equal(health.headers.get('x-request-id'), first.id);
-    assert.equal(health.headers.get('access-control-expose-headers'), 'x-request-id');
+    assert.equal(health.headers.get('access-control-expose-headers'), 'x-request-id, retry-after');
     assert.ok(Math.abs(Date.parse(first.time) - Date.now()) < 60_000 && first.durationMs >= 0 && first.durationMs < 5_000, JSON.stringify(first));
 
     const body = { request: transfer, context: { now: NOW, account: ALICE, origin: 'https://app.example', trace: true } };
@@ -319,7 +319,7 @@ test('The command-line server writes its records as lines of JSON when asked, an
   const until = async (done: () => boolean, what: string) => { for (let i = 0; i < 1_500 && !done(); i++) await new Promise(r => setTimeout(r, 10)); assert.ok(done(), `${what}: ${out} ${err}`); };
   try {
     await until(() => out.includes('\n'), 'listening');
-    assert.deepEqual({ ...lines()[0], time: '' }, { time: '', event: 'listening', data: 'mock', host: '127.0.0.1', port });
+    assert.deepEqual({ ...lines()[0], time: '' }, { time: '', event: 'listening', data: 'mock', host: '127.0.0.1', port, allowedHosts: ['localhost', '127.0.0.1', '[::1]'] });
     const base = `http://127.0.0.1:${port}`;
     await (await post(base, '/v1/preview', { request: transfer, context: { account: ALICE, origin: 'https://secret.example' } })).arrayBuffer();
     await (await post(base, '/v1/preview', { request: { method: 'eth_sendTransaction', params: [{ to: 'SECRET' }] } })).arrayBuffer();

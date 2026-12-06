@@ -77,3 +77,32 @@ test('Every sample request, sent through the HTTP server, returns a response tha
     server.close();
   }
 });
+
+test('Every error code the server can answer with is one the spec lists, and the answers that come before a preview match it', async () => {
+  const listed: string[] = spec.components.schemas.Error.properties.error.properties.code.enum;
+  const source = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
+  const said = new Set([...source.matchAll(/code: '([A-Z_]+)'/g)].map(m => m[1]));
+  for (const code of /const REPLAY_STATUS = \{([^}]*)\}/.exec(source)![1].matchAll(/([A-Z_]+):/g)) said.add(code[1]);
+  assert.deepEqual([...said].sort(), [...listed].sort());
+  const isError = validator('Error');
+  // Asked under a name it doesn't answer to; and with one preview being worked on, which is as many as this one takes.
+  const never = () => new Promise<never>(() => { /* a node that doesn't answer */ });
+  const server = createPreviewServer({ deps: { ...mockDeps(), simulator: { simulate: never, simulateBatch: never, trace: never } }, maxConcurrent: 1, busyWaitMs: 0 });
+  const named = createPreviewServer({ deps: mockDeps(), allowedHosts: ['preview.example'] });
+  await Promise.all([server, named].map(s => new Promise<void>(r => s.listen(0, '127.0.0.1', r))));
+  const at = (s: typeof server) => `http://127.0.0.1:${(s.address() as AddressInfo).port}`;
+  const preview = (base: string, signal?: AbortSignal) => fetch(`${base}/v1/preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+    body: JSON.stringify({ request: { method: 'eth_sendTransaction', params: [{ from: '0xa11ce00000000000000000000000000000000001', to: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', data: '0x12345678', chainId: '0xa4b1' }] } }) });
+  const held = new AbortController();
+  try {
+    const forbidden = await preview(at(named));
+    assert.equal(forbidden.status, 403); isError(await forbidden.json(), '403');
+    const first = preview(at(server), held.signal).catch(() => undefined);
+    await new Promise(r => setTimeout(r, 100));
+    const busy = await preview(at(server));
+    assert.equal(busy.status, 503); assert.equal(busy.headers.get('retry-after'), '1'); isError(await busy.json(), '503');
+    held.abort();
+    await first;
+    for (const path of ['/v1/preview', '/v1/replay']) for (const status of ['403', '408', '413', '415', '503']) assert.ok(spec.paths[path].post.responses[status], `${path} ${status}`);
+  } finally { held.abort(); server.close(); named.close(); server.closeAllConnections(); named.closeAllConnections(); }
+});

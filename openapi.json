@@ -267,6 +267,12 @@
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenHost"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           },
@@ -275,6 +281,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
           },
           "504": {
             "$ref": "#/components/responses/Timeout"
@@ -336,8 +345,24 @@
               }
             }
           },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenHost"
+          },
           "404": {
             "description": "No such transaction on that chain (`NOT_FOUND`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "description": "The transaction isn't mined yet (`PENDING`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -352,19 +377,6 @@
           "415": {
             "$ref": "#/components/responses/UnsupportedMediaType"
           },
-          "500": {
-            "$ref": "#/components/responses/Internal"
-          },
-          "409": {
-            "description": "The transaction isn't mined yet (`PENDING`).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
           "422": {
             "description": "One of the chain's own transactions (a deposit, a system call), which isn't replayed (`UNSUPPORTED`).",
             "content": {
@@ -375,8 +387,11 @@
               }
             }
           },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
           "503": {
-            "description": "No RPC is configured for the chain, or its node didn't answer (`UNAVAILABLE`).",
+            "description": "No RPC is configured for the chain, or its node didn't answer (`UNAVAILABLE`); or the server is working on as many previews and replays as it takes at once and this one's turn didn't come (`BUSY`, with a `retry-after` header).",
             "content": {
               "application/json": {
                 "schema": {
@@ -1568,10 +1583,13 @@
                   "INVALID_JSON",
                   "INVALID_REQUEST",
                   "UNSUPPORTED_MEDIA_TYPE",
+                  "REQUEST_TIMEOUT",
+                  "FORBIDDEN_HOST",
                   "NOT_FOUND",
                   "PENDING",
                   "UNSUPPORTED",
                   "UNAVAILABLE",
+                  "BUSY",
                   "TIMEOUT",
                   "INTERNAL"
                 ]
@@ -1686,6 +1704,44 @@
       },
       "TooLarge": {
         "description": "The body is larger than 320 KiB (327,680 bytes).",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "RequestTimeout": {
+        "description": "The request's body didn't arrive within the server's time for it (`REQUEST_TIMEOUT`; 15 seconds unless the server is set otherwise). The connection is closed with the answer.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ForbiddenHost": {
+        "description": "The request's `Host` header names a host the server isn't set to answer to (`FORBIDDEN_HOST`). The command answers only to `localhost`, `127.0.0.1` and `[::1]` while it listens on loopback, which is what keeps a page whose name was made to resolve to the machine (DNS rebinding) from reading it; `ALLOWED_HOSTS` names others. Every route answers so.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Busy": {
+        "description": "The server is working on as many previews and replays as it takes at once (16 unless set otherwise), and this one's turn didn't come within five seconds, or the line was full (`BUSY`). The `retry-after` header says when to ask again, in seconds. The request was not checked: show it as unchecked, never as safe.",
+        "headers": {
+          "retry-after": {
+            "schema": {
+              "type": "string"
+            },
+            "description": "Seconds to wait before asking again."
+          }
+        },
         "content": {
           "application/json": {
             "schema": {

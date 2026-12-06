@@ -79,12 +79,91 @@ export interface ServerOptions {
    * (RequestMetrics). Off by default: the route is open to whoever can reach the server, as every route is.
    */
   metrics?: boolean;
+  /**
+   * How long a request has to arrive, its body with it (ms; default RECEIVE_TIMEOUT_MS, 0 for Node's own limits: a
+   * minute for the headers, five for the whole). One whose body is still on its way then is answered
+   * `408 REQUEST_TIMEOUT` and its connection closed: a body begun and never finished held its connection, and what
+   * had arrived of it, for five minutes.
+   */
+  receiveTimeoutMs?: number;
+  /**
+   * How many previews and replays are worked on at once (default MAX_CONCURRENT; 0 for no limit). As many again wait
+   * their turn, for at most `busyWaitMs` (default BUSY_WAIT_MS); one that gets none is answered `503 BUSY` with
+   * `retry-after`. Everything is computed on the one thread, so each request worked on is time the others, and the
+   * health check, wait for.
+   */
+  maxConcurrent?: number;
+  busyWaitMs?: number;
+  /**
+   * The names the server answers to: a request whose `Host` header names another is answered `403 FORBIDDEN_HOST`
+   * (each a host name or address as a header has it, without the port: "localhost", "127.0.0.1", "[::1]",
+   * "preview.example"). Unset, any is answered. A server that only its own machine can reach is still reached by the
+   * pages that machine's browser opens, and one whose name is made to resolve to 127.0.0.1 (DNS rebinding) has the
+   * server's own origin in the browser's eyes: its `Host` header is the one thing that still says otherwise. The
+   * command sets it to the loopback names when it listens on loopback only (src/cli.ts).
+   */
+  allowedHosts?: string[];
 }
 export { RequestMetrics, previewFacts, type PreviewFacts, type RequestLogEntry, type RequestRoute };
 /** How long a preview may take unless the server is told otherwise: most are ready within two seconds. */
 export const PREVIEW_TIMEOUT_MS = 30_000;
 /** ...and a replay, or a preview on a past block. */
 export const REPLAY_TIMEOUT_MS = 120_000;
+/** How long a request has to arrive unless the server is told otherwise: one of 320 kB arrives in well under a second. */
+export const RECEIVE_TIMEOUT_MS = 15_000;
+/**
+ * How many previews and replays are worked on at once unless the server is told otherwise. Measured with previews of
+ * a looping call on the local EVM, which gives the thread up every 20 ms: with no limit the health check's answer
+ * took 1 ms with none, 0.4 s behind 10, 0.8 s behind 20 and 17 s behind 40; with this one, 0.6 s behind the same 40.
+ */
+export const MAX_CONCURRENT = 16;
+/** ...and how long one more waits for its turn before it is answered `503 BUSY`. */
+export const BUSY_WAIT_MS = 5_000;
+/** The names a server on loopback answers to (ServerOptions.allowedHosts). */
+export const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+
+/**
+ * The previews and replays worked on at once, and the line behind them (ServerOptions.maxConcurrent). A turn is
+ * taken once the request has been read and found well-formed, and ended when its work has, which for one given up on
+ * (its time up, its caller gone) is when the work has stopped and not when the answer was sent.
+ */
+class Turns {
+  working = 0;
+  private readonly line: { go: (end: (() => void) | undefined) => void }[] = [];
+  private readonly most: number;
+  private readonly waitMs: number;
+  constructor(most: number, waitMs: number) { this.most = most; this.waitMs = waitMs; }
+  get waiting(): number { return this.line.length; }
+  /** A turn, as the function that ends it; undefined where none came in time, the line is full, or the caller went. */
+  take(gone: AbortSignal): Promise<(() => void) | undefined> {
+    if (!(this.most > 0)) return Promise.resolve(() => { /* no limit: nothing to end */ });
+    if (gone.aborted) return Promise.resolve(undefined);
+    if (this.working < this.most) { this.working++; return Promise.resolve(this.turn()); }
+    if (this.line.length >= this.most || !(this.waitMs > 0)) return Promise.resolve(undefined);
+    return new Promise(resolve => {
+      const entry = { go: (end: (() => void) | undefined) => { clearTimeout(timer); gone.removeEventListener('abort', leave); resolve(end); } };
+      const leave = () => { const i = this.line.indexOf(entry); if (i >= 0) this.line.splice(i, 1); entry.go(undefined); };
+      const timer = setTimeout(leave, this.waitMs);
+      gone.addEventListener('abort', leave, { once: true });
+      this.line.push(entry);
+    });
+  }
+  private turn(): () => void {
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      // (The turn passes to the first in line, so the count of those working stays as it is.)
+      const next = this.line.shift();
+      if (next) next.go(this.turn()); else this.working--;
+    };
+  }
+}
+/** `503`: the request was not previewed, as with a time that is up. `retry-after` is a second: most previews take less than two. */
+const busy = (res: ServerResponse) => {
+  res.setHeader('retry-after', '1');
+  return json(res, 503, { error: { code: 'BUSY', message: 'The server is working on as many requests as it takes at once, and this one\'s turn didn\'t come. The request was not checked: ask again shortly.' } });
+};
 
 /** What is known of a request so far, for its record (RequestLogEntry). */
 interface Seen { route: RequestRoute; code?: string; requestBytes: number; responseBytes: number; preview?: PreviewFacts; error?: { name: string; at: string[] } }
@@ -99,8 +178,15 @@ export function createPreviewServer(options: ServerOptions) {
   const cors = (options.corsOrigin ?? '*').trim();
   if (!/^[\x21-\x7e]+$/.test(cors)) throw new Error('corsOrigin must be "*" or one origin (https://app.example), with no spaces or other characters a header can\'t hold');
   const metrics = options.metrics ? new RequestMetrics() : undefined;
+  const receiveMs = options.receiveTimeoutMs ?? RECEIVE_TIMEOUT_MS;
+  const turns = new Turns(options.maxConcurrent ?? MAX_CONCURRENT, options.busyWaitMs ?? BUSY_WAIT_MS);
+  // (Compared as a header has them: lower case, no port, no dot after the name.)
+  const hosts = options.allowedHosts?.length ? new Set(options.allowedHosts.map(h => h.trim().toLowerCase())) : undefined;
   let inFlight = 0;
-  return createServer(async (req, res) => {
+  // A request that isn't read here (a GET's body, one to no route) has Node's limits, set to the same: the headers
+  // within the time, the whole within twice it, looked at often enough to hold either to a few seconds.
+  const within = receiveMs > 0 && Number.isFinite(receiveMs) ? { headersTimeout: receiveMs, requestTimeout: 2 * receiveMs, connectionsCheckingInterval: Math.min(30_000, Math.max(1_000, Math.round(receiveMs / 3))) } : {};
+  return createServer(within, async (req, res) => {
     const arrived = Date.now(), started = performance.now(), id = randomUUID();
     const s: Seen = { route: 'other', requestBytes: 0, responseBytes: 0 };
     seen.set(res, s);
@@ -122,18 +208,21 @@ export function createPreviewServer(options: ServerOptions) {
     res.setHeader('access-control-allow-origin', cors);
     res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
     res.setHeader('access-control-allow-headers', 'content-type');
-    res.setHeader('access-control-expose-headers', 'x-request-id');
+    res.setHeader('access-control-expose-headers', 'x-request-id, retry-after');
     res.setHeader('access-control-max-age', '600');
+    // (No answer here is to be read as another type than the one it says: a browser guesses otherwise.)
+    res.setHeader('x-content-type-options', 'nosniff');
     try {
+      if (hosts && !hosts.has(hostName(req.headers.host))) return json(res, 403, { error: { code: 'FORBIDDEN_HOST', message: 'This server doesn\'t answer to the name in the request\'s Host header. Whoever runs it sets the names it answers to (ALLOWED_HOSTS).' } });
       // (A target that is no path, "//" or "/\", was the server's error, a 500, where the URL was read.)
       let url: URL;
       try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'The request\'s target is not a path' } }); }
       if (req.method === 'OPTIONS' && at('preflight')) return void res.writeHead(204).end();
       if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { ...options.health?.(), status: 'ok' });
       if (req.method === 'GET' && url.pathname === '/v1/openapi.json' && at('openapi')) return json(res, 200, openApiDocument());
-      if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight }), 'text/plain; version=0.0.4; charset=utf-8');
-      if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS });
-      if (req.method === 'POST' && url.pathname === '/v1/replay' && at('replay')) return await handleReplay(req, res, options.deps, options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS);
+      if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight, working: turns.working, waiting: turns.waiting }), 'text/plain; version=0.0.4; charset=utf-8');
+      if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS, receive: receiveMs }, turns);
+      if (req.method === 'POST' && url.pathname === '/v1/replay' && at('replay')) return await handleReplay(req, res, options.deps, { replay: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS, receive: receiveMs }, turns);
       if (req.method === 'GET' && url.pathname === '/v1/samples' && options.samples && at('samples')) return json(res, 200, options.samples());
       if (req.method === 'GET' && options.serveDemo && url.pathname === '/demo/config.json' && at('demo')) return json(res, 200, { data: options.demoData ?? 'mock' });
       if (req.method === 'GET' && options.serveDemo && (!/^\/($|demo\/|dist\/)/.test(url.pathname) || at('demo'))) return await serveStatic(url.pathname, res);
@@ -148,16 +237,28 @@ export function createPreviewServer(options: ServerOptions) {
   });
 }
 
-async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limits: { latest: number; past: number }) {
-  if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
-  let body: { request?: unknown; context?: PreviewContext };
-  try { body = JSON.parse(await readBody(req, res)); } catch (error) {
-    if (error instanceof BodyTooLarge) res.setHeader('connection', 'close');
-    return json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
-  }
+/**
+ * The host a `Host` header names, as ServerOptions.allowedHosts has them: lower case, without the port or a dot
+ * after the name ("LOCALHOST.:8787" is "localhost", "[::1]:8787" is "[::1]").
+ */
+const hostName = (header: string | undefined): string => (header ?? '').trim().toLowerCase().replace(/:\d*$/, '').replace(/\.$/, '');
+/**
+ * Whether a body is said to be JSON: `application/json`, with parameters or without. (It was any type with those
+ * words in it, and `text/plain;charset=application/json` is one a page of any origin may send without the browser
+ * asking the server first: CORS_ORIGIN then kept the answer from the page and not the request from the server.)
+ */
+const saysJson = (req: IncomingMessage): boolean => /^\s*application\/json\s*(?:;|$)/i.test(req.headers['content-type'] ?? '');
+
+async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limits: { latest: number; past: number; receive: number }, turns: Turns) {
+  if (!saysJson(req)) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
+  const read = await jsonBody(req, res, limits.receive);
+  if (!read) return;
+  const body = read.value as { request?: unknown; context?: PreviewContext } | null;
   if (!body || typeof body !== 'object' || !body.request) return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { request: { method, params }, context? }' } });
   const context = sanitizeContext(body.context);
   const gone = hungUp(res);
+  const end = await turns.take(gone.signal);
+  if (!end) return gone.signal.aborted ? undefined : busy(res);
   try {
     const preview = await previewRequest(body.request as never, context, deps, { timeoutMs: context.block !== undefined ? limits.past : limits.latest, signal: gone.signal });
     note(res).preview = previewFacts(preview, { past: context.block !== undefined, trace: context.trace === true });
@@ -168,7 +269,7 @@ async function handlePreview(req: IncomingMessage, res: ServerResponse, deps: De
     if (error instanceof RequestError || (error as { code?: string })?.code === 'INVALID_REQUEST') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: (error as Error).message } });
     if (error instanceof PreviewTimeout) return timedOut(res, error);
     throw error;
-  }
+  } finally { end(); }
 }
 /**
  * A signal aborted when the request's caller goes away before it is answered. A preview goes no further then
@@ -185,15 +286,18 @@ function hungUp(res: ServerResponse): AbortController {
 const timedOut = (res: ServerResponse, error: PreviewTimeout, replay = false) => json(res, 504, { error: { code: 'TIMEOUT', message: replay ? `No replay: ${error.message.replace("the preview's time", 'its time')}.` : `No preview: ${error.message}. The request was not checked.` } });
 
 /** POST /v1/replay { chainId, hash, trace? }: a mined transaction run again where it ran, as a preview (src/replay.ts). */
-async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limit: number) {
-  if (!(req.headers['content-type'] ?? '').includes('application/json')) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
-  let body: { chainId?: unknown; hash?: unknown; trace?: unknown };
-  try { body = JSON.parse(await readBody(req, res)); } catch (error) {
-    if (error instanceof BodyTooLarge) res.setHeader('connection', 'close');
-    return json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
-  }
+async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dependencies, limits: { replay: number; receive: number }, turns: Turns) {
+  if (!saysJson(req)) return json(res, 415, { error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Send application/json' } });
+  const read = await jsonBody(req, res, limits.receive);
+  if (!read) return;
+  const body = read.value as { chainId?: unknown; hash?: unknown; trace?: unknown } | null;
   if (!body || typeof body !== 'object') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'Body must be { chainId, hash, trace? }' } });
+  const limit = limits.replay;
   const gone = hungUp(res);
+  const end = await turns.take(gone.signal);
+  if (!end) return gone.signal.aborted ? undefined : busy(res);
+  // (Ended when the work has, which is after the answer where its time was up: see Turns.)
+  let working = false;
   try {
     // (A replay reads a block and runs what was mined before the transaction: held to its time as a whole. What it
     // was waiting on is given up on then, and the local EVM's runs stop.)
@@ -204,6 +308,8 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
     gone.signal.addEventListener('abort', () => held.cancel(), { once: true });
     if (gone.signal.aborted) held.cancel();
     const work = replayTransaction({ chainId: body.chainId as number, hash: body.hash as string }, { ...(body.trace === true && { trace: true }) }, held.deps);
+    working = true;
+    work.then(end, end);
     const up = new Promise<never>((_, reject) => { if (timed) timer = setTimeout(() => reject(new PreviewTimeout(limit)), limit + DEADLINE_GRACE_MS); });
     try {
       const replayed = await Promise.race([work, up]);
@@ -215,7 +321,7 @@ async function handleReplay(req: IncomingMessage, res: ServerResponse, deps: Dep
     if (error instanceof ReplayError) return json(res, REPLAY_STATUS[error.code], { error: { code: error.code, message: error.message } });
     if (error instanceof PreviewTimeout) return timedOut(res, error, true);
     throw error;
-  }
+  } finally { if (!working) end(); }
 }
 const REPLAY_STATUS = { INVALID_REQUEST: 400, NOT_FOUND: 404, PENDING: 409, UNSUPPORTED: 422, UNAVAILABLE: 503 } as const;
 
@@ -270,19 +376,32 @@ function sanitizeContext(raw: unknown): PreviewContext {
 }
 
 class BodyTooLarge extends Error {}
+class BodyTooSlow extends Error {}
 
-function readBody(req: IncomingMessage, res: ServerResponse): Promise<string> {
+/** The request's body, read as JSON; undefined once it has been answered for (too large, too slow, not JSON). */
+async function jsonBody(req: IncomingMessage, res: ServerResponse, withinMs: number): Promise<{ value: unknown } | undefined> {
+  try { return { value: JSON.parse(await readBody(req, res, withinMs)) }; } catch (error) {
+    // (What is left of such a body is not waited for: the connection ends with the answer.)
+    if (error instanceof BodyTooLarge || error instanceof BodyTooSlow) res.setHeader('connection', 'close');
+    if (error instanceof BodyTooSlow) return void json(res, 408, { error: { code: 'REQUEST_TIMEOUT', message: error.message } });
+    return void json(res, error instanceof BodyTooLarge ? 413 : 400, { error: { code: 'INVALID_JSON', message: error instanceof Error ? error.message : 'Invalid JSON' } });
+  }
+}
+
+function readBody(req: IncomingMessage, res: ServerResponse, withinMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    let size = 0, tooLarge = false;
+    let size = 0, over = false;
+    const timed = withinMs > 0 && Number.isFinite(withinMs);
+    const timer = timed ? setTimeout(() => { over = true; chunks.length = 0; reject(new BodyTooSlow(`The request's body didn't arrive within ${withinMs / 1000} seconds`)); }, withinMs) : undefined;
     req.on('data', (chunk: Buffer) => {
-      if (tooLarge) return; // discard the rest, so the client still receives the 413
+      if (over) return; // discard the rest, so the client still receives the 413
       note(res).requestBytes = size += chunk.length;
-      if (size > MAX_BODY) { tooLarge = true; chunks.length = 0; reject(new BodyTooLarge(`Body exceeds ${MAX_BODY} bytes`)); return; }
+      if (size > MAX_BODY) { over = true; clearTimeout(timer); chunks.length = 0; reject(new BodyTooLarge(`Body exceeds ${MAX_BODY} bytes`)); return; }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => { clearTimeout(timer); resolve(Buffer.concat(chunks).toString('utf8')); });
+    req.on('error', e => { clearTimeout(timer); reject(e); });
   });
 }
 
@@ -308,8 +427,8 @@ function json(res: ServerResponse, status: number, body: unknown) {
 }
 
 function text(res: ServerResponse, status: number, body: string, type: string) {
-  note(res).responseBytes = Buffer.byteLength(body);
-  res.writeHead(status, { 'content-type': type }).end(body);
+  const length = note(res).responseBytes = Buffer.byteLength(body);
+  res.writeHead(status, { 'content-type': type, 'content-length': length }).end(body);
 }
 
 /** Dependencies for live mode: Hyperliquid's public /info API and eth_simulateV1 against configured RPCs. */

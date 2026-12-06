@@ -4,6 +4,10 @@
 //                              or "mock" is mock data; anything else is refused (a mistyped "Live" served mock data,
 //                              which answers every request as if it had read a chain)
 //   PORT (8787), HOST (127.0.0.1), CORS_ORIGIN (*)
+//   ALLOWED_HOSTS              the names the server answers to, by a request's Host header (comma-separated, "*" for
+//                              any). Unset: localhost, 127.0.0.1 and [::1] when HOST is a loopback address, any otherwise
+//   SIGNING_PREVIEW_MAX_CONCURRENT (16)  previews and replays worked on at once; as many wait, 5 s at most (503 BUSY)
+//   SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS (15000)  how long a request has to arrive (408 REQUEST_TIMEOUT)
 //   SIGNING_PREVIEW_FORK_CACHE  live mode's HyperEVM simulator cache (~/.cache/signing-preview/fork-cache.json; "off" for none)
 //   SIGNING_PREVIEW_LOG=json    a line of JSON on stdout for each request answered: route, status, time taken and, for a
 //                               preview, its kind and how it went. Nothing of the request itself (src/request-log.ts)
@@ -11,7 +15,7 @@
 //   SIGNING_PREVIEW_METRICS=1   counts of the requests answered at GET /v1/metrics (Prometheus text format)
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createPreviewServer, liveSetup } from './server.ts';
+import { createPreviewServer, liveSetup, LOOPBACK_HOSTS } from './server.ts';
 import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
 import type { CheckedFetch } from './node-chain.ts';
@@ -55,13 +59,24 @@ const portAsked = process.env.PORT?.trim() || '8787';
 if (!/^\d{1,5}$/.test(portAsked) || Number(portAsked) > 65535) refuse(`PORT must be a port's number (it is ${JSON.stringify(portAsked.slice(0, 20))})`);
 const port = Number(portAsked);
 const host = process.env.HOST?.trim() || '127.0.0.1';
-const limit = (name: string) => { const v = process.env[name]; return v !== undefined && /^\d+$/.test(v) ? { [name === 'SIGNING_PREVIEW_TIMEOUT_MS' ? 'previewTimeoutMs' : 'replayTimeoutMs']: Number(v) } : {}; };
+const LIMITS = { SIGNING_PREVIEW_TIMEOUT_MS: 'previewTimeoutMs', SIGNING_PREVIEW_REPLAY_TIMEOUT_MS: 'replayTimeoutMs', SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS: 'receiveTimeoutMs', SIGNING_PREVIEW_MAX_CONCURRENT: 'maxConcurrent' } as const;
+const limit = (name: keyof typeof LIMITS) => { const v = process.env[name]?.trim(); return v !== undefined && /^\d{1,9}$/.test(v) ? { [LIMITS[name]]: Number(v) } : {}; };
+// The names the server answers to. On loopback (the default) only this machine reaches it, and what it has to be kept
+// from is a page in this machine's browser whose own name was made to resolve here: such a request has that page's
+// name in its Host header. Listening wider, it is reached by whatever name its deployment gave it, which only
+// ALLOWED_HOSTS can say.
+const hostsAsked = process.env.ALLOWED_HOSTS?.trim() ?? '';
+const hostNames = hostsAsked.split(',').map(h => h.trim().toLowerCase()).filter(Boolean);
+for (const h of hostNames) if (h !== '*' && !/^(?:[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*|\[[0-9a-f:.]+\])$/.test(h)) refuse(`ALLOWED_HOSTS must be host names or addresses with no port, separated by commas, or "*" (it has ${JSON.stringify(h.slice(0, 60))})`);
+const loopback = /^(?:localhost|127(?:\.\d{1,3}){3}|::1|\[::1\])$/i.test(host);
+const allowedHosts = hostNames.includes('*') ? undefined : hostNames.length ? hostNames : loopback ? LOOPBACK_HOSTS : undefined;
 const log = process.env.SIGNING_PREVIEW_LOG === 'json';
 const line = (stream: NodeJS.WriteStream, record: object) => void stream.write(`${JSON.stringify(record)}\n`);
 let server: ReturnType<typeof createPreviewServer>;
 try {
   server = createPreviewServer({
   deps, corsOrigin: process.env.CORS_ORIGIN?.trim() || '*', samples: () => buildSamples(), serveDemo: true, demoData: mode, ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS'),
+  ...limit('SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_MAX_CONCURRENT'), ...(allowedHosts && { allowedHosts }),
   // What its previews are made from, and how each chain's node stands: a health check that can't tell mock data from
   // a chain's says "ok" of a deployment that isn't one.
   health: () => ({ data: mode, ...(nodes && { nodes: nodes.states() }) }),
@@ -71,7 +86,7 @@ try {
   });
 } catch (e) { refuse(`CORS_ORIGIN: ${e instanceof Error ? e.message : String(e)}`); }
 server.on('error', e => refuse(`can't listen on ${host}:${port} (${(e as NodeJS.ErrnoException).code ?? e.message})`));
-server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), event: 'listening', data: mode, host, port })
+server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), event: 'listening', data: mode, host, port, ...(allowedHosts && { allowedHosts }) })
   : console.log(`signing-preview (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
 // Asked to stop (a deployment replacing it, Ctrl-C), it takes no new connections, lets the requests it has finish, and
 // ends; ten seconds on it ends whatever is left. (It had no handler: the process was killed with previews half

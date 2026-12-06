@@ -72,6 +72,8 @@ curl -s localhost:8787/v1/preview -H 'content-type: application/json' -d '{
 | `GET /v1/metrics` | Counts of the requests answered, in Prometheus's text format, when the server is started with them (`SIGNING_PREVIEW_METRICS=1`); `404` otherwise. See [Logs and counts](#logs-and-counts). |
 | `GET /v1/samples` | The demo's mock requests. |
 
+Before any of that, each of the two `POST` routes holds a request to what the server takes ([below](#what-the-server-holds-a-request-to)): `408 REQUEST_TIMEOUT` (its body didn't arrive within 15 seconds), `413` (over 320 kB), `415` (not `application/json`), `503 BUSY` with a `retry-after` header (the server is working on as many as it takes at once). Every route answers `403 FORBIDDEN_HOST` to a request made under a name the server isn't set to answer to. None of these is a preview: the request was not checked.
+
 Every answer has an `x-request-id` header, an ID the server makes for the request (a page can read it: it is exposed to CORS). It is what to quote to whoever runs the server, whose log has it and nothing of the request ([Logs and counts](#logs-and-counts)).
 
 **OpenAPI.** [`openapi.json`](openapi.json) describes the whole API in OpenAPI 3.1: every request and response schema, error codes, and two live HyperEVM examples (a HyperLend borrow and a Kinetiq stake). Load it into Swagger UI, Postman or Insomnia, or generate types or clients from it. For TypeScript types (`components['schemas']['Preview']`, `paths['/v1/preview']`):
@@ -88,7 +90,7 @@ The document is hand-written and tested against the code:
 - Every error response is checked too.
 - The `Preview` format is versioned by its `schema` field (`signing-preview/1`). New optional fields can appear within a version.
 
-CORS defaults to `*`, so pages, extensions (`chrome-extension://…`) and apps can all call it. Set `CORS_ORIGIN` to restrict it. The API never signs anything. Its outbound calls go to the services the server is set up with, never to a URL a caller supplies: each chain's RPC and Hyperliquid's API, and in live mode the lookups of contract and function names, which are sent the address or the selector looked up (Sourcify; OpenChain and 4byte; Etherscan when `ETHERSCAN_API_KEY` is set). `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` turns the lookups off.
+CORS defaults to `*`, so pages, extensions (`chrome-extension://…`) and apps can all call it. Set `CORS_ORIGIN` to restrict it: a body must say it is `application/json`, which a page can't send to another origin without the browser asking the server first, so the one origin allowed is the one whose pages' requests arrive. The API never signs anything. Its outbound calls go to the services the server is set up with, never to a URL a caller supplies: each chain's RPC and Hyperliquid's API, and in live mode the lookups of contract and function names, which are sent the address or the selector looked up (Sourcify; OpenChain and 4byte; Etherscan when `ETHERSCAN_API_KEY` is set). `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` turns the lookups off.
 
 **2. EIP-1193 interceptor (browser, no dependencies).** Wrap whichever provider you have: `window.ethereum`, an EIP-6963 provider, or a WalletConnect provider. Every signing request is previewed, and the request is only forwarded to the wallet if `confirm` resolves `true`. A rejection throws the standard EIP-1193 `4001` error, and other methods pass through.
 
@@ -762,6 +764,25 @@ What can still tell, known and not closed:
 - Checked live on Ethereum, Base and HyperEVM (2026-11-10): an empty account sending 5 of the native token fails ("insufficient funds") on the chain's state and succeeds with its balance set to 9, with the trace agreeing with the node's run.
 - Checked live on Ethereum (2026-11-15, `eth_simulateV1` through PublicNode), each asking an account for more ETH than it holds: a `SafeTx` from a Safe with 0.0027 ETH sending 1 fails (GS013) and with the Safe's balance set to 2 sends it; a `SafeOp` through Safe4337Module v0.3.0 from the same Safe has its calls fail and, with the balance set, runs whole and sends it; a v0.7 UserOperation of an EIP-7702 account (MetaMask's DeleGator, 4.7 ETH) sending 10 has its calls fail and runs whole with its balance set to 20. Each run with the balance set carries the caution; code also set for `0x…01` and the EntryPoint changes nothing, and the Safe's threshold set to 2 has a second owner's approval stand in.
 
+### What the server holds a request to
+
+Four things are decided before a request is previewed, each found open by a review of the server (2026-12-06):
+
+- **A time to arrive.** A request has 15 seconds to arrive, its body with it (`receiveTimeoutMs`, `SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS`). One whose body is still on its way then is answered `408 REQUEST_TIMEOUT` and its connection closed.
+  - There was no limit but Node's five minutes. A connection that sent its headers and part of a body was held for 300 seconds. A thousand of them, each 319 kB into a 320 kB body, were a thousand requests in flight and some 270 MB held for as long, and none was in the log until it closed; with the limit each is answered and closed at 15 seconds.
+  - The time is the whole body's, not the longest pause in it: a byte every 50 ms is cut off at the same moment. A request the server doesn't read (a `GET` with a body, a path that is no route) has Node's own limits, set from the same: the headers within the time, all of it within twice that.
+- **A turn.** 16 previews and replays are worked on at once (`maxConcurrent`, `SIGNING_PREVIEW_MAX_CONCURRENT`; 0 for no limit). As many again wait their turn, for five seconds at most; one whose turn doesn't come, or for which the line has no room, is answered `503 BUSY` with `retry-after: 1`.
+  - Everything is computed on one thread, so each request being worked on is time every other one waits, the health check among them. Measured with previews of a looping call in the local EVM, which gives the thread up every 20 ms: without the limit `GET /v1/health` took 1 ms with none in flight, 0.4 s behind 10, 0.8 s behind 20, and 17 s behind 40, which is a load balancer taking the instance out. With it, 0.6 s behind the same 40 (16 worked on, the rest waiting or refused), and 1 ms again once they had gone. A rate limit in front of the server bounds how often a caller asks, not how many requests are open at once.
+  - It is a limit on the work, not a share for each caller: sixteen requests that each take their whole time hold every turn, and the others are told `BUSY`. Who is asking is for whatever sits in front of the server to know and to limit; the server keeps no caller's address.
+  - A turn is taken once a request has been read and found well-formed, so one refused for what it is (`400`, `413`, `415`) never holds one. It ends when the work has stopped, which for a request given up on (its time up, its caller gone) can be after its answer. A caller that goes away while waiting leaves the line.
+  - `BUSY` says nothing of the request, as `504 TIMEOUT` doesn't: it was not checked. `remotePreview` (the interceptor's) asks once more after the time `retry-after` names, where that is five seconds or less, and shows the request as not checked, at danger, if that answer is `503` too.
+- **A name the server answers to.** With `allowedHosts` (`ALLOWED_HOSTS`), a request whose `Host` header names another host is answered `403 FORBIDDEN_HOST`, on every route. The command sets it to `localhost`, `127.0.0.1` and `[::1]` when it listens on a loopback address, which is its default.
+  - A server only its own machine can reach is still reached by every page that machine's browser opens. CORS decides which pages may read its answers, by their origin; a page whose own name is made to resolve to 127.0.0.1 after it loads (DNS rebinding) is of the server's origin as far as the browser can tell, and could read the previews, `/v1/metrics` and `/v1/samples`. Its requests carry its own name in `Host`, which is the one thing that still tells them apart.
+  - Listening on anything wider (`HOST=0.0.0.0`, a container), the command answers to any name unless told: only the deployment knows what it is called there. Behind a reverse proxy on the same machine that sends the public name on (`proxy_set_header Host $host`), set `ALLOWED_HOSTS` to that name: otherwise each request is a `403` whose message says which setting to change.
+- **A body that says it is JSON.** `Content-Type` must be `application/json`, with parameters or without (`415` otherwise). It was any type with those words in it, and `text/plain;charset=application/json` is one a page of any origin may send without the browser asking the server first: with `CORS_ORIGIN` set to one origin, a page of another couldn't read the answer and could still have the work done.
+
+Every answer says `x-content-type-options: nosniff`, and its length.
+
 ### What one request can make the previewer do
 
 A preview is computed on one thread, the server's only one, so work a request causes is work every other request waits behind. A request is at most 320 kB (`413` beyond), and what it can make of that is bounded where it was found not to be. (The largest transaction a node takes is 128 kB, four 32 kB slots of its pool, and 131,072 bytes is the most initcode a creation may have under Amsterdam's rules ([above](#what-the-local-evm-runs-and-what-it-doesnt), measured on Sepolia): 262 kB as a request's hex. The limit was 256 kB, which such a transaction was a few hundred bytes over; one with 131,072 bytes of calldata is now previewed in 35 ms, a creation of that size beside 50 kB of context in 5.)
@@ -862,6 +883,8 @@ A refusal is one line on stderr and exit status 78. Asked to stop (`SIGTERM`, `S
 | `ETHERSCAN_API_KEY` | Adds Etherscan (API v2: Ethereum, Arbitrum and HyperEVM with one key) after Sourcify. |
 | `SEPOLIA_RPC_URL` | Ethereum Sepolia, the testnet that runs each Ethereum fork before mainnet does (Glamsterdam since 2026-10-06): simulated like the other chains. |
 | `PORT`, `HOST`, `CORS_ORIGIN` | Where the command listens (8787, 127.0.0.1) and the one origin its answers allow (`*`). |
+| `ALLOWED_HOSTS` | The names the server answers to, by a request's `Host` header: host names or addresses with no port, separated by commas, or `*` for any. Unset, it is `localhost`, `127.0.0.1` and `[::1]` while `HOST` is a loopback address, and any otherwise. Behind a reverse proxy on the same machine that passes the public name on, set it to that name. See [What the server holds a request to](#what-the-server-holds-a-request-to). |
+| `SIGNING_PREVIEW_MAX_CONCURRENT`, `SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS` | How many previews and replays are worked on at once (16; 0 for no limit), and how long a request has to arrive (15000; 0 for Node's own five minutes). |
 | `SIGNING_PREVIEW_OFFLINE_LOOKUPS=1` | Don't call Sourcify, Etherscan, OpenChain or 4byte. The built-in signature list still works. |
 | `SIGNING_PREVIEW_PRICES=off` | No dollar values (otherwise Chainlink's feeds through the configured RPCs, and Hyperliquid's mid prices on HyperEVM). |
 | `SIGNING_PREVIEW_TIMEOUT_MS`, `SIGNING_PREVIEW_REPLAY_TIMEOUT_MS` | How long a preview may take before it answers with what it has (30000), and how long a replay or a preview on a past block may (120000). See [What one request can make the previewer do](#what-one-request-can-make-the-previewer-do). |
@@ -905,6 +928,7 @@ The server had neither: a `500`, a timeout or a chain whose node had stopped ans
 | `signing_preview_requests_total` | `route`, `status`, `code` | Requests answered. `status="504"` is a preview or replay that ran out of time, `status="500"` the server's own fault, `status="0"` a caller that went away. |
 | `signing_preview_request_duration_seconds` | `route` (`preview`, `replay`), `le` | A histogram of how long previews and replays took, from 5 ms to two minutes. |
 | `signing_preview_requests_in_flight`, `signing_preview_requests_aborted_total` | | Requests being answered now; requests whose caller went away first. |
+| `signing_preview_requests_working`, `signing_preview_requests_waiting` | | Previews and replays being worked on now, and those waiting their turn ([the limit](#what-the-server-holds-a-request-to)). Requests refused for it are `signing_preview_requests_total{status="503",code="BUSY"}`. |
 | `signing_preview_request_bytes_total`, `signing_preview_response_bytes_total` | | Bytes of bodies read and written. |
 | `signing_preview_previews_total` | `kind`, `chain` | Previews made. |
 | `signing_preview_preview_attention_total`, `…_decoding_total`, `…_simulation_total` | `attention`; `status`; `status` | The same previews by attention level, by how much was decoded, and by how the simulation went (`none`: there was none). `status="unavailable"` rising is a chain's node failing or slow. |
@@ -922,7 +946,7 @@ What was checked (2026-12-05, `test/request-log.test.ts`):
 
 What this doesn't do:
 - No counts of the chains' nodes or the lookup services themselves: a failing node shows as `unavailable` simulations and longer previews, not as its own error rate.
-- The server has no access control and no rate limit of its own. It is made to sit behind what has them.
+- The server has no access control and no rate limit of its own. It is made to sit behind what has them. What it has is a limit on how much it works on at once, which a rate limit in front of it doesn't give ([What the server holds a request to](#what-the-server-holds-a-request-to)).
 - The counts are of this process, since it started: several processes are several sets of counts, for whatever scrapes them to add.
 
 ## What an answer says of the services behind it
