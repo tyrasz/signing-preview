@@ -59,6 +59,8 @@ test('ABI-encoded calls and binary data are never read as text', async () => {
   assert.equal(calldataText('0xdeadbeef00'), null);
   assert.equal(calldataText('0xc3'), null); // too short, and not valid UTF-8
   assert.equal(calldataText(stringToHex('héllo ✓')), 'héllo ✓');
-  const blob = await send(BOB, '0x6aeaaa83ffee00112233');
+  const blob = await send(CONTRACT, '0x6aeaaa83ffee00112233');
   assert.equal(blob.decoding.decoder, 'unknown');
+  // (Sent to an account with no code, such data runs nothing, and is said to: text alone is read there.)
+  assert.equal((await send(BOB, '0x6aeaaa83ffee00112233')).decoding.decoder, 'call_to_no_code');
 });

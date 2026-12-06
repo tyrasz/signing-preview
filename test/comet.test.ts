@@ -8,9 +8,9 @@ import { codes, NOW } from './helpers.ts';
 
 const CUSDC = '0xc3d688b66703497daa19211eedff47f25384cdc3';
 const word = (v: bigint) => v.toString(16).padStart(64, '0');
-/** A Comet market (baseToken() answers); next nonce 1; `code` for the manager. */
+/** A Comet market (baseToken() answers); next nonce 1; `code` for the manager (BOB), every other address a contract. */
 const deps = (code: string, comet = true): Dependencies => ({ rpc: { has: () => true, call: async (_c: number, method: string, params: unknown[]) => {
-  if (method === 'eth_getCode') return code;
+  if (method === 'eth_getCode') return String(params[0]).toLowerCase() === BOB ? code : '0x6080';
   const { data } = params[0] as { data: string };
   if (data.startsWith('0xc55dae63')) return comet ? `0x${word(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48n)}` : '0x';
   if (data.startsWith('0x2e04b8e7')) return `0x${word(1n)}`;
@@ -70,7 +70,7 @@ test("Fifth review: a token that answers baseToken() but not CometExt's isAllowe
   const { encodeFunctionData, parseAbi } = await import('viem');
   const TOKEN = '0x5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a';
   const d: Dependencies = { rpc: { has: () => true, call: async (_c: number, method: string, params: unknown[]) => {
-    if (method === 'eth_getCode') return '0x';
+    if (method === 'eth_getCode') return String(params[0]).toLowerCase() === TOKEN ? '0x6080' : '0x';
     const { data } = params[0] as { data: string };
     return data.startsWith('0xc55dae63') ? `0x${word(0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48n)}` : '0x';
   } } };

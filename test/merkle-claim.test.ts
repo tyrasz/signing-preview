@@ -23,6 +23,7 @@ const revert = () => { throw Object.assign(new Error('eth_call: execution revert
 const chain = (answers: Record<string, string>) => {
   const blocks: unknown[] = [];
   const d: Dependencies = { tokens: new StaticTokenRegistry(), rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
+    if (m === 'eth_getCode') return '0x6080';
     if (m !== 'eth_call') return '0x';
     blocks.push(p[1]);
     const answer = answers[(p[0] as { data: string }).data.slice(0, 10)];

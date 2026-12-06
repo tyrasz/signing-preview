@@ -39,12 +39,12 @@ export async function netChanges(transfers: SimulatedTransfer[], account: Accoun
 }
 
 /** Whether the chain has no code at this address now (unknown counts as having some). */
-async function codeless(deps: Dependencies, chainId: number, address: string): Promise<boolean> {
+export async function codeless(deps: Dependencies, chainId: number, address: string): Promise<boolean> {
   if (!deps.rpc?.has(chainId)) return false;
   try { return String(await deps.rpc.call(chainId, 'eth_getCode', [address, 'latest'])) === '0x'; } catch { return false; }
 }
 
-const shortId = (id: bigint) => { const s = id.toString(); return s.length > 12 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s; };
+export const shortId = (id: bigint) => { const s = id.toString(); return s.length > 12 ? `${s.slice(0, 6)}…${s.slice(-4)}` : s; };
 
 export async function collectionLabel(deps: Dependencies, chainId: number, address: string): Promise<{ label: string; named: boolean }> {
   try {

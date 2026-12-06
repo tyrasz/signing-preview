@@ -13,9 +13,9 @@ const ROUTER = '0xd37bbe5744d730a1d98d8dc97c42f0ca46ad7146', VAULT = '0xfc303520
 const ABI = parseAbi(['function depositWithExpiry(address vault, address asset, uint256 amount, string memo, uint256 expiration) payable']);
 const ZERO = '0x0000000000000000000000000000000000000000';
 const t = BigInt(NOW / 1000);
-/** The vault's code and how many transactions it has sent. */
-const deps = (code = '0x', sent = 5_000n): Dependencies => ({ tokens: new StaticTokenRegistry(), rpc: { has: () => true, call: async (_c: number, method: string) => {
-  if (method === 'eth_getCode') return code;
+/** The vault's code and how many transactions it has sent (the routers called are contracts). */
+const deps = (code = '0x', sent = 5_000n): Dependencies => ({ tokens: new StaticTokenRegistry(), rpc: { has: () => true, call: async (_c: number, method: string, params: unknown[]) => {
+  if (method === 'eth_getCode') return [ROUTER, '0x1234567890123456789012345678901234567890'].includes(String(params[0]).toLowerCase()) ? '0x6080' : code;
   if (method === 'eth_getTransactionCount') return `0x${sent.toString(16)}`;
   throw new Error('unused');
 } } });

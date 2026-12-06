@@ -1,12 +1,12 @@
 import { attentionOf, formatUnits, MAX_UINT256, PreviewBuilder, sameAddress, shortAddress } from '../format.ts';
-import { CHAINS, chainName, HYPERLIQUID } from '../chains.ts';
+import { CHAINS, chainName, HYPERLIQUID, nodeRuns } from '../chains.ts';
 import { withheld } from '../upstream.ts';
 import type { ApprovalChange, AssetChange, Dependencies, Preview, PreviewContext, PreviewTrace, ReplayInfo, SimulationRequest, SimulationResult, SimulationSummary } from '../types.ts';
 import { blockText, namedBlock, pinLatest, type BlockAt, type Pinned } from '../block.ts';
 import { batchRefusal, OVER_THE_CAP_LOCALLY, withoutRefused } from '../simulation.ts';
 import { compareWithReceipt, noTrace, sameRun, tracePreviews, type TraceEnv } from './trace.ts';
-import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, noNodeFor, noNodeNote, pricedNote, roomFor, uncovered } from './effects.ts';
-import { type Adapter, type AuthorizationRequest, type Decoded, type Tx } from './common.ts';
+import { approvalChanges, approvalWarnings, codeless, effectOf, netChanges, nftChanges, noNodeFor, noNodeNote, pricedNote, roomFor, uncovered } from './effects.ts';
+import { nativeAmount, type Adapter, type AuthorizationRequest, type Decoded, type Tx } from './common.ts';
 import { delegatedAbis, delegationEffects, ownDelegateAfter, SUPPORTS_7702 } from './eip7702.ts';
 import { expectedGasPrice, transactionChecks } from './tx-checks.ts';
 import { erc20Adapter, nativeAdapter, unknownCallAdapter } from './erc20.ts';
@@ -173,6 +173,26 @@ export function normalizeTransaction(raw: unknown, context: PreviewContext, fall
  */
 export type PresetSimulation = { result: SimulationResult | null } | { error: string } | { skipped: string };
 
+/** A token's own calls, and an NFT collection's: none of them takes the chain's coin. */
+const TOKEN_CALLS = new Set(['erc20_transfer', 'erc20_transfer_from', 'erc20_approve', 'set_approval_for_all', 'weth_withdraw', 'permit2_approve', 'erc721_approve', 'erc721_transfer']);
+/** Decoders that say themselves what data sent where there is no code does (text; the sender's own account), or have none to send. */
+const READS_NO_CODE = new Set(['calldata_text', 'smart_account', 'account_call', 'native_transfer', 'contract_creation']);
+
+/**
+ * Whether the transaction's data goes to an address with no contract, where it runs nothing: the transaction
+ * succeeds, the coin it carries goes to that address, and nothing of what the data spells happens. Asked of the
+ * chain as it is now, so not for a past block; not of an address the chain's node runs itself (a precompile, Base's
+ * own contracts), nor of one this run gives code (the transaction's own EIP-7702 authorizations, the caller's
+ * state overrides). False where the chain can't be asked.
+ */
+async function noContractAt(tx: Tx, d: Decoded, deps: Dependencies, context: PreviewContext, delegated: Record<string, string> | undefined): Promise<boolean> {
+  const to = tx.to;
+  if (!to || tx.data === '0x' || READS_NO_CODE.has(d.decoder) || sameAddress(to, tx.from)) return false;
+  if (context.replay || context.block !== undefined || BigInt(to) <= 0xffffn || nodeRuns(tx.chainId, to)) return false;
+  if ([...Object.keys(delegated ?? {}), ...Object.keys(context.stateOverrides ?? {})].some(a => sameAddress(a, to))) return false;
+  return codeless(deps, tx.chainId, to);
+}
+
 /** Runs the decoders; the generic unknown-call decoder always answers, so this always resolves. */
 export async function decodeTransaction(tx: Tx, deps: Dependencies, context: PreviewContext): Promise<Decoded> {
   // A call to your own account in the transaction that delegates it runs the new delegate's code: decode against that.
@@ -192,10 +212,12 @@ export async function decodeTransaction(tx: Tx, deps: Dependencies, context: Pre
 export async function previewTransaction(tx: Tx, deps: Dependencies, context: PreviewContext, method: string, preset?: PresetSimulation, decoded?: Decoded): Promise<Preview> {
   const d = decoded ?? await decodeTransaction(tx, deps, context);
   const b = d.b;
+  // What the decoder said of the call, before anything is added to it (taken back where the call runs nothing, below).
+  const read = { details: [...b.details], warnings: [...b.warnings], notes: [...b.notes] };
   // Who the app or wallet says brought it (ERC-8021): a suffix the contract ignores.
   const attribution = tx.to ? callAttribution(tx.data) : undefined;
   if (attribution) b.detail('Attribution (ERC-8021)', attribution.parts.join('; '));
-  if (!CHAINS[tx.chainId]) b.warn('caution', 'unsupported_chain', `Chain ${tx.chainId} is not one of the supported networks (Ethereum, Arbitrum One, HyperEVM). Token names and routes were not checked for it.`);
+  if (!CHAINS[tx.chainId]) b.warn('caution', 'unsupported_chain', `Chain ${tx.chainId} is not one of the supported networks (${Object.values(CHAINS).map(c => c.name).join(', ')}). Token names and routes were not checked for it.`);
   if (context.account && !sameAddress(context.account, tx.from)) b.warn('danger', 'sender_mismatch', `The transaction's sender (${tx.from}) is not the connected account (${context.account}).`);
   if (context.chainId && context.chainId !== tx.chainId) b.warn('caution', 'chain_mismatch', `The transaction targets ${chainName(tx.chainId)}, but the wallet is on ${chainName(context.chainId)}.`);
   if (tx.value > 0n && tx.data !== '0x' && !['weth_deposit', 'kinetiq_stake', 'thorchain_deposit'].includes(d.decoder)) {
@@ -205,7 +227,30 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
 
   // EIP-7702: the authorization list can hand the account to a contract, whatever the call itself does.
   let { title, summary } = d;
+  let { decoder, status } = d;
   const delegation = await delegationEffects(tx, deps, b);
+  // Data sent to an address with no contract (noContractAt). transfer(…) sent to a plain address with 1 ETH read
+  // as "Send 1,000,000 base units of token …", the ETH a detail; so does a contract's address on a chain it isn't
+  // deployed on. Said as what it is: a send of the coin, or nothing. A batch's call, or a transaction with others
+  // pending before it, is only warned of: one before it can create the contract.
+  const coin = nativeAmount(tx.chainId, tx.value);
+  const coinOut = (): AssetChange => ({ direction: 'out', account: tx.from, amount: coin.slice(0, coin.indexOf(' ')), symbol: coin.slice(coin.indexOf(' ') + 1), raw: tx.value.toString(), asset: 'native', basis: 'requested' });
+  const bare = await noContractAt(tx, d, deps, context, delegation?.codeOverrides);
+  const before = method === 'wallet_sendCalls' ? 'an earlier call of the batch' : context.pendingTransactions?.length ? 'a transaction pending before this one' : undefined;
+  if (bare && before) {
+    b.warn('caution', 'call_to_no_code', `${tx.to} has no contract on ${chainName(tx.chainId)} now. Unless ${before} creates one there, this call's data runs nothing${tx.value > 0n ? `, and the ${coin} it carries goes to that address as a plain transfer` : ''}.`);
+  } else if (bare) {
+    const short = shortAddress(tx.to!);
+    b.warn(tx.value > 0n ? 'danger' : 'caution', 'call_to_no_code', `${tx.to} has no contract on ${chainName(tx.chainId)}: the data this transaction carries runs nothing there, whatever it spells${tx.value > 0n ? `, and the ${coin} sent with it goes to that address as a plain transfer` : '. Nothing moves, and the network fee is still paid'}.`);
+    // What the decoder said is of a contract that isn't there: its details, warnings and notes (a token's name
+    // unverified, an unlimited allowance, a call nothing reads) are taken back, and what it read is one detail.
+    for (const [all, those] of [[b.details, read.details], [b.warnings, read.warnings], [b.notes, read.notes]] as [unknown[], unknown[]][]) for (const x of those) { const i = all.indexOf(x); if (i !== -1) all.splice(i, 1); }
+    b.detail('Address', tx.to!).detail('Data', `${(tx.data.length - 2) / 2} bytes, which run nothing`).detail('The data reads as', title);
+    title = tx.value > 0n ? `Send ${coin} to ${short}` : `Call ${short}, where there is no contract`;
+    summary = tx.value > 0n ? `Sends ${coin} to ${short}, an address with no contract: the data sent with it runs nothing.` : `Sends data to ${short}, an address with no contract: nothing runs, and only the network fee is spent.`;
+    decoder = 'call_to_no_code';
+    status = 'full';
+  }
   if (delegation) {
     const own = delegation.ownDelegate, nothingElse = tx.value === 0n && tx.data === '0x';
     if (own && nothingElse) {
@@ -220,7 +265,13 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     }
   }
 
-  let assetChanges = d.assetChanges;
+  let assetChanges = bare && !before ? (tx.value > 0n ? [coinOut()] : []) : d.assetChanges;
+  // The chain's coin sent with a token's own call: it read as "Send 1 USDC", the coin a detail. No standard token
+  // takes it (the transaction fails), and a contract that does keeps it.
+  if (tx.value > 0n && TOKEN_CALLS.has(d.decoder) && !(bare && !before)) {
+    b.warn('caution', 'value_with_token_call', `This call also sends ${coin} to the contract it calls (${shortAddress(tx.to!)}). A token's own call takes none: a standard token refuses the transaction for it, and a contract that accepts it keeps the ${coin}.`);
+    assetChanges = [...assetChanges, coinOut()];
+  }
   let approvals: ApprovalChange[] = [];
   let simulation: SimulationSummary | undefined;
   let outcome = preset;
@@ -538,7 +589,7 @@ export async function previewTransaction(tx: Tx, deps: Dependencies, context: Pr
     schema: 'signing-preview/1', method, kind: 'transaction',
     network: { kind: 'evm', chainId: tx.chainId, name: chainName(tx.chainId) },
     title, summary, details: b.details, assetChanges, ...(approvals.length ? { approvals } : {}), warnings: b.warnings, attention: attentionOf(b.warnings),
-    decoding: { status: d.status, decoder: d.decoder, notes: b.notes },
+    decoding: { status, decoder, notes: b.notes },
     ...(simulation && { simulation }),
     ...((trace ?? b.trace) && { trace: trace ?? b.trace }),
     ...(replayed && { replay: replayed }),

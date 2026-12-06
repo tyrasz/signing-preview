@@ -176,6 +176,13 @@ export const CCTP = {
 
 export const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3';
 
+/**
+ * Whether a chain's node runs what is at this address itself, whatever code the chain has there (it can have none):
+ * Base's B20 factory, its tokens and its two registries (see nativeStandIn, src/fork-simulator.ts). A call there
+ * runs something though eth_getCode says nothing.
+ */
+export const nodeRuns = (chainId: number, address: string): boolean => chainId === 8453 && /^0x(?:b20f0{36}|b20{19}[01][0-9a-f]{18}|84530{35}[12])$/i.test(address);
+
 const BUILTIN_TOKENS: Record<number, TokenInfo[]> = {
   11155111: [{ address: '0x1c7d4b196cb0c7b01d743fbc6116a902379c7238', symbol: 'USDC', decimals: 6, name: 'USD Coin (testnet)' }],
   421614: [{ address: '0x75faf114eafb1bdbe2f0316df893fd58ce46aa4d', symbol: 'USDC', decimals: 6, name: 'USD Coin (testnet)' }],

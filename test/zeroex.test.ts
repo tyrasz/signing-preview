@@ -19,7 +19,7 @@ const NAMED: Record<string, string> = { '0x6352211e-2': SETTLER, '0xe2603dc2-2':
 const registry: Dependencies = { tokens: new StaticTokenRegistry(), rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
   const q = p[0] as { to?: string; data?: string };
   if (m === 'eth_call' && q.to === DEPLOYER) { const a = NAMED[`${q.data!.slice(0, 10)}-${Number(BigInt(`0x${q.data!.slice(10)}`))}`]; return a ? `0x${'00'.repeat(12)}${a.slice(2)}` : '0x'; }
-  return '0x';
+  return m === 'eth_getCode' ? '0x6080' : '0x';
 } } };
 const offline: Dependencies = { tokens: new StaticTokenRegistry() };
 const send = (t: { from: string; to: string; input: Hex; value?: Hex }, d = registry) => previewRequest({ method: 'eth_sendTransaction', params: [{ from: t.from, to: t.to, data: t.input, value: t.value ?? '0x0', chainId: '0x1' }] }, { now: NOW }, d);

@@ -13,7 +13,7 @@ const WITHDRAWALS = '0x00000961ef480eb55e80d19ad83579a64c007002', CONSOLIDATIONS
 const MINED_WITHDRAWAL = { from: '0x141f2b019635826ed3cef33054d3dfd448f84473', data: '0x996987c7265030ab988958616f36038594a0ea3f6fb6f371a47437dd12f4916c5f27599044013f25692c286fa10493c600000000005dee09' as Hex };
 const KEY = '0xa894a59b8751c4192de79619c63302a709a435182672ba4584ccb7bf95a8dd399488fe800cb54b3d520a5b2e97ce5100', OTHER = `0x${'b5'.repeat(48)}`;
 const MINED_SWITCH = { from: '0x3f970e328f8eb9326ba012e7156c068555cab7fe', data: `${KEY}${KEY.slice(2)}` as Hex };
-const chain = (fee: bigint): Dependencies => ({ rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => (m === 'eth_call' && (p[0] as { data: string }).data === '0x' ? toHex(fee, { size: 32 }) : '0x') } });
+const chain = (fee: bigint): Dependencies => ({ rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => (m === 'eth_call' && (p[0] as { data: string }).data === '0x' ? toHex(fee, { size: 32 }) : m === 'eth_getCode' ? '0x6080' : '0x') } });
 const send = (to: string, from: string, data: Hex, value: bigint, d: Dependencies = {}, chainId = '0x1') => previewRequest({ method: 'eth_sendTransaction', params: [{ from, to, data, value: toHex(value), chainId }] }, { now: NOW }, d);
 
 test('A validator withdrawal request: the validator, the amount, and that only its withdrawal address counts', async () => {

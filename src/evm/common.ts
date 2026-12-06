@@ -2,6 +2,7 @@ import { formatUnits, PreviewBuilder } from '../format.ts';
 import type { AssetChange, Dependencies, PreviewContext, TokenInfo } from '../types.ts';
 import { impersonatedNative, impersonatedToken } from '../tokens.ts';
 import { CHAINS } from '../chains.ts';
+import { isRpcError } from '../rpc.ts';
 
 export interface Tx {
   chainId: number;
@@ -83,6 +84,17 @@ export type Adapter = (tx: Tx, env: AdapterEnv) => Promise<Decoded | null>;
  * replayed claim had already claimed was all of it: the claim itself.
  */
 export const readsAt = (env: AdapterEnv): string => env.context.replay?.at.block ?? 'latest';
+
+/**
+ * Whether the contract says it is an NFT collection (ERC-721, asked by ERC-165). approve and transferFrom are spelled
+ * there as a token's are, and their number is one NFT's ID, not an amount. Undefined where it can't be asked.
+ */
+export async function saysErc721(env: AdapterEnv, chainId: number, address: string): Promise<boolean | undefined> {
+  const rpc = env.deps.rpc;
+  if (!rpc?.has(chainId)) return undefined;
+  try { return /^0x0{63}1$/.test(String(await rpc.call(chainId, 'eth_call', [{ to: address, data: `0x01ffc9a780ac58cd${'0'.repeat(56)}` }, readsAt(env)]))); }
+  catch (e) { return isRpcError(e) ? false : undefined; }
+}
 
 export function decoded(partial: Omit<Decoded, 'b' | 'assetChanges'> & { b?: PreviewBuilder; assetChanges?: AssetChange[] }): Decoded {
   return { b: partial.b ?? new PreviewBuilder(), assetChanges: partial.assetChanges ?? [], ...partial } as Decoded;

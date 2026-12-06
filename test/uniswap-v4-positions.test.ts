@@ -26,7 +26,7 @@ const offline: Dependencies = { tokens: new StaticTokenRegistry() };
 const withPool = (k: { currency0: string; currency1: string; fee: number; tickSpacing: number; hooks: string }): Dependencies => ({ tokens: new StaticTokenRegistry(), rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
   const q = p[0] as { to?: string; data?: string };
   if (m === 'eth_call' && q.to === MANAGER && q.data?.startsWith('0x7ba03aad')) return encodeAbiParameters(parseAbiParameters(`${KEY} k, uint256 info`), [k as never, 1n]);
-  return '0x';
+  return m === 'eth_getCode' ? '0x6080' : '0x';
 } } });
 const send = (t: { from: string; to?: string; input: Hex; value?: Hex | bigint }, d = offline, now = WHEN, chainId = '0x1') =>
   previewRequest({ method: 'eth_sendTransaction', params: [{ from: t.from, to: t.to ?? MANAGER, data: t.input, value: typeof t.value === 'bigint' ? `0x${t.value.toString(16)}` : t.value ?? '0x0', chainId }] }, { now }, d);

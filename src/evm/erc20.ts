@@ -1,7 +1,8 @@
 import { decodeFunctionData, parseAbi } from 'viem';
 import { formatUnits, isUnlimited, PreviewBuilder, sameAddress, shortAddress, formatTimestamp } from '../format.ts';
 import { PERMIT2 } from '../chains.ts';
-import { decoded, nativeAmount, selectorOf, tokenAmount, tokenInfo, tokenSourceWarnings, type Adapter } from './common.ts';
+import { decoded, nativeAmount, saysErc721, selectorOf, tokenAmount, tokenInfo, tokenSourceWarnings, type Adapter, type AdapterEnv, type Decoded, type Tx } from './common.ts';
+import { collectionLabel, shortId } from './effects.ts';
 
 const TOKEN_ABI = parseAbi([
   'function transfer(address to, uint256 amount)',
@@ -16,6 +17,13 @@ const PERMIT2_ABI = parseAbi([
 ]);
 
 const WETH_ABI = parseAbi(['function deposit()', 'function withdraw(uint256 amount)']);
+
+/** An NFT collection's own transfers (ERC-721): no token has these. */
+const NFT_ABI = parseAbi([
+  'function safeTransferFrom(address from, address to, uint256 tokenId)',
+  'function safeTransferFrom(address from, address to, uint256 tokenId, bytes data)',
+]);
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 function tryDecode<T extends readonly unknown[]>(abi: T, data: `0x${string}`) {
   try {
@@ -63,14 +71,23 @@ export const erc20Adapter: Adapter = async (tx, env) => {
     return decoded({ title: `Permit2: allow ${shortAddress(spender)} to spend ${info?.symbol ?? 'a token'}`, summary: 'Sets a Permit2 allowance for another address.', decoder: 'permit2_approve', status: info ? 'full' : 'partial', b });
   }
   const call = tryDecode(TOKEN_ABI, tx.data) ?? tryDecode(WETH_ABI, tx.data);
-  if (!call) return null;
+  if (!call) {
+    const nft = tryDecode(NFT_ABI, tx.data);
+    return nft ? erc721Call(tx, env, 'transferFrom', nft.args) : null;
+  }
   const info = await tokenInfo(env, tx.chainId, tx.to);
   const token = tx.to;
+  // approve and transferFrom are an NFT collection's too (ERC-721), spelled the same: there the number is one NFT's
+  // ID, and "42 base units of token …" said of a Bored Ape was wrong. A contract with no token's name and decimals
+  // is asked which it is (an ID no collection has, the whole of a uint256, is left an unlimited allowance).
+  const shared = !info && (call.functionName === 'approve' || call.functionName === 'transferFrom') && !isUnlimited(call.args.at(-1) as bigint);
+  const nft = shared ? await saysErc721(env, tx.chainId, token) : false;
+  if (nft) return erc721Call(tx, env, call.functionName as 'approve' | 'transferFrom', call.args);
   const symbol = info?.symbol ?? `token ${shortAddress(token)}`;
   const b = new PreviewBuilder().detail('Token contract', info ? `${info.symbol} (${token})` : token, token);
   tokenSourceWarnings(b, tx.chainId, info);
   if (!info) {
-    b.warn('caution', 'unknown_token', 'This token is not in the known-token list, so its name and decimals are unverified. Amounts are shown in base units.');
+    b.warn('caution', 'unknown_token', `This token is not in the known-token list, so its name and decimals are unverified. Amounts are shown in base units.${shared && nft === undefined ? ' If the contract is an NFT collection, the number is the ID of one NFT, not an amount.' : ''}`);
     b.note('The ERC-20 function shape was decoded, but the contract was not verified to be a standard token.');
   }
   const status = info ? 'full' : 'partial';
@@ -122,6 +139,37 @@ export const erc20Adapter: Adapter = async (tx, env) => {
   }
   return null;
 };
+
+/**
+ * An NFT collection's approve, transferFrom or safeTransferFrom (ERC-721): one NFT, by its ID. The collection's name
+ * is the contract's own word for itself, as a simulated NFT change's is.
+ */
+async function erc721Call(tx: Tx, env: AdapterEnv, fn: 'approve' | 'transferFrom', args: readonly unknown[]): Promise<Decoded> {
+  const collection = tx.to!;
+  const { label } = await collectionLabel(env.deps, tx.chainId, collection);
+  const b = new PreviewBuilder().detail('Collection', label.startsWith('NFT 0x') ? collection : `${label} (${collection})`, collection);
+  if (fn === 'approve') {
+    const [spender, id] = args as [string, bigint];
+    const nft = `${label} #${shortId(id)}`;
+    b.detail('NFT', nft, id.toString()).detail('Approved address', spender);
+    if (sameAddress(spender, ZERO_ADDRESS)) {
+      return decoded({ title: `Clear the approval of ${nft}`, summary: `Removes the approval given for ${nft}: only its owner, and the collection's operators, can move it after.`, decoder: 'erc721_approve', status: 'full', b });
+    }
+    b.warn('caution', 'nft_approval', `${shortAddress(spender)} will be able to take ${nft} whenever it chooses, until the approval is cleared or the NFT moves. Only approve a marketplace or a contract you trust.`);
+    return decoded({ title: `Allow ${shortAddress(spender)} to transfer ${nft}`, summary: `Gives ${shortAddress(spender)} the right to move ${nft}, one NFT of the collection at ${shortAddress(collection)}, out of the account that holds it. The NFT doesn't move yet.`, decoder: 'erc721_approve', status: 'full', b });
+  }
+  const [from, to, id] = args as [string, string, bigint];
+  const nft = `${label} #${shortId(id)}`, own = sameAddress(from, tx.from);
+  b.detail('NFT', nft, id.toString()).detail('From', from).detail('Recipient', to);
+  if (!own) b.warn('info', 'transfer_from_other', `Moves an NFT out of ${shortAddress(from)}, which you can do as its approved address or the collection's operator.`);
+  if (sameAddress(to, collection)) b.warn('danger', 'transfer_to_token_contract', "The recipient is the collection's own contract. An NFT sent there is usually lost.");
+  return decoded({
+    title: own ? `Send ${nft} to ${shortAddress(to)}` : `Transfer ${nft} from ${shortAddress(from)} to ${shortAddress(to)}`,
+    summary: `Moves ${nft}, one NFT of the collection at ${shortAddress(collection)}, from ${own ? 'your account' : shortAddress(from)} to ${shortAddress(to)}.`,
+    decoder: 'erc721_transfer', status: 'full', b,
+    assetChanges: own ? [{ direction: 'out', account: tx.from, amount: '1', symbol: nft, raw: '1', asset: collection, standard: 'erc721', tokenId: id.toString(), basis: 'requested' }] : [],
+  });
+}
 
 /** Last resort: the call cannot be interpreted. */
 export const unknownCallAdapter: Adapter = async (tx) => {
