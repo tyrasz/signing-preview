@@ -446,6 +446,11 @@ export interface ForkSimulatorOptions {
    * difference; slows simulation).
    */
   trace?: boolean;
+  /**
+   * Run one call to a precompile however long it takes (heavyPrecompile's bound lifted): for a check of the chain's
+   * rules (scripts/rules-check.ts), where nothing else waits on the process. Not for a server.
+   */
+  longPrecompileCalls?: boolean;
   /** Called after each speculative round with what it still needed (for tuning). */
   onRound?: (round: number, misses: { accounts: string[]; storage: string[]; calls: string[] }, grew: boolean) => void;
 }
@@ -496,6 +501,8 @@ const WATCH_GAS = 50_000n;
  * 0.16 seconds of this EVM's Keccak and what 33 million gas of memory holds (a call on 30 million can't reach it).
  */
 const HASHED_AT_ONCE = 4n << 20n;
+/** The most one modular exponentiation does here, in the units of its price (heavyPrecompile): a little over three numbers of 1,024 bytes. */
+const MODEXP_WORK = 50_000_000n;
 /** The most events one call's run keeps (a transfer's costs 1,756 gas: 88 million gas of nothing else). */
 const EVENTS_KEPT = 50_000;
 /** The most calls one traced call's tree keeps (a frame is a kilobyte and a half; a preview shows 400 of them). */
@@ -627,21 +634,44 @@ function watchRun(evm: EVM, source: StateSource, tooMuch: (what: string) => Erro
  * multiplication of BLS12-381 points 2 ms a point in G1 and 6 in G2, a modular exponentiation of 1,024-byte numbers
  * 0.36 s and of 3,000-byte ones several seconds (Osaka's EIP-7823 refuses over 1,024 on the chain itself). Each
  * limit is about 0.3 seconds of work, and far over what contracts ask: a Groth16 proof checks 4 pairs.
+ *
+ * The limit is on work that would be done. A precompile checks its price before it works, so a call that isn't
+ * `given` the gas for it fails at once, as on the chain, and isn't refused: BLAKE2 asked for four billion rounds on
+ * a million gas runs out of gas. (Refused whatever it was given, twelve of the rules check's programs that every
+ * node fails in a moment were ones the local EVM wouldn't run.) Each price here is the least a chain charges for
+ * the work (Ethereum's; a chain that charges more fails more of them itself). `capped`: the chain's own rules
+ * refuse a modular exponentiation of numbers over 1,024 bytes (EIP-7823), before working.
  */
-export function heavyPrecompile(address: string, data: Uint8Array): string | null {
+export function heavyPrecompile(address: string, data: Uint8Array, given?: bigint, capped = false): string | null {
   const word = (at: number) => { let v = 0n; for (let i = at; i < at + 32; i++) v = (v << 8n) | BigInt(data[i] ?? 0); return v; };
+  const paid = (least: bigint | number) => given === undefined || given >= BigInt(least);
   const n = BigInt(address.startsWith('0x') ? address : `0x${address}`);
+  // (A hash's input is memory the call has paid for already.)
   if (n === 0x02n || n === 0x03n) return BigInt(data.length) > HASHED_AT_ONCE ? `a ${n === 0x02n ? 'SHA-256' : 'RIPEMD-160'} of ${megabytes(data.length)}` : null;
   if (n === 0x09n && data.length === 213) {
+    // (A gas a round.)
     const rounds = ((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]) >>> 0;
-    return rounds > 200_000 ? `a BLAKE2 compression of ${rounds.toLocaleString('en-US')} rounds (every use of it names 12)` : null;
+    return rounds > 200_000 && paid(rounds) ? `a BLAKE2 compression of ${rounds.toLocaleString('en-US')} rounds (every use of it names 12)` : null;
   }
-  if (n === 0x08n) return data.length > 64 * 192 ? `a pairing check of ${Math.floor(data.length / 192).toLocaleString('en-US')} pairs` : null;
-  if (n === 0x05n) { const most = [word(0), word(32), word(64)].reduce((a, c) => (c > a ? c : a)); return most > 1024n ? `a modular exponentiation of ${most.toLocaleString('en-US')}-byte numbers` : null; }
-  // EIP-2537 (BLS12-381): the multi-scalar multiplications and the pairing check, each priced by its count.
-  if (n === 0x0cn) return data.length > 128 * 160 ? `a BLS12-381 multiplication of ${Math.floor(data.length / 160).toLocaleString('en-US')} points` : null;
-  if (n === 0x0en) return data.length > 48 * 288 ? `a BLS12-381 multiplication of ${Math.floor(data.length / 288).toLocaleString('en-US')} points in G2` : null;
-  if (n === 0x0fn) return data.length > 64 * 384 ? `a BLS12-381 pairing check of ${Math.floor(data.length / 384).toLocaleString('en-US')} pairs` : null;
+  if (n === 0x08n) { const pairs = Math.floor(data.length / 192); return data.length > 64 * 192 && paid(34_000 * pairs) ? `a pairing check of ${pairs.toLocaleString('en-US')} pairs` : null; }
+  if (n === 0x05n) {
+    const [base, exponent, modulus] = [word(0), word(32), word(64)], most = [base, exponent, modulus].reduce((a, c) => (c > a ? c : a));
+    if (most <= 1024n || capped) return null;
+    // Its work is its price (EIP-2565's, the least of the forks'): the larger of base and modulus in 8-byte words,
+    // squared, for each bit of the exponent (those past its first 32 bytes, and of them the ones under its highest
+    // set), over 3. All three of 1,024 bytes are 45 million of it, 0.4 s; larger numbers take less for their price.
+    const words = ((base > modulus ? base : modulus) + 7n) / 8n;
+    let head = 0n;
+    if (base <= BigInt(data.length)) for (let i = 0, at = 96 + Number(base), n = exponent > 32n ? 32 : Number(exponent); i < n; i++) head = (head << 8n) | BigInt(data[at + i] ?? 0);
+    const bits = (exponent > 32n ? 8n * (exponent - 32n) : 0n) + BigInt(head ? head.toString(2).length - 1 : 0);
+    const price = words * words * (bits || 1n) / 3n;
+    return price > MODEXP_WORK && paid(price) ? `a modular exponentiation of ${most.toLocaleString('en-US')}-byte numbers` : null;
+  }
+  // EIP-2537 (BLS12-381): the multi-scalar multiplications and the pairing check, each priced by its count (the
+  // multiplications at a discount that ends at 519 and 524 a thousand).
+  if (n === 0x0cn) { const points = Math.floor(data.length / 160); return points > 128 && paid(Math.floor(points * 12_000 * 519 / 1000)) ? `a BLS12-381 multiplication of ${points.toLocaleString('en-US')} points` : null; }
+  if (n === 0x0en) { const points = Math.floor(data.length / 288); return points > 48 && paid(Math.floor(points * 22_500 * 524 / 1000)) ? `a BLS12-381 multiplication of ${points.toLocaleString('en-US')} points in G2` : null; }
+  if (n === 0x0fn) { const pairs = Math.floor(data.length / 384); return data.length > 64 * 384 && paid(32_600 * pairs) ? `a BLS12-381 pairing check of ${pairs.toLocaleString('en-US')} pairs` : null; }
   return null;
 }
 /** EIP-1967 implementation and beacon slots, and ZeppelinOS's (USDC): fetched with every new contract, saving a round per proxy. */
@@ -2175,7 +2205,7 @@ export class ForkSimulator implements Simulator {
     this.urls = urls;
     withhold(...Object.values(urls));
     this.opts = { fetchImpl: options.fetchImpl ?? fetch, batchSize: options.batchSize ?? 20, concurrency: options.concurrency ?? 4, maxRounds: options.maxRounds ?? 24,
-      timeoutMs: options.timeoutMs ?? 20_000, block: options.block, header: options.header, onRound: options.onRound, cacheFile: options.cacheFile ?? '', trace: options.trace ?? false, watchTokens: options.watchTokens ?? true, prefetch: options.prefetch ?? process.env.SIGNING_PREVIEW_FORK_PREFETCH !== 'off', profiles: { ...CHAIN_PROFILES, ...options.profiles } };
+      timeoutMs: options.timeoutMs ?? 20_000, block: options.block, header: options.header, onRound: options.onRound, cacheFile: options.cacheFile ?? '', trace: options.trace ?? false, longPrecompileCalls: options.longPrecompileCalls ?? false, watchTokens: options.watchTokens ?? true, prefetch: options.prefetch ?? process.env.SIGNING_PREVIEW_FORK_PREFETCH !== 'off', profiles: { ...CHAIN_PROFILES, ...options.profiles } };
     if (this.opts.cacheFile) this.loaded = loadForkCache(this.opts.cacheFile);
   }
 
@@ -2732,7 +2762,7 @@ export class ForkSimulator implements Simulator {
     const guarded = ['02', '03', '05', '08', '09', '0c', '0e', '0f'].map(a => a.padStart(40, '0')).filter(key => !others.some(o => hexOf(o.address).slice(2) === key)).flatMap(key => {
       const fn = priced.get(key) ?? active.get(key);
       return fn ? [{ address: `0x${key}` as Hex, function: (async input => {
-        const why = heavyPrecompile(key, input.data);
+        const why = this.opts.longPrecompileCalls ? null : heavyPrecompile(key, input.data, input.gasLimit, key.endsWith('05') && common.isActivatedEIP(7823));
         if (why) throw tooMuch(`a call asks a precompile for ${why}, more than the local EVM runs in one call`);
         return fn(input);
       }) as Precompile }] : [];

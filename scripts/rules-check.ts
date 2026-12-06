@@ -2441,7 +2441,9 @@ class Chain {
     this.chainId = chainId;
     this.url = rpcUrlFor(chainId, process.env) ?? (() => { throw new Error(`no RPC for chain ${chainId}`); })();
     this.client = new JsonRpcClient({ [chainId]: this.url }, { timeoutMs: 20_000, retries: 5, retryDelayMs: 800 });
-    this.fork = new ForkSimulator({ [chainId]: this.url }, { timeoutMs: 60_000, watchTokens: false });
+    // (A precompile's call runs however long it takes: the bound a server keeps on one isn't a rule of the chain's,
+    // and the programs at a precompile's limits are past it.)
+    this.fork = new ForkSimulator({ [chainId]: this.url }, { timeoutMs: 60_000, watchTokens: false, longPrecompileCalls: true });
   }
   private async post(body: unknown): Promise<any> {
     for (let attempt = 0; ; attempt++) {
