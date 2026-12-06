@@ -21,6 +21,7 @@ import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
 import type { CheckedFetch } from './node-chain.ts';
 import type { ForkSimulator } from './fork-simulator.ts';
+import type { NodeCounts } from './node-pace.ts';
 import type { Dependencies } from './types.ts';
 
 /** What is wrong with how the command was started: said on stderr, and the command ends (status 78, a configuration error). */
@@ -42,10 +43,11 @@ const cacheHome = process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache');
 const env = { ...process.env, SIGNING_PREVIEW_FORK_CACHE: process.env.SIGNING_PREVIEW_FORK_CACHE ?? join(cacheHome, 'signing-preview', 'fork-cache.json') };
 let nodes: CheckedFetch | undefined;
 let fork: ForkSimulator | undefined;
+let upstream: (() => Record<string, NodeCounts>) | undefined;
 let deps: Dependencies;
 if (mode === 'live') {
   let said: string[];
-  try { ({ deps, nodes, fork, said } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
+  try { ({ deps, nodes, fork, said, upstream } = liveSetup(env, { warmUp: true })); } catch (e) { refuse(e instanceof Error ? e.message : String(e)); }
   // What is no reason not to start, and is said: a cache file that can't be read as one (the caches start empty, and
   // the next save writes over it), entries of the token list that were left out.
   for (const what of said) process.stderr.write(`signing-preview: ${what}\n`);
@@ -89,7 +91,7 @@ try {
   health: () => ({ data: mode, ...(nodes && { nodes: nodes.states() }) }),
   ...(log && { onRequest: entry => line(process.stdout, entry) }),
   ...(process.env.SIGNING_PREVIEW_LOG_ERRORS === '1' && { onError: (error, request) => line(process.stderr, { time: new Date().toISOString(), ...request, error: error instanceof Error ? error.stack ?? error.message : String(error) }) }),
-  metrics: process.env.SIGNING_PREVIEW_METRICS === '1',
+  metrics: process.env.SIGNING_PREVIEW_METRICS === '1', ...(upstream && { upstream }),
   });
 } catch (e) { refuse(`CORS_ORIGIN: ${e instanceof Error ? e.message : String(e)}`); }
 server.on('error', e => refuse(`can't listen on ${host}:${port} (${(e as NodeJS.ErrnoException).code ?? e.message})`));

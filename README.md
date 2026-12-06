@@ -933,6 +933,7 @@ The server had neither: a `500`, a timeout or a chain whose node had stopped ans
 | `signing_preview_previews_total` | `kind`, `chain` | Previews made. |
 | `signing_preview_preview_attention_total`, `…_decoding_total`, `…_simulation_total` | `attention`; `status`; `status` | The same previews by attention level, by how much was decoded, and by how the simulation went (`none`: there was none). `status="unavailable"` rising is a chain's node failing or slow. |
 | `signing_preview_preview_warnings_total` | `code` | Warnings given, by code. |
+| `signing_preview_node_requests_total` | `chain`, `outcome` (`answered`, `refused`, `failed`, `held`) | In live mode, the requests made to each chain's node: answered (with anything but a refusal for load), refused (HTTP 429 or 503), failed (no answer: a timeout, a connection lost), and held (not sent, while the node had asked not to be asked: [A node that refuses for load](#a-node-that-refuses-for-load)). `refused` or `failed` rising against `answered` is that node. |
 | `signing_preview_start_time_seconds` | | When counting began, in seconds since the epoch: a counter lower than it was last read is a restart, not fewer requests. |
 
 The route is off by default because it is as open as the others: whoever can reach the server could read how much it is used. `RequestMetrics` (exported from `signing-preview/server`) keeps the same counts from `onRequest`'s records without the route: `const counts = new RequestMetrics(); createPreviewServer({ deps, onRequest: e => counts.record(e) })`, then `counts.text()`.
@@ -945,7 +946,7 @@ What was checked (2026-12-05, `test/request-log.test.ts`):
 - A log that throws doesn't fail the request. A request target that is no path (`GET //`) was a `500` ("Invalid URL") from where the URL was read: it is `400 INVALID_REQUEST`.
 
 What this doesn't do:
-- No counts of the chains' nodes or the lookup services themselves: a failing node shows as `unavailable` simulations and longer previews, not as its own error rate.
+- No counts of the lookup services (Sourcify, Etherscan, the signature databases, Hyperliquid's API): one that is failing shows as previews decoded less, not as its own error rate. The chains' nodes are counted in live mode, by HTTP answer: a node that answers `200` with an error for every call counts as answering.
 - The server has no access control and no rate limit of its own. It is made to sit behind what has them. What it has is a limit on how much it works on at once, which a rate limit in front of it doesn't give ([What the server holds a request to](#what-the-server-holds-a-request-to)).
 - The counts are of this process, since it started: several processes are several sets of counts, for whatever scrapes them to add.
 
@@ -973,6 +974,26 @@ An answer is the service's to size and to shape, and each was read whole and use
   - What a replay reads from a node (the transaction, its block, its receipt, the block's receipts) is held to its shape too: a receipt with no `gasUsed`, a block with hashes where transactions were asked for, a quantity that is no number. Each is `503 UNAVAILABLE` naming what the node answered ("Ethereum's node answered eth_getTransactionReceipt with something that isn't a receipt"), where it was `500 INTERNAL`. Only the transactions a replay runs are held to a transaction's whole shape, so a chain's own kinds need not have what an account's has. Checked on the newest blocks of all eight chains: 1,885 transactions of seven types (legacy to EIP-7702, OP Stack deposits, ArbOS's own) and their receipts fit.
   - A signature database's answer of another shape gave an error where it was sorted, outside what a failed lookup is caught by, and the selector's lookups were that error for the hour a result is kept. The strings among an answer are its signatures, and a failed lookup is asked again after 30 seconds.
 - **What a node was found not to do** is asked of it again after ten minutes. That a node has no `eth_simulateV1`, ignores state overrides, won't build a call with blob hashes or has no `eth_createAccessList` is learnt from what it says when asked, and was then held for the life of the process. A refusal of one call in the same words ("transaction type not supported") moved a chain onto the local EVM for good, with nothing to say so but each preview's `simulation.source`. A node that really lacks the method costs one request every ten minutes.
+
+### A node that refuses for load
+
+A node sheds load by refusing: HTTP 429, or 503. Each loop that asks a node backs off from a refusal of its own (the RPC client, the node's simulation, the local EVM's state reads), and none knew of another's: sixteen previews at once each kept asking a node that was telling all of them it had too many. In live mode the requests to a node now stand together (`src/node-pace.ts`, 2026-12-06):
+
+- **A refusal pauses the node** for every request to it: for as long as its `Retry-After` asks (a minute at most), or else 250 ms, doubling with each refusal in a row up to 4 seconds.
+- **After a pause the node is let back gradually**: one request out at a time, one more together for each one answered, and no limit again past 64. A node that is still refusing refuses one request, not all that were waiting. A request that has waited a second for its turn goes anyway: an answer that is slow in coming is not a refusal.
+- **A pause of more than five seconds isn't waited out.** Only a node that asked for one gets it. Requests for the node are refused here meanwhile, as a 429 saying how long is left, and the node isn't asked. The local EVM gives its simulation up at once where a node asks for longer than the simulation has ("the node rate limited the simulation's reads, and asked for longer before the next (30 s) than the simulation had"), and live mode's RPC client doesn't ask again where a node asks for more than five seconds (`JsonRpcClient`'s `retryAfterMostMs`; 30 seconds by default). Before, a preview spent all its time waiting to fail.
+- A node that never refuses is asked exactly as before, and what a caller does with a refusal is still its own.
+
+Measured with eight previews at once through the local EVM, against a stand-in node on the same machine:
+
+| The node | Before | Now |
+|---|---|---|
+| allows 20 requests a second, after 10 at once | 298 requests, 170 refused; the eight done in 13.3 s | 244 requests, 116 refused; 6.6 s |
+| the same, saying `Retry-After: 1` | 328 requests, 200 refused; 12.3 s | 259 requests, 131 refused; 12.4 s |
+| refuses every request | 288 requests, each preview failing after 12.5 s | 53 requests; 10.0 s |
+| refuses every request, saying `Retry-After: 30` | 144 requests, each preview failing after 12.0 s | 48 requests, each failing at once |
+
+What this does not do: it is one process's view of a node, so two instances each pace their own requests to it; the previews waiting on a paused node keep their turns among the 16 worked on at once; and a node that answers `200` with a rate limit's words in a JSON-RPC error is retried by each loop as before, without a pause for the others. `GET /v1/metrics` counts each node's answers ([Logs and counts](#logs-and-counts)). `paced` is exported from `signing-preview/server` for a server built without `liveSetup`: the clients are built on `paced(fetch).fetch`, and `createPreviewServer`'s `upstream` gives its `counts()` by chain ID (`liveSetup` returns one made so).
 
 ### What is kept between requests
 

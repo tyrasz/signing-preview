@@ -173,9 +173,9 @@ export class RequestMetrics {
   /**
    * The counts in Prometheus's text format (version 0.0.4), which OpenMetrics readers take too.
    * `now`: the requests being answered at this moment, the previews and replays among them being worked on, and
-   * those waiting their turn, which only the server knows.
+   * those waiting their turn, which only the server knows; and what has been asked of each chain's node (`nodes`).
    */
-  text(now: { inFlight?: number; working?: number; waiting?: number } = {}): string {
+  text(now: { inFlight?: number; working?: number; waiting?: number; nodes?: Record<string, { answered: number; refused: number; failed: number; held: number }> } = {}): string {
     const out: string[] = [];
     const family = (name: string, type: 'counter' | 'gauge' | 'histogram', help: string, lines: string[]) => {
       if (lines.length) out.push(`# HELP ${name} ${help}`, `# TYPE ${name} ${type}`, ...lines);
@@ -204,6 +204,11 @@ export class RequestMetrics {
     counted('signing_preview_preview_decoding_total', 'status', 'Previews made, by how much of the request was decoded.', this.decoding);
     counted('signing_preview_preview_simulation_total', 'status', 'Previews made, by how their simulation went (none: there was none).', this.simulation);
     counted('signing_preview_preview_warnings_total', 'code', 'Warnings given in previews, by code.', this.warnings);
+    // What was asked of each chain's node (src/node-pace.ts): a node that refuses or doesn't answer is what a slow
+    // or unsimulated preview is most often made of, and nothing of the server's said so.
+    family('signing_preview_node_requests_total', 'counter', 'Requests to each chain\'s node, by outcome: answered, refused (429 or 503), failed (no answer), held (not sent while the node asked not to be asked).',
+      Object.entries(now.nodes ?? {}).flatMap(([chain, c]) => (['answered', 'refused', 'failed', 'held'] as const)
+        .map(outcome => `signing_preview_node_requests_total${labels({ chain, outcome })} ${c[outcome]}`)));
     family('signing_preview_start_time_seconds', 'gauge', 'When counting began, in seconds since the epoch.', [`signing_preview_start_time_seconds ${n(this.since / 1000)}`]);
     return `${out.join('\n')}\n`;
   }

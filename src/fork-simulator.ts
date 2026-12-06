@@ -1460,6 +1460,9 @@ class StateSource {
       const limited = res.status === 429 || transient.test(text);
       throttled = res.status === 429 || /rate limit|too many requests/i.test(text);
       asked = Number(res.headers?.get?.('retry-after'));
+      // A node that asks not to be read from for longer than the simulation has left is not waited for: said now,
+      // not when the time is up. (Each try slept four seconds and asked again, to the last of twenty.)
+      if ((res.status === 429 || res.status === 503) && asked * 1000 > this.deadline - Date.now()) throw new ForkTimeout(`the node rate limited the simulation's reads, and asked for longer before the next (${Math.ceil(asked)} s) than the simulation had`);
       if ((limited || res.status >= 500 || (res.ok && body === undefined)) && attempt < 8 && !ask.once) { await new Promise(r => setTimeout(r, wait())); continue; }
       if (!Array.isArray(body)) throw new Error(`state fetch failed: HTTP ${res.status} ${withheld(text.slice(0, 160))}`);
       const byId = new Map((body as { id: number; result?: unknown; error?: { code?: number; message?: string; data?: Hex } }[]).map(r => [r.id, r]));

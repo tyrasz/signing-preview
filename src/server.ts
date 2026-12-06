@@ -10,6 +10,7 @@ import { ReplayError, replayTransaction } from './replay.ts';
 import { RequestError } from './evm/transaction.ts';
 import { EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { chainChecked, type CheckedFetch } from './node-chain.ts';
+import { paced, type NodeCounts, type Paced, type PaceOptions } from './node-pace.ts';
 import { HttpHyperliquidInfo, INFO_URLS } from './hyperliquid/info.ts';
 import { RpcSimulator } from './simulation.ts';
 import { ForkSimulator } from './fork-simulator.ts';
@@ -80,6 +81,12 @@ export interface ServerOptions {
    */
   metrics?: boolean;
   /**
+   * What was asked of each chain's node, for the metrics to say (`signing_preview_node_requests_total`): requests
+   * sent, refused for load, left unanswered, and held back while the node asked not to be asked. By chain ID
+   * (liveSetup's `upstream`).
+   */
+  upstream?: () => Record<string, NodeCounts>;
+  /**
    * How long a request has to arrive, its body with it (ms; default RECEIVE_TIMEOUT_MS, 0 for Node's own limits: a
    * minute for the headers, five for the whole). One whose body is still on its way then is answered
    * `408 REQUEST_TIMEOUT` and its connection closed: a body begun and never finished held its connection, and what
@@ -105,6 +112,7 @@ export interface ServerOptions {
   allowedHosts?: string[];
 }
 export { RequestMetrics, previewFacts, type PreviewFacts, type RequestLogEntry, type RequestRoute };
+export { paced, type NodeCounts, type Paced, type PaceOptions };
 /** How long a preview may take unless the server is told otherwise: most are ready within two seconds. */
 export const PREVIEW_TIMEOUT_MS = 30_000;
 /** ...and a replay, or a preview on a past block. */
@@ -220,7 +228,7 @@ export function createPreviewServer(options: ServerOptions) {
       if (req.method === 'OPTIONS' && at('preflight')) return void res.writeHead(204).end();
       if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { ...options.health?.(), status: 'ok' });
       if (req.method === 'GET' && url.pathname === '/v1/openapi.json' && at('openapi')) return json(res, 200, openApiDocument());
-      if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight, working: turns.working, waiting: turns.waiting }), 'text/plain; version=0.0.4; charset=utf-8');
+      if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight, working: turns.working, waiting: turns.waiting, nodes: options.upstream?.() }), 'text/plain; version=0.0.4; charset=utf-8');
       if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS, receive: receiveMs }, turns);
       if (req.method === 'POST' && url.pathname === '/v1/replay' && at('replay')) return await handleReplay(req, res, options.deps, { replay: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS, receive: receiveMs }, turns);
       if (req.method === 'GET' && url.pathname === '/v1/samples' && options.samples && at('samples')) return json(res, 200, options.samples());
@@ -445,7 +453,8 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
 /**
  * Live mode's dependencies, and its nodes as they stand (`nodes.states()`, for a health check; `nodes.check()`, to
  * ask them all before serving). `said` is what the setup found that is no reason not to start and that whoever
- * starts it should hear: a cache file that wasn't read, entries of a token list that were left out.
+ * starts it should hear: a cache file that wasn't read, entries of a token list that were left out. `upstream` is
+ * what has been asked of each chain's node so far, for a server's metrics.
  *
  * Each `*_RPC_URL` must be an http(s) URL, or this throws, naming the variable and not its value: one written
  * without its scheme was a node that never answered, and every preview on its chain an error quoting the URL. And
@@ -456,7 +465,7 @@ export function liveDependencies(env = process.env, options: { warmUp?: boolean 
  * runs code says it wasn't simulated. (There was none, and such a preview said nothing: "Send 1,000,000 USDC", with
  * no warning and no simulation, read the same as one that had been run.)
  */
-export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch; fork: ForkSimulator; said: string[] } {
+export function liveSetup(env: Record<string, string | undefined> = process.env, options: { warmUp?: boolean; fetchImpl?: typeof fetch } = {}): { deps: Dependencies; nodes: CheckedFetch; fork: ForkSimulator; said: string[]; upstream: () => Record<string, NodeCounts> } {
   const rpcs: Record<number, string> = {};
   for (const [chainId, { env: name }] of Object.entries(EVM_RPCS)) {
     const value = env[name]?.trim();
@@ -466,9 +475,12 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
     if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) throw new Error(`${name} isn't an http(s) URL (it must start with https:// or http://)`);
     rpcs[Number(chainId)] = value;
   }
-  const nodes = chainChecked(rpcs, options.fetchImpl ?? fetch);
+  // Requests to a node that refuses for load wait together (src/node-pace.ts), under the check of its chain.
+  const pace = paced(options.fetchImpl ?? fetch);
+  const nodes = chainChecked(rpcs, pace.fetch);
+  const upstream = () => { const counts = pace.counts(); return Object.fromEntries(Object.entries(rpcs).map(([chainId, url]) => [chainId, counts.get(url) ?? { sent: 0, answered: 0, refused: 0, failed: 0, held: 0 }])); };
   const fetchImpl = nodes.fetch;
-  const rpc = new JsonRpcClient(rpcs, { fetchImpl });
+  const rpc = new JsonRpcClient(rpcs, { fetchImpl, retryAfterMostMs: 5_000 });
   const mainnet = new HttpHyperliquidInfo(INFO_URLS.mainnet);
   const cacheFile = env.SIGNING_PREVIEW_FORK_CACHE && env.SIGNING_PREVIEW_FORK_CACHE !== 'off' ? env.SIGNING_PREVIEW_FORK_CACHE : undefined;
   const fork = new ForkSimulator(rpcs, { cacheFile, fetchImpl });
@@ -490,7 +502,7 @@ export function liveSetup(env: Record<string, string | undefined> = process.env,
     ...(env.SIGNING_PREVIEW_PRICES !== 'off' && { prices: new ChainedPrices([new ChainlinkPrices(rpc), new HyperliquidPrices(mainnet)]) }),
     simulator: new RpcSimulator(rpcs, { fork, fetchImpl }),
   };
-  return { deps, nodes, fork, said };
+  return { deps, nodes, fork, said, upstream };
 }
 
 /**

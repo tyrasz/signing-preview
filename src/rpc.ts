@@ -113,13 +113,19 @@ export class JsonRpcClient implements RpcClient {
   private timeoutMs: number;
   private retries: number;
   private retryDelayMs: number;
-  constructor(urls: Record<number, string>, options: { fetchImpl?: typeof fetch; timeoutMs?: number; retries?: number; retryDelayMs?: number } = {}) {
+  private retryAfterMostMs: number;
+  /**
+   * `retryAfterMostMs`: the longest wait a node may ask for (Retry-After) that is waited before asking again (30 s).
+   * Asked for longer, the call fails at once: a server whose previews have ten seconds gives 5 s (liveSetup).
+   */
+  constructor(urls: Record<number, string>, options: { fetchImpl?: typeof fetch; timeoutMs?: number; retries?: number; retryDelayMs?: number; retryAfterMostMs?: number } = {}) {
     this.urls = urls;
     withhold(...Object.values(urls));
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 8000;
     this.retries = options.retries ?? 3;
     this.retryDelayMs = options.retryDelayMs ?? 400;
+    this.retryAfterMostMs = options.retryAfterMostMs ?? 30_000;
   }
   has(chainId: number) { return !!this.urls[chainId]; }
   /**
@@ -142,13 +148,16 @@ export class JsonRpcClient implements RpcClient {
       // asked: an account's code unread, its stand-in then the plain one, its validation reverting on that, and the
       // operation previewed as its calls alone (an Alchemy Modular Account on Ethereum, 2026-11-30, in an hour its
       // public node answered 503 now and then; a fresh operation of the same account validated).
-      const passing = (res.status === 502 || res.status === 503 || res.status === 504) && attempt < Math.min(this.retries, 2);
+      // (How long the node asks to be left alone, where it says: longer than is waited, and it isn't asked again.)
+      const asked = Number(res.headers?.get?.('retry-after'));
+      const tooLong = asked * 1000 > this.retryAfterMostMs;
+      const passing = (res.status === 502 || res.status === 503 || res.status === 504) && attempt < Math.min(this.retries, 2) && !tooLong;
       const body = limited ? undefined : res.ok ? answered(await readJson(res, NODE_ANSWER_MOST).catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string } } | null) : undefined;
-      if (passing || ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries)) {
-        // As long as the node asks (Retry-After, up to 30 seconds), else twice as long each time; spread by a
-        // quarter either way, so that callers refused together don't all come back together.
-        const asked = Number(res.headers?.get?.('retry-after'));
-        const wait = asked > 0 ? Math.min(asked * 1000, 30_000) : this.retryDelayMs * 2 ** attempt;
+      if (passing || ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries && !tooLong)) {
+        // As long as the node asks (Retry-After), else twice as long each time; spread by a quarter either way, so
+        // that callers refused together don't all come back together. (A wait asked for was cut to 30 seconds and
+        // then asked again, of a node that had said it wouldn't answer yet.)
+        const wait = asked > 0 ? asked * 1000 : this.retryDelayMs * 2 ** attempt;
         await new Promise(r => setTimeout(r, wait * (0.75 + Math.random() / 2)));
         continue;
       }
