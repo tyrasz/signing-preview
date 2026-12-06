@@ -161,15 +161,17 @@ test('A v0.7 or v0.6 UserOperation signed as its hash: decoded from the supplied
   assert.ok((await signHash(HASH_V06, OWNER_V06, EP6, OP_V06, 42161, 'eth_sign')).warnings.every(w => w.severity !== 'danger'));
 });
 
-test('A hash that isn’t the supplied operation’s is danger; an unknown EntryPoint or no operation leaves it a binary message', async () => {
+test('A hash that isn’t the supplied operation’s is danger; an unknown EntryPoint or no operation leaves it a hash signed blind', async () => {
   const other = await signHash(HASH_V06, OWNER_V07, EP7, OP_V07, 1);
   assert.equal(other.attention, 'danger');
   assert.match(other.warnings.find(w => w.code === 'userop_hash_mismatch')!.message, new RegExp(HASH_V07));
-  assert.equal(other.title, 'Sign a binary message');
+  assert.equal(other.title, 'Sign a hash (blind)');
   assert.equal((await signHash(HASH_V07, OWNER_V07, EP7, OP_V07, 42161)).attention, 'danger'); // hashed for another chain
   assert.ok(codes(await signHash(HASH_V07, OWNER_V07, EP8, OP_V07, 1)).includes('userop_hash_mismatch'));
   const plain = await previewRequest({ method: 'personal_sign', params: [HASH_V07, OWNER_V07] }, { now: NOW }, deps);
   assert.equal(plain.decoding.decoder, 'personal_sign');
+  // (With no operation to read it by, it is a hash of something not shown: test/message.test.ts.)
+  assert.deepEqual([plain.title, plain.attention, codes(plain)], ['Sign a hash (blind)', 'danger', ['hash_message']]);
 });
 
 test('A v0.7 operation the account itself is asked to sign, with a factory: a deployment, not an EIP-7702 delegation', async () => {

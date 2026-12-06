@@ -35,6 +35,28 @@ export function shown(text: unknown, max = 64): string {
   return chars.length > max ? `${chars.slice(0, max).join('').trimEnd()}…` : s;
 }
 
+// (Written by code point, so that none of the characters themselves is in this file.)
+const JOINER = String.fromCodePoint(0x200d), AS_EMOJI = String.fromCodePoint(0xfe0f);
+/**
+ * The same characters where they stand in text that is signed (a message), but for the one use of them that is
+ * seen: the joiner between two pictographs, which makes one emoji of them.
+ */
+const UNSEEN_IN_TEXT = new RegExp(`(?<!\\p{Extended_Pictographic}${AS_EMOJI}?)${JOINER}|${JOINER}(?!\\p{Extended_Pictographic})|(?!${JOINER}|[\\t\\n\\r])${UNSEEN.source}`, 'gu');
+
+/**
+ * Text that a signature would cover, as it may be shown: every character of it, with each that doesn't show, or that
+ * turns the text around it right to left, written as its code point where it stands ("[U+202E]"). `hidden` says how
+ * many there were.
+ *
+ * A name is shown without them (`shown`). A message can't be: what is signed is the message with them, and "Send 1
+ * ETH to alice" on a screen can be other letters in another order. Line breaks and tabs are a message's own.
+ */
+export function spelled(text: string): { text: string; hidden: number } {
+  let hidden = 0;
+  const out = text.replace(UNSEEN_IN_TEXT, c => { hidden++; return `[U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}]`; });
+  return { text: out, hidden };
+}
+
 /** What a contract's source may call it: a name as Solidity and Vyper have them. */
 const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
 
