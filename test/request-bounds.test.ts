@@ -63,6 +63,10 @@ test("The digest is EIP-712's: the specification's example, and viem's for every
     // A recursive type, and types that refer to each other.
     { types: { EIP712Domain: fields('string name'), Node: fields('uint256 value,Node[] children'), A: fields('B[] b,Node root'), B: fields('A[] a,uint8 x') }, primaryType: 'A', domain: { name: 'tree' },
       message: { b: [{ a: [{ b: [], root: { value: 1, children: [] } }], x: 7 }], root: { value: 2, children: [{ value: 3, children: [{ value: 4, children: [] }] }, { value: 5, children: [] }] } } },
+    // Structs whose names begin as a Solidity type's does, which are structs (viem took them for types until 2.58:
+    // "intent" had no digest).
+    { types: { EIP712Domain: fields('string name'), T: fields('uint8x a,intent i,bytesInfo n'), uint8x: fields('bool b'), intent: fields('address to'), bytesInfo: fields('bytes32 h') }, primaryType: 'T', domain: { name: 'x' },
+      message: { a: { b: true }, i: { to: BOB }, n: { h: b32 } } },
     // Fields a message has beyond its type's are not part of it.
     { types: { EIP712Domain: fields('string name'), T: fields('uint256 a') }, primaryType: 'T', domain: { name: 'x', version: 'ignored' }, message: { a: 1, b: 2 } },
   ];
@@ -80,7 +84,8 @@ test("The digest is EIP-712's: the specification's example, and viem's for every
     ['a negative unsigned integer', { types: { T: fields('uint256 a') }, primaryType: 'T', domain: {}, message: { a: '-1' } }],
     ['bytes of the wrong length', { types: { T: fields('bytes4 a') }, primaryType: 'T', domain: {}, message: { a: '0x1234' } }],
     ['an integer type with no size', { types: { T: fields('uint a') }, primaryType: 'T', domain: {}, message: { a: 1 } }],
-    ['a struct named as a Solidity type', { types: { T: fields('uint8x a'), uint8x: fields('bool b') }, primaryType: 'T', domain: {}, message: { a: { b: true } } }],
+    ['a struct named as a Solidity type', { types: { T: fields('uint7 a'), uint7: fields('bool b') }, primaryType: 'T', domain: {}, message: { a: { b: true } } }],
+    ['a struct named as bytes of a length', { types: { T: fields('bytes33 a'), bytes33: fields('bool b') }, primaryType: 'T', domain: {}, message: { a: { b: true } } }],
     ['a type that is no type', { types: { T: fields('tuple a') }, primaryType: 'T', domain: {}, message: { a: [] } }],
     ['a number that is not one', { types: { T: fields('uint256 a') }, primaryType: 'T', domain: {}, message: { a: 'ten' } }],
   ];

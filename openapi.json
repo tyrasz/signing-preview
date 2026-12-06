@@ -4,7 +4,7 @@
     "title": "signing-preview",
     "version": "0.1.0",
     "summary": "Human-readable previews of EVM and Hyperliquid signing requests.",
-    "description": "Send any EIP-1193 signing request (the `{ method, params }` object a dApp passes to `provider.request()`) and get back a plain-JSON preview that a wallet, extension or backend can show before the user signs.\n\nCovers Ethereum, Arbitrum One, HyperEVM and Hyperliquid HyperCore: transactions (`eth_sendTransaction`, `eth_signTransaction`), EIP-5792 batches (`wallet_sendCalls`), EIP-712 typed data (`eth_signTypedData_v4` / `_v3`), messages (`personal_sign`, `eth_sign`), and ERC-7715 permission requests (`wallet_requestExecutionPermissions`).\n\n`attention` is a display hint, not a security verdict: `none` does not mean \"safe\". Amounts with `basis: \"requested\"` come from the request itself; `simulated_events` and `simulated_state` come from a simulation of the latest block and can differ from the final result.\n\nEvery answer carries an `x-request-id` header: an ID of the server's making for that request, which its operator's log has too (the log holds nothing of the request itself).",
+    "description": "Send any EIP-1193 signing request (the `{ method, params }` object a dApp passes to `provider.request()`) and get back a plain-JSON preview that a wallet, extension or backend can show before the user signs.\n\nCovers Ethereum, Arbitrum One, Base, OP Mainnet, Polygon, BNB Chain, Ethereum Sepolia, HyperEVM and Hyperliquid HyperCore: transactions (`eth_sendTransaction`, `eth_signTransaction`), EIP-5792 batches (`wallet_sendCalls`), EIP-712 typed data (`eth_signTypedData_v4` / `_v3`, and `eth_signTypedData` where it carries the same typed data), messages (`personal_sign`, `eth_sign`), and ERC-7715 permission requests (`wallet_requestExecutionPermissions`).\n\n`attention` is a display hint, not a security verdict: `none` does not mean \"safe\". Amounts with `basis: \"requested\"` come from the request itself; `simulated_events` and `simulated_state` come from a simulation of the latest block and can differ from the final result.\n\nEvery answer carries an `x-request-id` header: an ID of the server's making for that request, which its operator's log has too (the log holds nothing of the request itself).",
     "license": {
       "name": "MIT",
       "identifier": "MIT"
@@ -345,6 +345,15 @@
                 }
               }
             }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           },
           "409": {
             "description": "The transaction isn't mined yet (`PENDING`).",
@@ -1676,7 +1685,7 @@
         }
       },
       "TooLarge": {
-        "description": "The body is larger than 256 KiB.",
+        "description": "The body is larger than 320 KiB (327,680 bytes).",
         "content": {
           "application/json": {
             "schema": {

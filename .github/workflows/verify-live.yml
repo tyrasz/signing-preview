@@ -50,20 +50,28 @@ jobs:
 
   report-failure:
     needs: verify-live
-    if: failure() && github.event_name == 'schedule'
+    # (A job past its time limit is cancelled, not failed: it is reported too.)
+    if: always() && github.event_name == 'schedule' && (needs['verify-live'].result == 'failure' || needs['verify-live'].result == 'cancelled')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
+      actions: read
     steps:
       - name: Open or update an issue
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
         run: |
+          # Which job stopped, and at which step: a node that was down, or an install that failed, is not a preview that differs.
+          stopped=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- " + .name + ": " + (([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] | join("; ")) as $s | if $s == "" then "no step" else $s end) + " (" + .conclusion + ")"' || true)
           title="Live verification failed"
-          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          # (The issue this workflow opened: one of the same title opened by anyone else is theirs, and is left alone.)
+          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title author:app/github-actions" --json number --jq '.[0].number' || true)
           body="The scheduled live verification failed: $RUN_URL. The run log is attached to the run as the verify-live-log artifact. A failure means the deployed contracts or APIs no longer match what the previewer expects, or a public RPC was unavailable."
+          if [ -n "$stopped" ]; then body="$body"$'\n\n'"Where it stopped:"$'\n\n'"$stopped"; fi
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$REPO" --body "$body"
           else

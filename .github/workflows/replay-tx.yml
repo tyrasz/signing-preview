@@ -192,10 +192,13 @@ jobs:
 
   report-failure:
     needs: replay
-    if: failure() && github.event_name == 'schedule'
+    # (A job past its time limit is cancelled, not failed: it is reported too.)
+    if: always() && github.event_name == 'schedule' && (needs.replay.result == 'failure' || needs.replay.result == 'cancelled')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,12 +215,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
         run: |
+          # Which job stopped, and at which step: a node that was down, or an install that failed, is not a preview that differs.
+          stopped=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- " + .name + ": " + (([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] | join("; ")) as $s | if $s == "" then "no step" else $s end) + " (" + .conclusion + ")"' || true)
           title="Transaction replays differ from receipts"
-          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          # (The issue this workflow opened: one of the same title opened by anyone else is theirs, and is left alone.)
+          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title author:app/github-actions" --json number --jq '.[0].number' || true)
           {
             echo "The scheduled transaction replays found transactions whose preview differs from what happened, or could not run: $RUN_URL. A difference is an outcome, a token movement beyond 2 base units, a native coin change or an approval the simulation got wrong, or gas 10% or more off. A public RPC being unavailable also fails a job. Each job's artifact has its report and log."
             echo
+            if [ -n "$stopped" ]; then printf 'Where it stopped:\n\n%s\n\n' "$stopped"; fi
             node scripts/replay-tx-summary.ts reports || echo "(No reports to summarize.)"
           } > body.md
           if [ -n "$existing" ]; then

@@ -57,9 +57,10 @@ jobs:
           POLYGON_RPC_URL: ${{ secrets.POLYGON_RPC_URL }}
           BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
           SEPOLIA_RPC_URL: ${{ secrets.SEPOLIA_RPC_URL }}
+          CHAIN: ${{ matrix.chain }}
         run: |
           set -o pipefail
-          npm run rules -- --chain ${{ matrix.chain }} --strict --fuzz 48 --summary-md "$GITHUB_STEP_SUMMARY" --out report.json 2>&1 | tee rules.log
+          npm run rules -- --chain "$CHAIN" --strict --fuzz 48 --summary-md "$GITHUB_STEP_SUMMARY" --out report.json 2>&1 | tee rules.log
       - name: The same at each chain's scheduled fork
         if: success() || failure()
         shell: bash
@@ -72,9 +73,10 @@ jobs:
           POLYGON_RPC_URL: ${{ secrets.POLYGON_RPC_URL }}
           BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
           SEPOLIA_RPC_URL: ${{ secrets.SEPOLIA_RPC_URL }}
+          CHAIN: ${{ matrix.chain }}
         run: |
           set -o pipefail
-          npm run rules -- --chain ${{ matrix.chain }} --next --strict --summary-md "$GITHUB_STEP_SUMMARY" --out report-next.json 2>&1 | tee rules-next.log
+          npm run rules -- --chain "$CHAIN" --next --strict --summary-md "$GITHUB_STEP_SUMMARY" --out report-next.json 2>&1 | tee rules-next.log
       - name: Mark the chain as failed
         # (A job past its time limit is cancelled, not failed.)
         if: failure() || cancelled()
@@ -97,8 +99,10 @@ jobs:
     needs: rules
     if: always() && github.event_name == 'schedule' && (needs.rules.result == 'failure' || needs.rules.result == 'cancelled')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       issues: write
+      actions: read
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -109,12 +113,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
         run: |
+          # Which job stopped, and at which step: a node that was down, or an install that failed, is not a rule that differs.
+          stopped=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "- " + .name + ": " + (([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] | join("; ")) as $s | if $s == "" then "no step" else $s end) + " (" + .conclusion + ")"' || true)
+          # A log has what a chain's contracts and its node said: kept inside its code block (no backticks), a line no
+          # longer than 240 characters, so that eight chains' logs fit in an issue.
+          shown() {
+            if [ ! -f "$1" ]; then echo "(No log.)"; return 0; fi
+            grep -a -v '^> \|^$\|UNDICI\|trace-warnings' "$1" | tail -n "$2" | cut -c1-240 | tr '`' "'"
+          }
           title="A chain's rules differ from the local EVM's"
-          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          # (The issue this workflow opened: one of the same title opened by anyone else is theirs, and is left alone.)
+          existing=$(gh issue list --repo "$REPO" --state open --search "\"$title\" in:title author:app/github-actions" --json number --jq '.[0].number' || true)
           {
             echo "The scheduled rules check found a chain whose node and the local EVM no longer agree, or whose fork is not the one the local EVM was last checked against: $RUN_URL. The node's own simulation is unaffected; call traces, and simulations on RPCs without eth_simulateV1, run in the local EVM. What the run said:"
             echo
+            if [ -n "$stopped" ]; then printf 'Where it stopped:\n\n%s\n' "$stopped"; fi
             # Each chain's job leaves its own logs (report/rules-check-<chain>/), and failed.txt where it failed.
             for dir in report/rules-check-*; do
               if [ -f "$dir/failed.txt" ] || [ ! -f "$dir/rules.log" ]; then
@@ -122,14 +137,21 @@ jobs:
                 echo "Chain ${dir##*-}:"
                 echo
                 echo '```'
-                grep -a -v '^> \|^$\|UNDICI\|trace-warnings' "$dir/rules.log" | tail -n 60 || echo "(No log.)"
+                shown "$dir/rules.log" 60
                 echo
                 echo 'At its scheduled fork (--next):'
-                grep -a -v '^> \|^$\|UNDICI\|trace-warnings' "$dir/rules-next.log" | tail -n 30 || echo "(No log.)"
+                shown "$dir/rules-next.log" 30
                 echo '```'
               fi
             done
           } > body.md
+          # An issue holds 65,536 characters: a longer body is refused, and then there is no issue.
+          if [ "$(wc -c < body.md)" -gt 60000 ]; then
+            # (iconv leaves out a character the cut went through, and says so by its exit status.)
+            head -c 60000 body.md | iconv -c -f utf-8 -t utf-8 > body.cut || true
+            printf '\n```\n\n(Cut here: the rest is in the run.)\n' >> body.cut
+            mv body.cut body.md
+          fi
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$REPO" --body-file body.md
           else

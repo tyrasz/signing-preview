@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chainName } from '../src/chains.ts';
+import { fitted, listed, said, word } from './summary-text.ts';
 
 type Sim = {
   error?: string; outcome: boolean; tokens: number; tokenTotal: number; native: boolean; approvals: number; approvalTotal: number;
@@ -38,17 +39,20 @@ for (const name of readdirSync(dir).sort()) {
     lines.push(`| ${chain}${label} | ${all.length} | ${frac(ok.filter(r => r.outcome).length, ok.length)} | ${frac(sum('tokens'), sum('tokenTotal'))} | ${frac(ok.filter(r => r.native).length, ok.length)} | ${frac(sum('approvals'), sum('approvalTotal'))} | ${frac(ok.filter(r => r.gas).length, ok.length)} | ${frac(ok.filter(r => r.gas || (r.gasPercent !== undefined && Math.abs(r.gasPercent) < 1)).length, ok.length)} | ${sim === 'eth_simulateV1' && l1.length ? frac(l1.filter(x => Math.abs(x) < 5).length, l1.length) : '–'} | ${wrong.length || ''} | ${all.length - ok.length || ''} |`);
     for (const r of wrong) {
       const s = r[sim] as Sim;
-      differing.push(`- ${chain}${label}: \`${r.hash}\` (${r.selector}): ${s.differs!.map(d => d === 'outcome' ? `outcome ${s.status}${s.revert ? ` (${String(s.revert).slice(0, 80)})` : ''}, the receipt ${r.receipt}` : d === 'gas' ? `gas ${s.gasPercent}%` : d === 'tokens' ? `tokens ${JSON.stringify(s.tokenDiffs)}` : d).join('; ')}`);
+      // (What a chain or a node chose, a revert's words among it, is written as code: scripts/summary-text.ts.)
+      differing.push(`- ${chain}${label}: ${said(r.hash, 70)} (${word(r.selector)}): ${s.differs!.map(d => d === 'outcome' ? `outcome ${word(s.status)}${s.revert ? ` (${said(s.revert, 80)})` : ''}, the receipt ${word(r.receipt)}` : d === 'gas' ? `gas ${Number(s.gasPercent)}%` : d === 'tokens' ? `tokens ${said(s.tokenDiffs, 600)}` : word(d)).join('; ')}`);
     }
     for (const r of rows) {
       const s = r[sim] as Sim | undefined;
-      if (s?.warned) warned.push(`- ${chain}${label}: \`${r.hash}\` (${r.selector}): ${s.warned}: ${s.status}${s.revert ? ` (${String(s.revert).slice(0, 80)})` : ''}, the receipt ${r.receipt}`);
-      if (s && !s.error && !s.gas && !s.differs?.includes('gas') && s.gasPercent !== undefined) gasNotes.push(`- ${chain}${label}: \`${r.hash}\` (${r.selector}): gas ${s.gasPercent > 0 ? '+' : ''}${s.gasPercent}%${r.timeBumped ? ' (run a second after its block)' : ''}`);
+      if (s?.warned) warned.push(`- ${chain}${label}: ${said(r.hash, 70)} (${word(r.selector)}): ${said(s.warned, 300)}: ${word(s.status)}${s.revert ? ` (${said(s.revert, 80)})` : ''}, the receipt ${word(r.receipt)}`);
+      if (s && !s.error && !s.gas && !s.differs?.includes('gas') && s.gasPercent !== undefined) gasNotes.push(`- ${chain}${label}: ${said(r.hash, 70)} (${word(r.selector)}): gas ${s.gasPercent > 0 ? '+' : ''}${Number(s.gasPercent)}%${r.timeBumped ? ' (run a second after its block)' : ''}`);
     }
   }
 }
-console.log(`## Transaction replays: ${total} transactions${wrongTotal ? `, ${wrongTotal} differing from their receipts` : ', none differing from their receipts'}\n`);
-console.log(lines.join('\n'));
-if (differing.length) console.log(`\n### Previews that differed from what happened\n\n${differing.join('\n')}`);
-if (warned.length) console.log(`\n### Reported, not failed\n\n${warned.join('\n')}`);
-if (gasNotes.length) console.log(`\n### Gas off by less than 10% (reported, not failed)\n\n${gasNotes.slice(0, 40).join('\n')}${gasNotes.length > 40 ? `\n- … and ${gasNotes.length - 40} more` : ''}`);
+console.log(fitted(most => [
+  `## Transaction replays: ${total} transactions${wrongTotal ? `, ${wrongTotal} differing from their receipts` : ', none differing from their receipts'}\n`,
+  lines.join('\n'),
+  ...(differing.length ? [`\n### Previews that differed from what happened\n\n${listed(differing, most)}`] : []),
+  ...(warned.length ? [`\n### Reported, not failed\n\n${listed(warned, most)}`] : []),
+  ...(gasNotes.length ? [`\n### Gas off by less than 10% (reported, not failed)\n\n${listed(gasNotes, most)}`] : []),
+].join('\n')));

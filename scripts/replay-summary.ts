@@ -6,6 +6,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chainName } from '../src/chains.ts';
+import { fitted, listed, said } from './summary-text.ts';
 
 type Row = {
   hash: string; kind: string; outcome: boolean; whole: boolean; standIn?: string; passkeyExtraKey?: boolean; passkeyVerifierAssumed?: boolean; notSimulated?: boolean; prefix?: string;
@@ -52,15 +53,19 @@ for (const name of readdirSync(dir).sort()) {
   const wrong = rows.filter(r => r.differs?.length);
   total += rows.length; wrongTotal += wrong.length;
   lines.push(`| ${CHAINS[m[1]] ?? m[1]} | v${m[2]} | ${rows.length} | ${pct(rows.filter(r => r.outcome).length, rows.length)} | ${pct(rows.filter(r => r.whole).length, rows.length)} | ${pct(rows.filter(r => r.standIn === 'validated').length, rows.filter(r => r.whole).length)} | ${pct(gas.filter(r => Math.abs(r.gas!.percent) < 0.5).length, gas.length)} | ${pct(gas.filter(r => Math.abs(r.gas!.percent) < 0.05).length, gas.length)} | ${pct(tokens.filter(r => r.tokens !== 'other').length, tokens.length)} | ${wrong.length || ''} | ${skippedTotal || ''} |`);
-  for (const r of wrong) differing.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: \`${r.hash}\`${r.bundle ? ` (operation ${r.bundle.index + 1} of ${r.bundle.size})` : ''}: ${r.differs!.map(d => d === 'outcome' ? `outcome differs${r.minedOutcome ? ` (as mined: ${r.minedOutcome})` : ''}` : d === 'gas' ? `gas ${r.gas?.percent}%` : `tokens ${JSON.stringify(r.tokenDiffs)}`).join('; ')}${r.digest ? `\n  - ${r.digest}` : ''}`);
-  for (const r of rows.filter(x => x.warned)) warned.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: \`${r.hash}\`${r.warned !== 'outcome' ? `: ${r.warned}` : ''}`);
-  for (const r of rows.filter(x => !x.whole && x.nodeFailed)) nodeFailures.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: \`${r.hash}\`: ${(r.callsOnlyBecause ?? '').slice(0, 160)}`);
-  for (const r of rows.filter(x => !x.whole && !x.notSimulated && !x.nodeFailed)) fallbacks.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: \`${r.hash}\`: ${(r.callsOnlyBecause ?? '').slice(0, 160)}`);
+  // (What a chain or a node chose, a revert's words or a preview's line among it, is written as code: scripts/summary-text.ts.)
+  for (const r of wrong) differing.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: ${said(r.hash, 70)}${r.bundle ? ` (operation ${Number(r.bundle.index) + 1} of ${Number(r.bundle.size)})` : ''}: ${r.differs!.map(d => d === 'outcome' ? `outcome differs${r.minedOutcome ? ` (as mined: ${said(r.minedOutcome, 200)})` : ''}` : d === 'gas' ? `gas ${Number(r.gas?.percent)}%` : `tokens ${said(r.tokenDiffs, 600)}`).join('; ')}${r.digest ? `\n  - ${said(r.digest, 700)}` : ''}`);
+  for (const r of rows.filter(x => x.warned)) warned.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: ${said(r.hash, 70)}${r.warned !== 'outcome' ? `: ${said(r.warned, 300)}` : ''}`);
+  for (const r of rows.filter(x => !x.whole && x.nodeFailed)) nodeFailures.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: ${said(r.hash, 70)}: ${said(r.callsOnlyBecause ?? '', 160)}`);
+  for (const r of rows.filter(x => !x.whole && !x.notSimulated && !x.nodeFailed)) fallbacks.push(`- ${CHAINS[m[1]] ?? m[1]} v${m[2]}: ${said(r.hash, 70)}: ${said(r.callsOnlyBecause ?? '', 160)}`);
 }
-console.log(`## UserOperation replays: ${total} operations${wrongTotal ? `, ${wrongTotal} differing from their receipts` : ', none differing from their receipts'}\n`);
-console.log(lines.join('\n'));
-if (differing.length) console.log(`\n### Previews that differed from what happened\n\n${differing.join('\n')}`);
-if (warned.length) console.log(`\n### Reported, not failed (an outcome that differed where an account reads its stand-in signature while running its calls, unless another reason is given)\n\n${warned.join('\n')}`);
-if (skips.size) console.log(`\n### Not replayed\n\n${[...skips].sort((a, b) => b[1] - a[1]).map(([why, n]) => `- ${n}: ${why}`).join('\n')}`);
-if (nodeFailures.length) console.log(`\n### Operations the node failed to simulate whole (its failure, not the stand-in's or the account's)\n\n${nodeFailures.slice(0, 40).join('\n')}${nodeFailures.length > 40 ? `\n- … and ${nodeFailures.length - 40} more` : ''}`);
-if (fallbacks.length) console.log(`\n### Operations whose calls were simulated alone (a signature shape the stand-in doesn't take, or a paymaster refusing)\n\n${fallbacks.slice(0, 40).join('\n')}${fallbacks.length > 40 ? `\n- … and ${fallbacks.length - 40} more` : ''}`);
+const skipped = [...skips].sort((a, b) => b[1] - a[1]).map(([why, n]) => `- ${Number(n)}: ${said(why, 300)}`);
+console.log(fitted(most => [
+  `## UserOperation replays: ${total} operations${wrongTotal ? `, ${wrongTotal} differing from their receipts` : ', none differing from their receipts'}\n`,
+  lines.join('\n'),
+  ...(differing.length ? [`\n### Previews that differed from what happened\n\n${listed(differing, most)}`] : []),
+  ...(warned.length ? [`\n### Reported, not failed (an outcome that differed where an account reads its stand-in signature while running its calls, unless another reason is given)\n\n${listed(warned, most)}`] : []),
+  ...(skipped.length ? [`\n### Not replayed\n\n${listed(skipped, most)}`] : []),
+  ...(nodeFailures.length ? [`\n### Operations the node failed to simulate whole (its failure, not the stand-in's or the account's)\n\n${listed(nodeFailures, most)}`] : []),
+  ...(fallbacks.length ? [`\n### Operations whose calls were simulated alone (a signature shape the stand-in doesn't take, or a paymaster refusing)\n\n${listed(fallbacks, most)}`] : []),
+].join('\n')));
