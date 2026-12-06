@@ -2,7 +2,8 @@ import { decodeAbiParameters, decodeErrorResult, encodeAbiParameters, keccak256,
 import { privateKeyToAccount } from 'viem/accounts';
 import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2 } from './chains.ts';
-import { answered, unsaid, withheld, withhold } from './upstream.ts';
+import { answered, NODE_ANSWER_MOST, readJson, unsaid, withheld, withhold } from './upstream.ts';
+import { Lapsing } from './rpc.ts';
 import { knownError } from './errors.ts';
 import { NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates, ProbeFailed, probeSimulate, ProbeUnsupported } from './simulation-probe.ts';
@@ -315,12 +316,15 @@ export class RpcSimulator implements Simulator {
    * runs otherwise failed them first and was asked again.
    */
   private roomyFor = new WeakMap<SimulationRequest[], Map<string, SimulationRequest[]>>();
-  /** Chains whose RPC answered "method not found" for eth_simulateV1 (e.g. HyperEVM's public RPC). */
-  private noSimulate = new Set<number>();
+  /**
+   * Chains whose RPC answered "method not found" for eth_simulateV1 (e.g. HyperEVM's public RPC). Each of these
+   * three is asked of the node again after ten minutes (Lapsing): what it said once it may not say of every call.
+   */
+  private noSimulate = new Lapsing<number>();
   /** ...and that also ignore eth_call state overrides: only success or failure can be checked. */
-  private noProbe = new Set<number>();
+  private noProbe = new Lapsing<number>();
   /** Chains whose node refused a call that names blob hashes (see buildable). */
-  private noBlobCalls = new Set<number>();
+  private noBlobCalls = new Lapsing<number>();
   /** `urls`: an RPC per chain. See RpcSimulatorOptions for the fallback simulator and replays. */
   constructor(urls: Record<number, string>, options: RpcSimulatorOptions = {}) {
     this.urls = urls;
@@ -797,10 +801,11 @@ export class RpcSimulator implements Simulator {
       if ((res.status === 429 || res.status >= 500) && await retry()) continue;
       if (!res.ok) {
         // A node that refuses says why in the body (a public node asked for a block it counts as archive answers 403).
-        const why = await res.json().then(b => (b as { error?: { message?: string } })?.error?.message, () => undefined);
+        const why = await readJson(res, 64 * 1024).then(b => (b as { error?: { message?: string } } | null)?.error?.message, () => undefined);
         throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${withheld(why)}` : ''}`);
       }
-      const body = answered(await res.json().catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } });
+      const body = answered(await readJson(res, NODE_ANSWER_MOST).catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } } | null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(`${method}: the node's answer is not a JSON-RPC answer`);
       if (body.error && (body.error.code === -32005 || body.error.code === 429 || (limitIsAnswer ? /rate limit|too many requests/i : RATE_LIMITED).test(body.error.message ?? '')) && await retry()) continue;
       if (body.error && /block not found|header not found|unknown block/i.test(body.error.message ?? '') && attempt < 3 && await retry()) continue;
       // An OP Stack block's transactions count against its DA footprint (Jovian), and a simulated block's calls do

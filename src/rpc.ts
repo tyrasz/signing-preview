@@ -1,4 +1,4 @@
-import { answered, unsaid, withhold } from './upstream.ts';
+import { answered, NODE_ANSWER_MOST, readJson, unsaid, withhold } from './upstream.ts';
 
 /** Minimal JSON-RPC client shared by token, proxy and ABI lookups. Read-only methods only. */
 export interface RpcClient {
@@ -11,6 +11,35 @@ export interface RpcClient {
  * contract. Anything else (timeout, HTTP error, rate limit) is transient and must not be cached as a negative result.
  */
 export const isRpcError = (e: unknown): boolean => !!e && typeof e === 'object' && 'rpcError' in e;
+
+/** How long a node is taken not to do what it once refused (Lapsing), before it is asked again. */
+export const ASK_AGAIN_MS = 10 * 60_000;
+
+/**
+ * What a node was found not to do (it has no eth_simulateV1, it ignores state overrides, it won't build a call with
+ * blob hashes, it has no eth_createAccessList), remembered for a time and then asked of it again.
+ *
+ * These were sets, added to and never taken from: for the life of the process. A node is found not to have a method
+ * by what it says when asked, and what refuses for another reason can say the same ("transaction type not
+ * supported", of one call, reads as a method that isn't; so does a gateway's backend that is a version behind the
+ * others). One such answer moved a chain onto the slower way, its previews made by the local EVM from then on, until
+ * the process was restarted, and nothing said so. Asked again every ten minutes, a node that has the method after
+ * all is back on it; one that hasn't costs a request.
+ */
+export class Lapsing<K> {
+  private until = new Map<K, number>();
+  private ms: number;
+  constructor(ms: number = ASK_AGAIN_MS) { this.ms = ms; }
+  has(key: K): boolean {
+    const until = this.until.get(key);
+    if (until === undefined) return false;
+    if (Date.now() < until) return true;
+    this.until.delete(key);
+    return false;
+  }
+  add(key: K): void { this.until.set(key, Date.now() + this.ms); }
+  clear(): void { this.until.clear(); }
+}
 
 /** A small TTL cache. Entries can shorten their own lifetime, so transient failures are retried soon. */
 export class TtlCache<T> {
@@ -70,7 +99,7 @@ export class JsonRpcClient implements RpcClient {
       // operation previewed as its calls alone (an Alchemy Modular Account on Ethereum, 2026-11-30, in an hour its
       // public node answered 503 now and then; a fresh operation of the same account validated).
       const passing = (res.status === 502 || res.status === 503 || res.status === 504) && attempt < Math.min(this.retries, 2);
-      const body = limited ? undefined : res.ok ? answered(await res.json().catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string } }) : undefined;
+      const body = limited ? undefined : res.ok ? answered(await readJson(res, NODE_ANSWER_MOST).catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string } } | null) : undefined;
       if (passing || ((limited || /rate limit|too many requests|invalid block height|header not found|block not found/i.test(body?.error?.message ?? '')) && attempt < this.retries)) {
         // As long as the node asks (Retry-After, up to 30 seconds), else twice as long each time; spread by a
         // quarter either way, so that callers refused together don't all come back together.
@@ -80,6 +109,8 @@ export class JsonRpcClient implements RpcClient {
         continue;
       }
       if (!res.ok) throw new Error(`${method}: HTTP ${res.status}`);
+      // (JSON that is no answer, `null` or a list: it was a TypeError where its error was looked for.)
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(`${method}: the node's answer is not a JSON-RPC answer`);
       if (body!.error && !/rate limit|too many requests/i.test(body!.error.message ?? '')) throw Object.assign(new Error(`${method}: ${body!.error.message ?? 'error'}`), { rpcError: body!.error });
       if (body!.error) throw new Error(`${method}: rate limited`);
       return body!.result;

@@ -14,7 +14,7 @@
 // - no answer, or one that is no chain ID: this request fails as the node's failure, and the next asks again.
 // `check()` asks them all at once, for a server to refuse to start on (src/cli.ts).
 import { CHAINS, chainName } from './chains.ts';
-import { withheld } from './upstream.ts';
+import { readJson, withheld } from './upstream.ts';
 
 /** A node configured for one chain that says it is on another. */
 export class WrongChain extends Error {
@@ -67,7 +67,7 @@ export function chainChecked(urls: Record<number, string>, fetchImpl: typeof fet
       await new Promise(r => setTimeout(r, 300 * 2 ** attempt));
     }
     if (!res.ok) throw new Error(`eth_chainId: HTTP ${res.status}`);
-    const body = await res.json() as { result?: unknown; error?: { message?: unknown } } | null;
+    const body = await readJson(res, 64 * 1024) as { result?: unknown; error?: { message?: unknown } } | null;
     const said = typeof body?.result === 'string' && /^0x[0-9a-f]{1,13}$/i.test(body.result) ? Number(body.result) : undefined;
     if (said === undefined) throw new Error(`eth_chainId: ${typeof body?.error?.message === 'string' ? body.error.message : 'the node gave no chain ID'}`);
     if (said !== chainId) throw new WrongChain(chainId, said);

@@ -21,7 +21,8 @@ import { createHash } from 'node:crypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { authorityOf } from './authorization.ts';
 import { builtinTokens, CHAINS, PERMIT2, PRECOMPILE_SCALE } from './chains.ts';
-import { answered, withheld, withhold } from './upstream.ts';
+import { answered, NODE_ANSWER_MOST, readJson, withheld, withhold } from './upstream.ts';
+import { Lapsing } from './rpc.ts';
 import { headerAfter, NEXT_BLOCK, nodeOverrides, priceFields, type StateChanges } from './block.ts';
 import { calldataCandidates } from './simulation-probe.ts';
 import { ACTIVATION_REGISTRY_CODE, B20_ASSET_CODE, B20_BOOTSTRAP_SLOT, B20_FACTORY_CODE, B20_STABLECOIN_CODE, POLICY_REGISTRY_CODE } from './b20-reference.ts';
@@ -1282,7 +1283,7 @@ class StateSource {
         // (Without where the node is, which a failed connection names: src/upstream.ts.)
         throw new Error(`state fetch failed: ${withheld(e instanceof Error ? e.message : String(e))}`);
       }
-      const body = res.ok ? answered(await res.json().catch(() => undefined) as unknown) : undefined;
+      const body = res.ok ? answered(await readJson(res, NODE_ANSWER_MOST).catch(() => undefined)) : undefined;
       // Rate limits, and load-balanced nodes a block behind ("invalid block height", reth's "block not found") are
       // worth retrying.
       const transient = /rate limit|too many requests|invalid block height|header not found|unknown block|block not found/i;
@@ -1312,8 +1313,8 @@ class StateSource {
 
 /** Chains whose RPC has no eth_createAccessList (HyperEVM's answers eth_call and state reads only). */
 const NO_ACCESS_LIST = new Set([999, 998]);
-/** RPCs that said they have no eth_createAccessList, for every call they were asked it for (Arbitrum One's public one). */
-const WITHOUT_ACCESS_LISTS = new Set<string>();
+/** RPCs that said they have no eth_createAccessList, for every call they were asked it for (Arbitrum One's public one). (Asked again after ten minutes: Lapsing.) */
+const WITHOUT_ACCESS_LISTS = new Lapsing<string>();
 
 /** Arbitrum's Stylus programs: WASM, compressed, behind the prefix 0xEFF000 (then the compression dictionary's byte). */
 export const isStylus = (code: Uint8Array) => code.length > 3 && code[0] === 0xef && code[1] === 0xf0 && code[2] === 0x00;
@@ -2190,8 +2191,8 @@ export class ForkSimulator implements Simulator {
     this.rules.set(chainId, { read: Date.now(), value });
     return value;
   }
-  /** Chains whose node has no eth_simulateV1: a replay's earlier transactions are run here instead. */
-  private noSimulate = new Set<number>();
+  /** Chains whose node has no eth_simulateV1: a replay's earlier transactions are run here instead. (Asked again after ten minutes: Lapsing.) */
+  private noSimulate = new Lapsing<number>();
   private opts: Required<Omit<ForkSimulatorOptions, 'profiles' | 'block' | 'header' | 'onRound'>> & Pick<ForkSimulatorOptions, 'block' | 'header' | 'onRound'> & { profiles: Record<number, ChainProfile> };
   /** Counters from the last simulation, for tuning and tests. */
   last?: { rounds: number; requests: number; ms: number; /** Calls the EVM ran, in all the rounds (a round resumed past one doesn't run it again). */ calls?: number; /** Views run around them (a balance, an allowance), in all the rounds. */ views?: number; trace?: StorageStep[] };

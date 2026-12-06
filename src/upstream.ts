@@ -99,3 +99,49 @@ export function answered<T>(body: T): T {
   if (Array.isArray(body)) body.forEach(one); else one(body);
   return body;
 }
+
+/** The most of a node's answer that is read: a block with its transactions, or all of a block's receipts, is a few MB. */
+export const NODE_ANSWER_MOST = 32 * 1024 * 1024;
+/** ...of a lookup service's (an ABI, with Etherscan the source beside it; a list of signatures; Hyperliquid's markets). */
+export const LOOKUP_ANSWER_MOST = 8 * 1024 * 1024;
+
+/** An answer longer than what is read of one: its text says the limit and nothing of the answer. */
+export class AnswerTooLarge extends Error {
+  constructor(most: number) {
+    super(`the answer was longer than the ${Math.round(most / (1024 * 1024))} MB read of one`);
+    this.name = 'AnswerTooLarge';
+  }
+}
+
+/**
+ * A service's answer, read as JSON, of which at most `most` bytes are read: a longer one is given up on where the
+ * limit is passed (AnswerTooLarge) and never parsed.
+ *
+ * `res.json()` reads whatever comes. An answer is the service's to size, and one of 150 MB from a node (an error page
+ * of a gateway's, a block of a chain this wasn't made for, a node that is not what it was set up as) took a previewer
+ * of 150 MB to 1.7 GB while it was parsed, for one request.
+ */
+export async function readJson(res: Response, most: number): Promise<unknown> {
+  const declared = Number(res.headers?.get?.('content-length') ?? NaN);
+  const reader = res.body?.getReader?.();
+  // (A fetch of the caller's own that answers with something else than a Response's stream is read as it gives it.)
+  if (!reader) {
+    if (declared > most) throw new AnswerTooLarge(most);
+    return res.json();
+  }
+  const give = () => void reader.cancel().catch(() => { /* already over */ });
+  if (declared > most) { give(); throw new AnswerTooLarge(most); }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > most) { give(); throw new AnswerTooLarge(most); }
+    chunks.push(value);
+  }
+  let all: Uint8Array;
+  if (chunks.length === 1) all = chunks[0];
+  else { all = new Uint8Array(size); let at = 0; for (const c of chunks) { all.set(c, at); at += c.byteLength; } }
+  return JSON.parse(new TextDecoder().decode(all));
+}

@@ -28,6 +28,41 @@ type RpcReceipt = {
   logs: { address: string; topics: string[]; data: string }[];
 };
 
+// What a node's answers have to be for what reads them here. They are typed as the JSON-RPC specification gives them
+// and were read as typed: a receipt with no `gasUsed`, a block whose `transactions` is no list or holds hashes where
+// transactions were asked for, a quantity that is no number, was a TypeError where it was read, the server's own
+// failure (`500`), for what is the node's (`503 UNAVAILABLE`). Each is held to its shape where it arrives.
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+/** A number as BigInt takes one: a quantity in hex, which is what the specification says, or in decimal. */
+const numeric = (v: unknown): boolean => (typeof v === 'string' && /^(?:0x[0-9a-f]{1,64}|\d{1,78})$/i.test(v)) || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
+const addressLike = (v: unknown): boolean => typeof v === 'string' && /^0x[0-9a-f]{40}$/i.test(v);
+const word32 = (v: unknown): boolean => typeof v === 'string' && /^0x[0-9a-f]{64}$/i.test(v);
+const bytesLike = (v: unknown): boolean => typeof v === 'string' && /^0x(?:[0-9a-f]{2})*$/i.test(v);
+const absentOr = (v: unknown, is: (v: unknown) => boolean): boolean => v === undefined || v === null || is(v);
+const everyOf = (v: unknown, is: (v: unknown) => boolean): boolean => Array.isArray(v) && v.every(is);
+const isTx = (t: unknown): t is RpcTx => isObject(t) && word32(t.hash) && addressLike(t.from) && absentOr(t.to, addressLike) && bytesLike(t.input) && numeric(t.value) && numeric(t.gas) && numeric(t.nonce)
+  && absentOr(t.blockNumber, numeric) && absentOr(t.transactionIndex, numeric) && absentOr(t.gasPrice, numeric) && absentOr(t.maxFeePerGas, numeric) && absentOr(t.maxPriorityFeePerGas, numeric) && absentOr(t.maxFeePerBlobGas, numeric)
+  && absentOr(t.accessList, l => everyOf(l, e => isObject(e) && addressLike(e.address) && everyOf(e.storageKeys, word32)))
+  && absentOr(t.blobVersionedHashes, l => everyOf(l, word32))
+  && absentOr(t.authorizationList, l => everyOf(l, a => isObject(a) && addressLike(a.address) && numeric(a.chainId) && numeric(a.nonce) && numeric(a.r) && numeric(a.s) && absentOr(a.yParity, numeric)));
+const isHeader = (h: unknown): h is RpcHeader => isObject(h) && numeric(h.number) && numeric(h.timestamp) && numeric(h.gasLimit) && addressLike(h.miner) && absentOr(h.baseFeePerGas, numeric) && absentOr(h.difficulty, numeric)
+  && absentOr(h.l1BlockNumber, numeric) && absentOr(h.mixHash, word32) && absentOr(h.slotNumber, numeric) && absentOr(h.parentBeaconBlockRoot, word32);
+/** What is read of every transaction of a block: where it is in it and whose it is (isSystem). */
+const isPlaced = (t: unknown): boolean => isObject(t) && word32(t.hash) && addressLike(t.from) && absentOr(t.to, addressLike) && numeric(t.transactionIndex) && absentOr(t.gasPrice, numeric);
+/**
+ * A block with its transactions in full. Those that are run are held to a transaction's whole shape where they are
+ * picked (`isTx`): a chain's own kinds, which aren't run, need not have what an account's transaction has.
+ */
+const isBlock = (b: unknown): b is RpcBlock => isHeader(b) && everyOf((b as { transactions?: unknown }).transactions, isPlaced);
+const isReceipt = (r: unknown): r is RpcReceipt & { transactionHash?: string } => isObject(r) && numeric(r.gasUsed) && absentOr(r.status, numeric) && absentOr(r.transactionHash, word32)
+  && everyOf(r.logs, l => isObject(l) && addressLike(l.address) && everyOf(l.topics, word32) && bytesLike(l.data))
+  && ['gasUsedForL1', 'l1Fee', 'operatorFeeScalar', 'operatorFeeConstant', 'effectiveGasPrice', 'blobGasUsed', 'blobGasPrice'].every(k => absentOr(r[k], numeric));
+/** A block's receipts as a node gave them: those that are receipts and say whose (nothing, where it gave no list). */
+const receiptsOf = (all: unknown): (RpcReceipt & { transactionHash: string })[] => (Array.isArray(all) ? all.filter((r): r is RpcReceipt & { transactionHash: string } => isReceipt(r) && typeof r.transactionHash === 'string') : []);
+
+/** The shapes above, for what checks them against chains' own nodes. */
+export const NODE_SHAPES = { tx: isTx, header: isHeader, block: isBlock, receipt: isReceipt };
+
 /** Why a transaction can't be replayed: `code` is INVALID_REQUEST, NOT_FOUND, PENDING, UNSUPPORTED or UNAVAILABLE. */
 export class ReplayError extends Error {
   code: 'INVALID_REQUEST' | 'NOT_FOUND' | 'PENDING' | 'UNSUPPORTED' | 'UNAVAILABLE';
@@ -79,8 +114,8 @@ async function sameSecond(chainId: number, block: RpcBlock, index: number, heade
   const earlierBlocks: RpcBlock[] = [];
   let n = BigInt(block.number) - 1n;
   for (;; n--) {
-    const b = await rpc.call(chainId, 'eth_getBlockByNumber', [tag(n), true]) as RpcBlock | null;
-    if (!b?.transactions) return undefined;
+    const b = await rpc.call(chainId, 'eth_getBlockByNumber', [tag(n), true]) as unknown;
+    if (!isBlock(b)) return undefined;
     if (BigInt(b.timestamp) !== time) break;
     if (earlierBlocks.length === 3) return undefined;
     earlierBlocks.unshift(b);
@@ -92,10 +127,11 @@ async function sameSecond(chainId: number, block: RpcBlock, index: number, heade
   const of = (b: RpcBlock, ts: RpcTx[]) => ts.filter(t => runs(t, b)).map(t => ({ t, own: isSystem(chainId, t, b) }));
   const kept = [...earlierBlocks.flatMap(b => of(b, b.transactions)), ...of(block, block.transactions.filter(t => Number(BigInt(t.transactionIndex)) < index))];
   const txs = kept.map(k => k.t);
+  if (!txs.every(isTx)) return undefined;
   // The blocks' receipts, read once: what each transaction used and logged.
   const receipts = once(async () => {
-    const all = await Promise.all([...earlierBlocks, block].map(b => rpc.call(chainId, 'eth_getBlockReceipts', [b.number]).catch(() => null))) as ((RpcReceipt & { transactionHash: string })[] | null)[];
-    const byHash = new Map(all.flatMap(r => (Array.isArray(r) ? r : [])).map(r => [r.transactionHash.toLowerCase(), r]));
+    const all = await Promise.all([...earlierBlocks, block].map(b => rpc.call(chainId, 'eth_getBlockReceipts', [b.number]).catch(() => null)));
+    const byHash = new Map(all.flatMap(receiptsOf).map(r => [r.transactionHash.toLowerCase(), r]));
     return txs.map(t => byHash.get(t.hash.toLowerCase()));
   });
   // What each used, for a node that adds up a block's gas limits (BlockAt.beforeUsed).
@@ -154,20 +190,31 @@ export async function replayContext(input: { chainId: number; hash: string }, de
     // (Given up on at the replay's own deadline, src/deadline.ts: said as that, not as the node's silence.)
     try { return await rpc.call(chainId, method, params) as T; } catch (e) { if (e instanceof Error && e.name === 'PreviewTimeout') throw e; throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node didn't answer ${method}: ${withheld(e instanceof Error ? e.message : String(e))}`); }
   };
+  /** The same, held to its shape: nothing (the node has none) or `what`. */
+  const readAs = async <T>(method: string, params: unknown[], is: (v: unknown) => v is T, what: string): Promise<T | null> => {
+    const answer = await read<unknown>(method, params);
+    if (answer === null || answer === undefined) return null;
+    if (!is(answer)) throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node answered ${method} with something that isn't ${what}, so the transaction can't be replayed from it.`);
+    return answer;
+  };
   // A public node is often several behind a load balancer, one of them a moment behind the others: a transaction
   // just mined, or its block or receipt, is asked for once more before it is said not to be there (two replays in 18
   // at Arbitrum One's tip were told there was no such transaction).
   const again = () => pause(REREAD_MS, deps);
-  const tx = await read<RpcTx | null>('eth_getTransactionByHash', [hash]) ?? await again().then(() => read<RpcTx | null>('eth_getTransactionByHash', [hash]));
+  const tx = await readAs('eth_getTransactionByHash', [hash], isTx, 'a transaction') ?? await again().then(() => readAs('eth_getTransactionByHash', [hash], isTx, 'a transaction'));
   if (!tx) throw new ReplayError('NOT_FOUND', `No transaction ${hash} on ${chainName(chainId)}.`);
-  if (!tx.blockNumber) throw new ReplayError('PENDING', 'The transaction isn\'t mined yet: there is nothing to replay. Preview it as a request instead.');
+  if (!tx.blockNumber || tx.transactionIndex === null || tx.transactionIndex === undefined) throw new ReplayError('PENDING', 'The transaction isn\'t mined yet: there is nothing to replay. Preview it as a request instead.');
   // Some public nodes refuse eth_getTransactionReceipt: the block's receipts have it too.
   const receiptOf = async () => {
-    try { return await rpc.call(chainId, 'eth_getTransactionReceipt', [hash]) as RpcReceipt | null; } catch {
-      return (await read<(RpcReceipt & { transactionHash: string })[] | null>('eth_getBlockReceipts', [tx.blockNumber]))?.find(r => r.transactionHash.toLowerCase() === hash.toLowerCase()) ?? null;
+    let one: unknown;
+    try { one = await rpc.call(chainId, 'eth_getTransactionReceipt', [hash]); } catch {
+      return receiptsOf(await read<unknown>('eth_getBlockReceipts', [tx.blockNumber])).find(r => r.transactionHash.toLowerCase() === hash.toLowerCase()) ?? null;
     }
+    if (one === null || one === undefined) return null;
+    if (!isReceipt(one)) throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node answered eth_getTransactionReceipt with something that isn't a receipt, so the transaction can't be replayed from it.`);
+    return one as RpcReceipt;
   };
-  const both = () => Promise.all([read<RpcBlock | null>('eth_getBlockByNumber', [tx.blockNumber, true]), receiptOf()]);
+  const both = () => Promise.all([readAs('eth_getBlockByNumber', [tx.blockNumber, true], isBlock, 'a block with its transactions'), receiptOf()]);
   let [block, receipt] = await both();
   if (!block?.transactions || !receipt) [block, receipt] = await again().then(both);
   if (!block?.transactions || !receipt) throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node has the transaction but not its block or receipt.`);
@@ -182,7 +229,7 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   // The block's blob base fee, for a call that reads it: what follows from its parent (a blob transaction's receipt has it too).
   const blobBaseFee = await blobBaseFeeAfter(rpc, chainId, parent) ?? (receipt.blobGasPrice !== undefined ? BigInt(receipt.blobGasPrice) : undefined);
   // A block in the same second as its parent (BNB Chain's often are) runs one second later: nodes take no other.
-  const before_ = await read<RpcHeader | null>('eth_getBlockByNumber', [parent, false]);
+  const before_ = await readAs('eth_getBlockByNumber', [parent, false], isHeader, 'a block');
   const { header, shifted } = afterParent(chainId, headerOf(chainId, block), BigInt(before_?.timestamp ?? '0x0'));
   // What the block had changed before this transaction. From Amsterdam on a block carries the list of it (its
   // access list, EIP-7928), so the state the transaction met is read, exactly, whatever came before it. Otherwise,
@@ -198,10 +245,11 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   // each is given far more than it uses), a node that adds them up won't run them as they are. What each earlier
   // one used can then be asked for (the block's receipts, read once and only then), to size a run on less gas each
   // (BlockAt.beforeUsed).
+  if (!state && !earlier.every(isTx)) throw new ReplayError('UNAVAILABLE', `${chainName(chainId)}'s node answered eth_getBlockByNumber with a transaction, before this one in its block, that isn't one that can be run, so the transaction can't be replayed from it.`);
   const over = !state && earlier.reduce((sum, t) => sum + BigInt(t.gas), BigInt(tx.gas)) > BigInt(block.gasLimit);
   let used: Promise<bigint[] | undefined> | undefined;
   const beforeUsed = () => used ??= rpc.call(chainId, 'eth_getBlockReceipts', [tx.blockNumber]).then(r => {
-    const byHash = new Map((Array.isArray(r) ? r as (RpcReceipt & { transactionHash: string })[] : []).map(r => [r.transactionHash.toLowerCase(), r]));
+    const byHash = new Map(receiptsOf(r).map(r => [r.transactionHash.toLowerCase(), r]));
     const all = earlier.map(t => { const r = byHash.get(t.hash.toLowerCase()); return r && BigInt(r.gasUsed) - BigInt(r.gasUsedForL1 ?? 0); });
     return all.every(u => u !== undefined) ? all as bigint[] : undefined;
   }, () => undefined);
@@ -210,7 +258,7 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   // worked out from the block's receipts, when asked for.
   const related = once(async () => {
     const all = await rpc.call(chainId, 'eth_getBlockReceipts', [tx.blockNumber]).catch(() => undefined);
-    const byHash = new Map((Array.isArray(all) ? all as (RpcReceipt & { transactionHash: string })[] : []).map(r => [r.transactionHash.toLowerCase(), r]));
+    const byHash = new Map(receiptsOf(all).map(r => [r.transactionHash.toLowerCase(), r]));
     const rows = earlier.map(t => { const r = byHash.get(t.hash.toLowerCase()); return r && { from: t.from, to: t.to ?? null, gasUsed: BigInt(r.gasUsed) - BigInt(r.gasUsedForL1 ?? 0), logs: r.logs, always: isSystem(chainId, t, block) }; });
     const limit = BigInt(block.gasLimit) / 2n;
     return rows.every(r => r !== undefined) ? relatedEarlier(rows as EarlierRow[], { from: tx.from, to: tx.to ?? null, logs: receipt.logs }, limit < RELATED_BUDGET ? limit : RELATED_BUDGET) : undefined;

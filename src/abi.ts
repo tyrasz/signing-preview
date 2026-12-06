@@ -2,7 +2,7 @@
 // signature databases are a fallback and are marked unverified, because different functions can share a selector.
 import { keccak256, toFunctionSelector, toFunctionSignature, toHex } from 'viem';
 import { isRpcError, TtlCache, type RpcClient } from './rpc.ts';
-import { withhold } from './upstream.ts';
+import { LOOKUP_ANSWER_MOST, readJson, withhold } from './upstream.ts';
 import type { AbiResolver, ContractAbi, SignatureCandidate, SignatureResolver } from './types.ts';
 
 export interface AbiSource {
@@ -86,7 +86,8 @@ export class SourcifyAbiSource implements AbiSource {
     const res = await this.fetchImpl(`${this.base}/v2/contract/${chainId}/${address}?fields=abi,compilation`, { signal: AbortSignal.timeout(8000) });
     if (res.status === 404 || res.status === 400) return null; // not verified, or a chain Sourcify doesn't support
     if (!res.ok) throw new Error(`Sourcify HTTP ${res.status}`);
-    const body = await res.json() as { abi?: unknown[]; compilation?: { name?: string }; match?: string | null };
+    const body = await readJson(res, LOOKUP_ANSWER_MOST) as { abi?: unknown[]; compilation?: { name?: string }; match?: string | null } | null;
+    if (!body || typeof body !== 'object') throw new Error('Sourcify: unexpected response');
     if (!Array.isArray(body.abi) || !body.match) return null;
     return { abi: body.abi, name: body.compilation?.name, source: `sourcify (${body.match})`, verified: true };
   }
@@ -107,7 +108,8 @@ export class EtherscanAbiSource implements AbiSource {
     const url = `${this.base}?chainid=${chainId}&module=contract&action=getsourcecode&address=${address}&apikey=${encodeURIComponent(this.apiKey)}`;
     const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`Etherscan HTTP ${res.status}`);
-    const body = await res.json() as { status?: string; result?: { ABI?: string; ContractName?: string }[] | string };
+    const body = await readJson(res, LOOKUP_ANSWER_MOST) as { status?: string; result?: { ABI?: string; ContractName?: string }[] | string } | null;
+    if (!body || typeof body !== 'object') throw new Error('Etherscan: unexpected response');
     // Rate limits and key errors come back as status "0" with a string result: transient, so throw.
     if (!Array.isArray(body.result)) throw new Error(`Etherscan: ${typeof body.result === 'string' ? body.result : 'unexpected response'}`);
     const row = body.result[0];
@@ -218,6 +220,13 @@ export class ContractAbiResolver implements AbiResolver {
 }
 
 /**
+ * What a signature database answered, as signatures: the strings among it, none longer than a signature is. (An
+ * answer of another shape threw where it was sorted, outside what a failed lookup is caught by, and the selector's
+ * lookups were then that failure for the hour a result is kept.)
+ */
+const signaturesOf = (found: unknown[]): string[] => found.filter((s): s is string => typeof s === 'string' && s.length > 0 && s.length <= 2000);
+
+/**
  * OpenChain signature database (https://openchain.xyz), with its spam filter on. Its `hasVerifiedContract` flag is
  * not used: spam collisions such as "permit8355429682040(address,uint256)" for 0xa9059cbb carry it too.
  */
@@ -231,8 +240,9 @@ export class OpenChainSignatures implements SignatureResolver {
   async lookup(selector: string): Promise<string[]> {
     const res = await this.fetchImpl(`${this.base}?function=${selector}&filter=true`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`OpenChain HTTP ${res.status}`);
-    const body = await res.json() as { ok?: boolean; result?: { function?: Record<string, { name: string }[] | null> } };
-    return (body.result?.function?.[selector.toLowerCase()] ?? []).map(x => x.name);
+    const body = await readJson(res, LOOKUP_ANSWER_MOST) as { ok?: boolean; result?: { function?: Record<string, { name: string }[] | null> } } | null;
+    const found = body?.result?.function?.[selector.toLowerCase()];
+    return signaturesOf(Array.isArray(found) ? found.map(x => x?.name) : []);
   }
   async candidates(selector: string): Promise<SignatureCandidate[]> {
     return (await this.lookup(selector)).map(signature => ({ signature, tier: 1, source: 'OpenChain' }));
@@ -254,8 +264,9 @@ export class FourByteSignatures implements SignatureResolver {
   async lookup(selector: string): Promise<string[]> {
     const res = await this.fetchImpl(`${this.base}?hex_signature=${selector}`, { signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`4byte HTTP ${res.status}`);
-    const body = await res.json() as { results?: { id?: number; text_signature: string }[] };
-    return [...(body.results ?? [])].sort((a, b) => (a.id ?? Infinity) - (b.id ?? Infinity)).map(x => x.text_signature);
+    const body = await readJson(res, LOOKUP_ANSWER_MOST) as { results?: { id?: number; text_signature: string }[] } | null;
+    const found = Array.isArray(body?.results) ? body.results.filter(x => x && typeof x === 'object') : [];
+    return signaturesOf([...found].sort((a, b) => (typeof a.id === 'number' ? a.id : Infinity) - (typeof b.id === 'number' ? b.id : Infinity)).map(x => x.text_signature));
   }
   async candidates(selector: string): Promise<SignatureCandidate[]> {
     return (await this.lookup(selector)).map(signature => ({ signature, tier: 2, ordered: true, source: '4byte' }));
