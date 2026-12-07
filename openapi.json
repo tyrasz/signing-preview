@@ -413,7 +413,7 @@
         ],
         "operationId": "health",
         "summary": "Liveness check",
-        "description": "The server is up. The `signing-preview` command also says what its previews are made from (`data`), which build is answering (`version`, and `build` where the deployment names its own), and in live mode how each configured chain's node stands (`nodes`, by chain ID): each node is asked which chain it is on before anything is read from it, and one that answers as another chain is not read from.",
+        "description": "The server is up: always `200` while it is, whatever else is so (for whether it should be sent requests, by status, see `/v1/ready`). The `signing-preview` command also says what its previews are made from (`data`), which build is answering (`version`, and `build` where the deployment names its own), and in live mode how each configured chain's node stands (`nodes`, by chain ID): each node is asked which chain it is on before anything is read from it, and one that answers as another chain is not read from.",
         "responses": {
           "200": {
             "description": "The server is up.",
@@ -453,6 +453,143 @@
                           "unreachable",
                           "wrong_chain"
                         ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ready": {
+      "get": {
+        "tags": [
+          "meta"
+        ],
+        "operationId": "ready",
+        "summary": "Readiness check",
+        "description": "Whether the server should be sent requests, said by status for a load balancer to read: `200`, or `503` with why. With no query it is ready unless it was asked to stop. The query says what the check requires besides: `data=live` that previews are made from chains and not from the demo's mock data (a deployment started without `SIGNING_PREVIEW_MODE=live` answers every request from mock data, and its health check says `ok`), and `chains` that each chain named has a node that said it is on that chain. A node that answered once counts from then on: this is whether the server was set up to read the chain, not whether its node answers now, which every instance behind the same node would fail together. A query the route doesn't take is refused (`400`), not read as nothing asked.",
+        "parameters": [
+          {
+            "name": "data",
+            "in": "query",
+            "required": false,
+            "description": "The data previews must be made from. `live`: a check for a deployment of real previews.",
+            "schema": {
+              "enum": [
+                "live",
+                "mock"
+              ]
+            }
+          },
+          {
+            "name": "chains",
+            "in": "query",
+            "required": false,
+            "description": "Chain IDs, separated by commas (32 at most): each must have a node configured that said it is on that chain.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,14}(,[1-9][0-9]{0,14}){0,31}$"
+            },
+            "example": "1,8453"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "status": {
+                      "const": "ready"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The query asks for something the check doesn't take (`INVALID_REQUEST`): a parameter other than `data` and `chains`, one given twice, a value that isn't one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenHost"
+          },
+          "503": {
+            "description": "Not ready (`NOT_READY`), and why: `stopping` (the server was asked to stop; the command goes on answering for `SIGNING_PREVIEW_DRAIN_MS` after it says so), `data` (the check asks for other data than the server answers with), and for a chain the check names `no_node`, `node_unchecked`, `node_unreachable` or `node_wrong_chain`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "why",
+                    "error"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "status": {
+                      "const": "not_ready"
+                    },
+                    "why": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "message"
+                        ],
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "enum": [
+                              "stopping",
+                              "data",
+                              "no_node",
+                              "node_unchecked",
+                              "node_unreachable",
+                              "node_wrong_chain"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          },
+                          "chainId": {
+                            "type": "integer",
+                            "description": "The chain the reason is about, where it is about one."
+                          }
+                        }
+                      }
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "const": "NOT_READY"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
                       }
                     }
                   }
@@ -1597,6 +1734,7 @@
                   "PENDING",
                   "UNSUPPORTED",
                   "UNAVAILABLE",
+                  "NOT_READY",
                   "BUSY",
                   "TIMEOUT",
                   "INTERNAL"

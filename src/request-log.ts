@@ -6,7 +6,7 @@ import { CHAINS } from './chains.ts';
 import type { Preview } from './types.ts';
 
 /** The routes the server has. A request's path is not kept: one that matched none of them is `other`. */
-export type RequestRoute = 'preview' | 'replay' | 'health' | 'openapi' | 'metrics' | 'samples' | 'demo' | 'preflight' | 'other';
+export type RequestRoute = 'preview' | 'replay' | 'health' | 'ready' | 'openapi' | 'metrics' | 'samples' | 'demo' | 'preflight' | 'other';
 
 /**
  * What a preview was, as kinds. Every value is one of a set this previewer has (a method it previews, a chain it

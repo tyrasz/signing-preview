@@ -9,6 +9,8 @@
 //   SIGNING_PREVIEW_MAX_CONCURRENT (16)  previews and replays worked on at once; as many wait, 5 s at most (503 BUSY)
 //   SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS (15000)  how long a request has to arrive (408 REQUEST_TIMEOUT)
 //   SIGNING_PREVIEW_BUILD          what the deployment calls its build (a commit, a tag): said by GET /v1/health and at start
+//   SIGNING_PREVIEW_DRAIN_MS (0)   asked to stop, how long it goes on answering while GET /v1/ready says 503, before it
+//                                  stops taking connections: the time a load balancer takes to stop sending to it
 //   SIGNING_PREVIEW_FORK_CACHE  live mode's local EVM cache (~/.cache/signing-preview/fork-cache.json; "off" for none):
 //                              saved within a minute of a simulation and when the command is asked to stop
 //   SIGNING_PREVIEW_LOG=json    a line of JSON on stdout for each request answered: route, status, time taken and, for a
@@ -17,7 +19,7 @@
 //   SIGNING_PREVIEW_METRICS=1   counts of the requests answered at GET /v1/metrics (Prometheus text format)
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createPreviewServer, liveSetup, LOOPBACK_HOSTS, MAX_CONCURRENT, packageVersion, PREVIEW_TIMEOUT_MS, RECEIVE_TIMEOUT_MS, REPLAY_TIMEOUT_MS } from './server.ts';
+import { createPreviewServer, liveSetup, LOOPBACK_HOSTS, MAX_CONCURRENT, packageVersion, PREVIEW_TIMEOUT_MS, readiness, RECEIVE_TIMEOUT_MS, REPLAY_TIMEOUT_MS } from './server.ts';
 import { chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { ChainedSignatures } from './abi.ts';
 import type { CheckedFetch } from './node-chain.ts';
@@ -75,6 +77,9 @@ const portAsked = process.env.PORT?.trim() || '8787';
 if (!/^\d{1,5}$/.test(portAsked) || Number(portAsked) > 65535) refuse(`PORT must be a port's number (it is ${JSON.stringify(portAsked.slice(0, 20))})`);
 const port = Number(portAsked);
 const host = process.env.HOST?.trim() || '127.0.0.1';
+const drainAsked = process.env.SIGNING_PREVIEW_DRAIN_MS?.trim() || '0';
+if (!/^\d{1,6}$/.test(drainAsked) || Number(drainAsked) > 600_000) refuse(`SIGNING_PREVIEW_DRAIN_MS must be a time in milliseconds, ten minutes at most (it is ${JSON.stringify(drainAsked.slice(0, 20))})`);
+const drainMs = Number(drainAsked);
 const LIMITS = { SIGNING_PREVIEW_TIMEOUT_MS: 'previewTimeoutMs', SIGNING_PREVIEW_REPLAY_TIMEOUT_MS: 'replayTimeoutMs', SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS: 'receiveTimeoutMs', SIGNING_PREVIEW_MAX_CONCURRENT: 'maxConcurrent' } as const;
 const limit = (name: keyof typeof LIMITS) => { const v = process.env[name]?.trim(); return v !== undefined && /^\d{1,9}$/.test(v) ? { [LIMITS[name]]: Number(v) } : {}; };
 // The names the server answers to. On loopback (the default) only this machine reaches it, and what it has to be kept
@@ -88,6 +93,7 @@ const loopback = /^(?:localhost|127(?:\.\d{1,3}){3}|::1|\[::1\])$/i.test(host);
 const allowedHosts = hostNames.includes('*') ? undefined : hostNames.length ? hostNames : loopback ? LOOPBACK_HOSTS : undefined;
 const log = process.env.SIGNING_PREVIEW_LOG === 'json';
 const line = (stream: NodeJS.WriteStream, record: object) => void stream.write(`${JSON.stringify(record)}\n`);
+let stopping = false;
 let server: ReturnType<typeof createPreviewServer>;
 try {
   server = createPreviewServer({
@@ -96,6 +102,9 @@ try {
   // What its previews are made from, and how each chain's node stands: a health check that can't tell mock data from
   // a chain's says "ok" of a deployment that isn't one.
   health: () => ({ data: mode, version, ...(build && { build }), ...(nodes && { nodes: nodes.states() }) }),
+  // Whether it should be sent requests, for a load balancer to ask by status (GET /v1/ready): not once it was asked
+  // to stop, and not where the check asks for other data or a chain's node that hasn't said it is that chain's.
+  ready: readiness({ data: mode, ...(nodes && { nodes }), stopping: () => stopping }),
   ...(log && { onRequest: entry => line(process.stdout, entry) }),
   ...(process.env.SIGNING_PREVIEW_LOG_ERRORS === '1' && { onError: (error, request) => line(process.stderr, { time: new Date().toISOString(), ...request, error: error instanceof Error ? error.stack ?? error.message : String(error) }) }),
   metrics: process.env.SIGNING_PREVIEW_METRICS === '1', ...(upstream && { upstream }),
@@ -107,21 +116,26 @@ server.on('error', e => refuse(`can't listen on ${host}:${port} (${(e as NodeJS.
 const limits = { previewTimeoutMs: PREVIEW_TIMEOUT_MS, replayTimeoutMs: REPLAY_TIMEOUT_MS, receiveTimeoutMs: RECEIVE_TIMEOUT_MS, maxConcurrent: MAX_CONCURRENT,
   ...limit('SIGNING_PREVIEW_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_REPLAY_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_RECEIVE_TIMEOUT_MS'), ...limit('SIGNING_PREVIEW_MAX_CONCURRENT') };
 const started = () => ({ event: 'listening', data: mode, version, ...(build && { build }), host, port, ...(allowedHosts && { allowedHosts }),
-  ...(nodes && { chains: Object.keys(nodes.states()).map(Number) }), limits, metrics: process.env.SIGNING_PREVIEW_METRICS === '1' });
+  ...(nodes && { chains: Object.keys(nodes.states()).map(Number) }), limits, ...(drainMs > 0 && { drainMs }), metrics: process.env.SIGNING_PREVIEW_METRICS === '1' });
 server.listen(port, host, () => (log ? line(process.stdout, { time: new Date().toISOString(), ...started() })
   : console.log(`signing-preview ${version}${build ? ` (build ${build})` : ''} (${mode} data) on http://${host}:${port}  ·  POST /v1/preview  ·  GET /v1/openapi.json`)));
 // Asked to stop (a deployment replacing it, Ctrl-C), it takes no new connections, lets the requests it has finish, and
 // ends; ten seconds on it ends whatever is left. (It had no handler: the process was killed with previews half
 // answered.) What the simulator's caches hold is saved to their file on the way out, so the next start is as fast as
 // this one had become. (They were saved only by a timer that a process ending doesn't wait for.)
-let stopping = false;
+//
+// From the moment it is asked, GET /v1/ready answers 503. With SIGNING_PREVIEW_DRAIN_MS it goes on taking
+// connections and answering for that long first: what is in front of it stops sending when its readiness check
+// fails, which takes it a check or two, and requests sent meanwhile to a server that had closed were refused.
 const end = () => { fork?.persist(); process.exit(0); };
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
     if (stopping) process.exit(1);
     stopping = true;
-    server.close(end);
-    server.closeIdleConnections();
-    setTimeout(end, 10_000).unref();
+    setTimeout(() => {
+      server.close(end);
+      server.closeIdleConnections();
+      setTimeout(end, 10_000).unref();
+    }, drainMs);
   });
 }

@@ -8,7 +8,7 @@ import { previewRequest } from './preview.ts';
 import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
 import { ReplayError, replayTransaction } from './replay.ts';
 import { RequestError } from './evm/transaction.ts';
-import { EVM_RPCS, StaticTokenRegistry } from './chains.ts';
+import { CHAINS, chainName, EVM_RPCS, StaticTokenRegistry } from './chains.ts';
 import { chainChecked, type CheckedFetch } from './node-chain.ts';
 import { paced, type NodeCounts, type Paced, type PaceOptions } from './node-pace.ts';
 import { HttpHyperliquidInfo, INFO_URLS } from './hyperliquid/info.ts';
@@ -64,6 +64,13 @@ export interface ServerOptions {
    * node stands (the command says `{ data, nodes }`: src/cli.ts). It is as open as the other routes.
    */
   health?: () => Record<string, unknown>;
+  /**
+   * Why the server shouldn't be sent requests now, for `GET /v1/ready` to answer by status: nothing (200), or the
+   * reasons (503), given what the check asks (its query: ReadyAsked). The command's is `readiness` below. Without
+   * it the server is ready while it listens, and of what a check asks it says what it was built with: `demoData`
+   * for the data (where that is given), and for each chain whether `deps` have a node for it.
+   */
+  ready?: (asked: ReadyAsked) => NotReady[] | Promise<NotReady[]>;
   /**
    * How long a preview may take (ms; default PREVIEW_TIMEOUT_MS, 0 for no limit): when it is up, the preview says
    * what it has (previewRequest's `timeoutMs`), and one that still can't is answered `504 TIMEOUT`. A preview on a
@@ -189,6 +196,85 @@ const seen = new WeakMap<ServerResponse, Seen>();
 const note = (res: ServerResponse): Seen => seen.get(res) ?? { route: 'other', requestBytes: 0, responseBytes: 0 };
 const HTTP_METHODS = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
 
+/**
+ * What a readiness check asks for (the query of `GET /v1/ready`): the data previews must be made from, and chains
+ * whose node must have said it is on that chain. Nothing asked: only that the server is not stopping.
+ */
+export interface ReadyAsked { data?: 'live' | 'mock'; chains?: number[] }
+/** One reason a server is not ready. `code`: stopping, data, no_node, node_unchecked, node_unreachable, node_wrong_chain. */
+export interface NotReady { code: string; message: string; chainId?: number }
+
+const STOPPING: NotReady = { code: 'stopping', message: 'The server was asked to stop: it finishes the requests it has, and should be sent no more.' };
+
+/**
+ * Whether a server should be sent requests, as ServerOptions.ready takes it: from what its previews are made of
+ * (`data`), how each chain's node stands (`nodes`: liveSetup's), and whether it was asked to stop (`stopping`).
+ *
+ * It is ready unless it is stopping, or the check asks for what it isn't: other data than it answers with (a
+ * deployment started without SIGNING_PREVIEW_MODE=live answers every request from mock data, and says "ok"), or a
+ * chain whose node hasn't said it is on that chain (none configured, not asked yet, not answering when asked, or
+ * on another chain). A node that answered once is `ok` from then on: this is whether the server was set up to
+ * read the chain, not whether the node answers now. (A node's passing failure is every instance's at once, and a
+ * check that failed on it would take them all out together; the previews say what they couldn't read.)
+ *
+ * A node that hasn't answered is asked again from here, `askAgainMs` apart at most (5 s): a server kept out of
+ * rotation is sent no previews, and it was a preview that asked again.
+ */
+export function readiness(of: { data?: 'live' | 'mock'; nodes?: Pick<CheckedFetch, 'states' | 'check'>; stopping?: () => boolean; askAgainMs?: number }): (asked: ReadyAsked) => NotReady[] {
+  let askedAt = -Infinity;
+  const named = (chainId: number) => (CHAINS[chainId] ? `${chainName(chainId)} (chain ${chainId})` : `chain ${chainId}`);
+  return asked => {
+    const why: NotReady[] = [];
+    if (of.stopping?.()) why.push(STOPPING);
+    if (asked.data !== undefined && asked.data !== of.data) why.push({ code: 'data', message: of.data ? `The check asks for ${asked.data} data, and this server answers with ${of.data} data.` : `The check asks for ${asked.data} data, and this server doesn't say what its previews are made from.` });
+    const states = of.nodes?.states() ?? {};
+    let again = false;
+    for (const chainId of asked.chains ?? []) {
+      const state = states[chainId];
+      if (state === 'ok') continue;
+      if (state === undefined) why.push({ code: 'no_node', chainId, message: `No node is configured for ${named(chainId)}.` });
+      else if (state === 'wrong_chain') why.push({ code: 'node_wrong_chain', chainId, message: `The node configured for ${named(chainId)} says it is on another chain: nothing is read from it.` });
+      else {
+        again = true;
+        why.push({ code: `node_${state}`, chainId, message: state === 'unchecked' ? `The node for ${named(chainId)} hasn't been asked which chain it is on yet.` : `The node for ${named(chainId)} didn't say which chain it is on when last asked.` });
+      }
+    }
+    if (again && of.nodes && Date.now() - askedAt >= (of.askAgainMs ?? 5_000)) {
+      askedAt = Date.now();
+      void of.nodes.check().catch(() => { /* how each stands is read from states() */ });
+    }
+    return why;
+  };
+}
+
+/**
+ * What the query of `GET /v1/ready` asks, or what is wrong with it. A check that is mistyped is refused, not
+ * passed: "?data=Live" read as nothing asked would answer 200 for a server on mock data.
+ */
+function readyAsked(url: URL): ReadyAsked | string {
+  const asked: ReadyAsked = {}, given = new Set<string>();
+  for (const [key, value] of url.searchParams) {
+    if (key !== 'data' && key !== 'chains') return 'The check takes "data" (live or mock) and "chains" (chain IDs, separated by commas), and nothing else';
+    if (given.has(key)) return `"${key}" is given twice`;
+    given.add(key);
+    if (key === 'data') {
+      if (value !== 'live' && value !== 'mock') return '"data" must be "live" or "mock"';
+      asked.data = value;
+    } else {
+      const ids = value.split(',');
+      if (ids.length > 32 || !ids.every(id => /^[1-9]\d{0,14}$/.test(id))) return '"chains" must be chain IDs separated by commas, 32 at most';
+      asked.chains = [...new Set(ids.map(Number))];
+    }
+  }
+  return asked;
+}
+
+/** A readiness check's answer from a server that wasn't given one (ServerOptions.ready): by what it was built with. */
+function readyAsBuilt(options: ServerOptions, asked: ReadyAsked): NotReady[] {
+  const states = Object.fromEntries((asked.chains ?? []).filter(id => options.deps.rpc?.has(id)).map(id => [id, 'ok' as const]));
+  return readiness({ data: options.demoData, nodes: { states: () => states, check: async () => [] } })(asked);
+}
+
 export function createPreviewServer(options: ServerOptions) {
   // (Set as a header on every answer: a value a header can't hold, a trailing carriage return from a file of
   // variables say, threw there, outside any request's own handling, and ended the process at its first request.)
@@ -203,7 +289,7 @@ export function createPreviewServer(options: ServerOptions) {
   // A request that isn't read here (a GET's body, one to no route) has Node's limits, set to the same: the headers
   // within the time, the whole within twice it, looked at often enough to hold either to a few seconds.
   const within = receiveMs > 0 && Number.isFinite(receiveMs) ? { headersTimeout: receiveMs, requestTimeout: 2 * receiveMs, connectionsCheckingInterval: Math.min(30_000, Math.max(1_000, Math.round(receiveMs / 3))) } : {};
-  return createServer(within, async (req, res) => {
+  const server = createServer(within, async (req, res) => {
     const arrived = Date.now(), started = performance.now(), id = randomUUID();
     const s: Seen = { route: 'other', requestBytes: 0, responseBytes: 0 };
     seen.set(res, s);
@@ -236,6 +322,16 @@ export function createPreviewServer(options: ServerOptions) {
       try { url = new URL(req.url ?? '/', 'http://localhost'); } catch { return json(res, 400, { error: { code: 'INVALID_REQUEST', message: 'The request\'s target is not a path' } }); }
       if (req.method === 'OPTIONS' && at('preflight')) return void res.writeHead(204).end();
       if (req.method === 'GET' && url.pathname === '/v1/health' && at('health')) return json(res, 200, { ...options.health?.(), status: 'ok' });
+      if (req.method === 'GET' && url.pathname === '/v1/ready' && at('ready')) {
+        const asked = readyAsked(url);
+        if (typeof asked === 'string') return json(res, 400, { error: { code: 'INVALID_REQUEST', message: asked } });
+        // (A server that no longer listens is stopping, whoever stopped it; without `ready`, see ServerOptions.)
+        const own = options.ready ? await options.ready(asked) : readyAsBuilt(options, asked);
+        const why = [...(server.listening || own.some(w => w.code === 'stopping') ? [] : [STOPPING]), ...own];
+        res.setHeader('cache-control', 'no-store');
+        if (!why.length) return json(res, 200, { status: 'ready' });
+        return json(res, 503, { status: 'not_ready', why, error: { code: 'NOT_READY', message: `Not ready: ${why.map(w => w.message).join(' ')}` } });
+      }
       if (req.method === 'GET' && url.pathname === '/v1/openapi.json' && at('openapi')) return json(res, 200, openApiDocument());
       if (req.method === 'GET' && url.pathname === '/v1/metrics' && metrics && at('metrics')) return text(res, 200, metrics.text({ inFlight, working: turns.working, waiting: turns.waiting, nodes: options.upstream?.() }), 'text/plain; version=0.0.4; charset=utf-8');
       if (req.method === 'POST' && url.pathname === '/v1/preview' && at('preview')) return await handlePreview(req, res, options.deps, { latest: options.previewTimeoutMs ?? PREVIEW_TIMEOUT_MS, past: options.replayTimeoutMs ?? REPLAY_TIMEOUT_MS, receive: receiveMs }, turns);
@@ -252,6 +348,7 @@ export function createPreviewServer(options: ServerOptions) {
       if (!res.headersSent) json(res, 500, { error: { code: 'INTERNAL', message: `Internal error (request ${id})` } });
     }
   });
+  return server;
 }
 
 /**

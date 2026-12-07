@@ -69,6 +69,7 @@ curl -s localhost:8787/v1/preview -H 'content-type: application/json' -d '{
 | `GET /v1/openapi.json` | The OpenAPI 3.1 document for this API. |
 | `POST /v1/replay` | Body `{ chainId, hash, trace? }` returns a `Preview` of a mined transaction, run again where it ran (see [Replaying a mined transaction](#replaying-a-mined-transaction)). `404 NOT_FOUND`, `409 PENDING`, `422 UNSUPPORTED` (the chain's own transactions), `503 UNAVAILABLE` (no RPC for the chain), `504 TIMEOUT` (not read and run within 120 seconds). A transaction, block or receipt the node didn't have is asked for once more a second later before it is said not to be there: a public node behind a load balancer can be a moment behind the newest block. |
 | `GET /v1/health` | Liveness check: `{"status":"ok"}`. The command adds what its previews are made from, which build is answering and how each chain's node stands: `{"data":"live","version":"0.1.0","build":"3f9c2ab","nodes":{"1":"ok","8453":"unreachable"},"status":"ok"}`. |
+| `GET /v1/ready` | Readiness check, said by status: `200 {"status":"ready"}`, or `503` with why. The query says what the check requires: `?data=live` that previews are made from chains and not from mock data, `?chains=1,8453` that each of those chains has a node that said it is that chain's. See [Whether to send it requests](#whether-to-send-it-requests). |
 | `GET /v1/metrics` | Counts of the requests answered, in Prometheus's text format, when the server is started with them (`SIGNING_PREVIEW_METRICS=1`); `404` otherwise. See [Logs and counts](#logs-and-counts). |
 | `GET /v1/samples` | The demo's mock requests. |
 
@@ -882,11 +883,31 @@ A previewer started wrong answers like one started right. Each of these was a de
 - **A URL that isn't one.** `ETHEREUM_RPC_URL=eth-mainnet.example/v2/<key>`, without its `https://`, was a node that never answered, and each preview's error quoted it. It is refused at start, by the variable's name and not its value.
 - **A mode mistyped.** `SIGNING_PREVIEW_MODE=Live`, or `production`, served mock data: every request answered as if a chain had been read. Unset or `mock` is mock data, `live` is live, and anything else is refused.
 - **Live mode with no node.** With no RPC URL set there was no simulator at all, and a preview said nothing of it: "Send 1,000,000 USDC", attention none. There is now always one, covering no chain, so a call that runs code says at caution that it wasn't simulated and that this previewer has no node for its chain; and the command says so once on stderr.
-- **A health check that can't tell.** `GET /v1/health` said `{"status":"ok"}` of all of the above. The command's now says `data` (`mock` or `live`) and, in live mode, `nodes`: each configured chain's node as `ok`, `unchecked`, `unreachable` or `wrong_chain`. A deployment's check can require `"data":"live"` and the chains it means to serve.
+- **A health check that can't tell.** `GET /v1/health` said `{"status":"ok"}` of all of the above. The command's now says `data` (`mock` or `live`) and, in live mode, `nodes`: each configured chain's node as `ok`, `unchecked`, `unreachable` or `wrong_chain`. A check that reads the answer can require `"data":"live"` and the chains it means to serve; one that reads only the status asks `GET /v1/ready` ([Whether to send it requests](#whether-to-send-it-requests)).
 - **Which build is answering.** Nothing said: during a rollout, or when two instances answer the same request differently, that is the first thing asked. The health check's answer has the package's `version`, and `build` where the deployment names its own (`SIGNING_PREVIEW_BUILD`: a commit, a tag, an image's). Both are in the line written at start, which with `SIGNING_PREVIEW_LOG=json` is a record of what the command started as: `{"time":"2026-12-06T17:03:22.419Z","event":"listening","data":"live","version":"0.1.0","build":"3f9c2ab","host":"0.0.0.0","port":8787,"chains":[1,8453],"limits":{"previewTimeoutMs":30000,"replayTimeoutMs":120000,"receiveTimeoutMs":15000,"maxConcurrent":16},"metrics":true}`, the limits as resolved.
 - **`CORS_ORIGIN`, `PORT`.** An origin a header can't hold (a list of two, a line break inside it) ended the process at its first request: it is refused at start, and spaces or a trailing carriage return round it are dropped. An empty `PORT` was port 0, any free port: it is 8787, and one that is no port's number is refused.
 
 A refusal is one line on stderr and exit status 78. Asked to stop (`SIGTERM`, `SIGINT`), the command takes no new connections, lets the requests it has finish, and ends; ten seconds on it ends regardless. A log reader that has gone away (`| head`) no longer ends it.
+
+### Whether to send it requests
+
+`GET /v1/health` answers `200` while the process is up, whatever else is so, and what is so is in its body. A load balancer or an orchestrator reads the status and not the body: to it, a server started without `SIGNING_PREVIEW_MODE=live` (which answers every request from mock data), one whose node never answered, and one that was asked to stop a second ago were all healthy. `GET /v1/ready` says it by status (2026-12-07):
+
+| Check | `200` when |
+|---|---|
+| `GET /v1/ready` | the server has not been asked to stop |
+| `GET /v1/ready?data=live` | and its previews are made from chains, not mock data |
+| `GET /v1/ready?data=live&chains=1,8453` | and the nodes for Ethereum and Base have each said they are on that chain |
+
+Otherwise `503`, with why: `{"status":"not_ready","why":[{"code":"node_unreachable","chainId":8453,"message":"The node for Base (chain 8453) didn't say which chain it is on when last asked."}],"error":{"code":"NOT_READY","message":"Not ready: …"}}`. The codes are `stopping`, `data`, and for a chain the check names `no_node`, `node_unchecked`, `node_unreachable` and `node_wrong_chain`.
+
+- **Point a deployment of real previews at `?data=live`.** Mock data is the command's default, and a plain `/v1/ready` says a mock server is ready, as it is for a demo. Add `chains` for the chains the deployment is for.
+- **A check that is mistyped is refused, not passed.** `?data=Live`, `?chain=1`, a parameter given twice: `400 INVALID_REQUEST`. Read as nothing asked, each would answer `200` for the server the check was written to keep out.
+- **`chains` is whether the server was set up to read the chain, not whether its node answers now.** A node counts once it has said it is on its chain, and from then on. A node's passing failure is every instance's at once: a check that failed on it would take them all out together, where each would have answered with previews that say what they couldn't read. The node's state now is in [the counts](#logs-and-counts) (`signing_preview_node_requests_total`).
+- **A node that hadn't answered is asked again by the check**, five seconds apart at most. It was asked again by the next preview that needed it, and a server kept out of rotation is sent none.
+- **Stopping.** From the moment it is asked to stop the command answers `503`. With `SIGNING_PREVIEW_DRAIN_MS` it goes on taking connections and answering for that long before it stops listening: what is in front of it stops sending once its check fails, which takes it a check or two, and requests it sent meanwhile to a server that had already closed were refused. Set it to a little more than the check's interval times the failures it waits for; `0`, the default, stops as before.
+- It answers under the same `Host` allow-list as every route (`403 FORBIDDEN_HOST`): a check that asks under the instance's address needs that address in `ALLOWED_HOSTS`. It is recorded and counted as route `ready`.
+- As a library, `createPreviewServer({ ready })` takes the check (`readiness({ data, nodes, stopping })` is the command's); without it the server is ready while it listens, and answers a check's `data` from `demoData` and its `chains` from whether `deps` have a node for each.
 
 | Variable | Effect |
 |---|---|
@@ -904,6 +925,7 @@ A refusal is one line on stderr and exit status 78. Asked to stop (`SIGTERM`, `S
 | `SIGNING_PREVIEW_LOG_ERRORS=1` | For each `500`, what was thrown, on stderr. Its message can quote the request. |
 | `SIGNING_PREVIEW_METRICS=1` | Counts of the requests answered at `GET /v1/metrics`. |
 | `SIGNING_PREVIEW_BUILD` | What the deployment calls its build (a commit, a tag): up to 80 letters, digits and `. _ + : @ / -`. Said by `GET /v1/health` (`build`, beside the package's `version`) and in the line written at start. |
+| `SIGNING_PREVIEW_DRAIN_MS` | Asked to stop, how long the command goes on answering while `GET /v1/ready` says `503`, before it stops taking connections (milliseconds, `0` by default, ten minutes at most). See [Whether to send it requests](#whether-to-send-it-requests). |
 | `SIGNING_PREVIEW_FORK_CACHE` | A file that keeps the local EVM's caches (contract code, last values seen) across restarts. The CLI uses `~/.cache/signing-preview/fork-cache.json` unless set (under `XDG_CACHE_HOME` in place of `~/.cache` where that is set); `off` for none. It is written within a minute of a simulation and when the command is asked to stop, for its owner alone to read (mode 0600). One that can't be read as a cache file is said on stderr and left out. |
 
 `liveDependencies()` was run against Ethereum, Arbitrum One and HyperEVM, with Sourcify, OpenChain and 4byte, on 2026-11-04. Token metadata, proxy detection, verified-ABI and signature decoding and simulation all worked. A first preview of an uncached contract took 0.4–1.8 s. The `/info` client is checked live by `npm run verify:live`.
