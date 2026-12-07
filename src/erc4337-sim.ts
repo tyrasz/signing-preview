@@ -3480,7 +3480,7 @@ export class NodeFailure extends Error {
   passing: boolean;
   constructor(message: string, passing: boolean) { super(message.slice(0, 300)); this.name = 'NodeFailure'; this.passing = passing; }
 }
-const PASSING_FAILURE = /HTTP (429|5\d\d)|rate.?limit|too many requests|capacity|overload|busy|time(d)? ?out|aborted|fetch failed|socket|ECONNRESET|ETIMEDOUT|EAI_AGAIN|network|header not found|unexpected result/i;
+export const PASSING_FAILURE = /HTTP (429|5\d\d)|rate.?limit|too many requests|capacity|overload|busy|time(d)? ?out|aborted|fetch failed|socket|ECONNRESET|ETIMEDOUT|EAI_AGAIN|network|header not found|unexpected result/i;
 /** How long a passing failure waits before it is asked again (once: the client has retried it already). */
 const NODE_RETRY_MS = 2000;
 /**

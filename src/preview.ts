@@ -9,7 +9,7 @@ import { blockText, namedBlock, parseBlock, pinLatest, type Pinned } from './blo
 import { batchRefusal, decodeRevert, withoutRefused } from './simulation.ts';
 import { addUsdValues } from './prices.ts';
 import { deadline, DEADLINE_GRACE_MS, PreviewTimeout } from './deadline.ts';
-import { leftOutMessage, sparing } from './allowance.ts';
+import { leftOutMessage, namedAtTop, notReadMessage, sparing } from './allowance.ts';
 import { noTrace, tracePreviews, type TraceEnv } from './evm/trace.ts';
 import type { Decoded } from './evm/common.ts';
 import { approvalChanges, approvalWarnings, effectOf, netChanges, nftChanges, pricedNote, roomFor } from './evm/effects.ts';
@@ -66,7 +66,9 @@ const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
  * that no longer wants the answer: a dialog closed, a connection gone.
  *
  * A preview looks up 64 contracts and 64 function selectors, and says so of a request that names more
- * (`lookups_limited`, src/allowance.ts). `options.lookups` is another allowance; Infinity for none.
+ * (`lookups_limited`, src/allowance.ts). It reads 64 addresses on the chain for itself besides the request's own
+ * account and target, 512 times in all, and says so of one that takes more (`reads_limited`). `options.lookups` is another allowance (of contracts, selectors and
+ * addresses, with eight reads for each); Infinity for none.
  */
 export async function previewRequest(request: SigningRequest, context: PreviewContext = {}, deps: Dependencies = {}, options: { timeoutMs?: number; signal?: AbortSignal; lookups?: number } = {}): Promise<Preview> {
   const ms = options.timeoutMs, signal = options.signal;
@@ -100,7 +102,7 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   if (given(context.origin) && typeof context.origin !== 'string') throw new RequestError('context.origin must be text');
   // What a request names is looked up to an allowance (src/allowance.ts), and names others chose (a token's symbol,
   // a contract's name) are read fit to show (src/names.ts).
-  const spared = sparing(deps, lookups);
+  const spared = sparing(deps, lookups, { own: namedAtTop(request, context) });
   deps = presentable(spared.deps);
   // A past block named for the simulation (PreviewContext.block) is read once, by whichever simulation needs it first.
   let ctx = context;
@@ -134,6 +136,12 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   const left = spared.left();
   if (left.contracts + left.selectors > 0) {
     preview.warnings.push({ severity: 'caution', code: 'lookups_limited', message: leftOutMessage(left) });
+    if (preview.attention === 'none' || preview.attention === 'info') preview.attention = 'caution';
+  }
+  // And what wasn't read of the chain, for one whose preview takes more reads than a preview makes. A check that
+  // rests on a read says for itself that it wasn't made, as when a node fails: this says the request is why.
+  if (left.reads > 0) {
+    preview.warnings.push({ severity: 'caution', code: 'reads_limited', message: notReadMessage(left) });
     if (preview.attention === 'none' || preview.attention === 'info') preview.attention = 'caution';
   }
   // Prices as of then: a replay's block, or the block named.
