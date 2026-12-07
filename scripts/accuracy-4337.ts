@@ -569,6 +569,7 @@ async function replay(item: string): Promise<void> {
   const simulator = { simulate: (q: SimulationRequest) => noted([q], node.simulate(atBundlePrice(q))), simulateBatch: (qs: SimulationRequest[]) => noted(qs, node.simulateBatch(qs.map(atBundlePrice))),
     // (The local EVM: from the state before the bundle where the block's access list gives it, else from the block
     // before, running the block's earlier transactions first, as the node does, within LOCAL_REPLAY_MS.)
+    traces: () => true,
     trace: (qs: SimulationRequest[]) => {
       localRuns.asked++;
       return noted(qs, LOCAL.trace(qs.map(q => warmed({ ...atBundlePrice(q), at: replayAt() })), state ? undefined : { budgetMs: LOCAL_REPLAY_MS })

@@ -1619,6 +1619,18 @@ test('A signature of someone else’s that the calls check costs what the precom
   const v = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBesideFailing(fork, new Error('fetch failed: https://node.example/v2/a-key')));
   assert.match(v.warnings.find(w => w.code === 'userop_gas_unchecked')?.message ?? '', /that run didn't finish \(it failed\)\./);
   assert.ok(!JSON.stringify(v).includes('node.example'));
+  // A simulator that answers such a run with nothing (as the node's does one that failed or ran out of time), and
+  // says it has a local EVM for the chain: unchecked too. One that says it has none isn't asked, and one that doesn't
+  // say is taken to have none (Simulator.trace's null): neither is marked.
+  const asked: number[] = [];
+  const silent = (traces?: boolean): Dependencies => { const node = nodeBeside(fork, false); return { ...node, simulator: { ...node.simulator!, trace: async () => { asked.push(1); return null; }, ...(traces !== undefined && { traces: () => traces }) } }; };
+  assert.deepEqual((await ran(enough, silent(true))).unpriced, { failed: 'no reason given', why: 'no answer' });
+  assert.equal(asked.length, 1);
+  assert.equal((await ran(enough, silent(false))).unpriced, undefined);
+  assert.equal(asked.length, 1, 'not asked where it says it has no local EVM');
+  assert.equal((await ran(enough, silent())).unpriced, undefined);
+  const x = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, silent(true));
+  assert.match(x.warnings.find(w => w.code === 'userop_gas_unchecked')?.message ?? '', /that run didn't finish \(it failed or ran out of time\)\./);
   // With no local EVM to ask, nothing was to be checked: the node's failure is told as it always was.
   const w = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBeside(fork, false));
   assert.ok(codes(w).includes('userop_execution_reverts') && !codes(w).includes('userop_gas_unchecked'), codes(w).join());

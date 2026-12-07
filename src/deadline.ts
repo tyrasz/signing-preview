@@ -106,6 +106,7 @@ export function deadline(deps: Dependencies, ms: number): { deps: Dependencies; 
     ...(sim.covers && { covers: (chainId: number) => sim.covers!(chainId) }),
     ...(sim.simulateBatch && { simulateBatch: rs => (up() ? late() : within(sim.simulateBatch!(rs.map(stamped)))) }),
     ...(sim.trace && { trace: (rs, options) => (up() ? late() : within(sim.trace!(rs.map(stamped), options))) }),
+    ...(sim.traces && { traces: (chainId: number) => sim.traces!(chainId) }),
   };
   const cancel = () => {
     if (gone.signal.aborted) return;

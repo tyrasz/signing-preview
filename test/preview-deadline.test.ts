@@ -184,6 +184,10 @@ test('The previewer\'s own pauses end at the deadline: a node failing in passing
   const held = withDeadline({}, 200).until!;
   assert.ok(held >= now + 200 && held <= now + 260, `until ${held - now} ms from now`);
   assert.equal(withDeadline({ until: 5 }, 200).until, 5);
+  // A simulator's word on what it covers and what it can trace goes through with it.
+  const worded = withDeadline({ simulator: { simulate: async () => null, trace: async () => null, covers: (chainId: number) => chainId === 1, traces: (chainId: number) => chainId === 10 } }, 200).simulator!;
+  assert.deepEqual([worded.covers?.(1), worded.covers?.(10), worded.traces?.(1), worded.traces?.(10)], [true, false, false, true]);
+  assert.equal(withDeadline({ simulator: { simulate: async () => null, trace: async () => null } }, 200).simulator!.traces, undefined);
 });
 
 test('The server answers within its time: a preview with what it has, a replay with 504', async () => {

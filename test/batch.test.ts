@@ -354,6 +354,15 @@ test('A batch of more calls than a node takes in one simulation is run by the lo
   assert.deepEqual([results?.length, results?.every(r => r.status === 'success'), ran, asked.includes('eth_simulateV1')], [31, true, [31], false]);
 });
 
+test('The node’s simulator says whether a local EVM is set up to trace a chain’s calls', () => {
+  // (What a preview goes by where it asked for a run there and got none: a run that failed, or nothing to ask.)
+  const fork = (trace: boolean) => ({ covers: (chainId: number) => chainId === 42161, simulate: async () => null, ...(trace && { trace: async () => null }) });
+  assert.equal(new RpcSimulator({ 42161: 'http://rpc.invalid' }, { fork: fork(true) as never }).traces(42161), true);
+  assert.equal(new RpcSimulator({ 42161: 'http://rpc.invalid', 1: 'http://rpc.invalid' }, { fork: fork(true) as never }).traces(1), false);
+  assert.equal(new RpcSimulator({ 42161: 'http://rpc.invalid' }, { fork: fork(false) as never }).traces(42161), false);
+  assert.equal(new RpcSimulator({ 42161: 'http://rpc.invalid' }).traces(42161), false);
+});
+
 test('From Amsterdam on, a call on a gas limit over the cap is run by the local EVM: the node’s simulation counts that gas otherwise', async () => {
   // Sepolia's node gives the whole limit as ordinary gas when it simulates, where the chain keeps what is over
   // 16,777,216 back for new state: a creation mined on a limit of 36,147,392 (35,861,609 used) reverted there.

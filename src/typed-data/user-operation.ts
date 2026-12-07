@@ -199,7 +199,7 @@ const MODULE_TYPES: Record<string, string> = { 1: 'validator', 2: 'executor', 3:
 /** Warnings that already say what a rejection code does. */
 const REJECTION_COVERED: Record<string, string> = { AA21: 'userop_cannot_prefund', AA25: 'userop_nonce_used' };
 /** Why the local EVM's run of a failure the node reported wasn't had (OperationRun's `unpriced`), in a preview's words. */
-const NOT_HAD = { 'rate limited': "the chain's node rate limited the reads it needs", 'out of time': 'it ran out of time', failed: 'it failed' } as const;
+const NOT_HAD = { 'rate limited': "the chain's node rate limited the reads it needs", 'out of time': 'it ran out of time', failed: 'it failed', 'no answer': 'it failed or ran out of time' } as const;
 
 /**
  * The chain's node failed the whole operation's simulation (NodeFailure): what the preview then shows (its calls alone,

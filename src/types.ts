@@ -716,6 +716,13 @@ export interface Simulator {
    */
   trace?(requests: SimulationRequest[], options?: { /** How long the tracing run may take, over the simulator's own default. */ budgetMs?: number }): Promise<SimulationResult[] | null>;
   /**
+   * Whether `trace` has a local EVM to run calls in on that chain. A simulator that says so is taken at its word
+   * where a run was asked of it and none came back: with one, the run failed or ran out of time, and a preview that
+   * needed it says it went unanswered; with none, there was nothing to ask. One that doesn't say is taken to have
+   * had nothing to ask (trace's null).
+   */
+  traces?(chainId: number): boolean;
+  /**
    * Simulates calls in order in one block, each seeing the state the previous ones left (EIP-5792 batches, e.g.
    * approve then swap). Resolves one result per call, or null when this simulator does not cover the chain.
    * Simulators without it can't preview later batch calls faithfully, so only the first call is simulated.

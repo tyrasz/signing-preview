@@ -3464,9 +3464,10 @@ export interface OperationRun {
   /**
    * The chain's node failed the operation where gas decides (`failed`, as for `tight`) and the local EVM's run of it,
    * which would say whether the node's surcharge is why, wasn't had (`why`: the node rate limited its reads, it ran
-   * out of time, or it failed; in fixed words, nothing of the node's). This run is the node's failing one, unchecked.
+   * out of time, it failed, or it gave no answer, which is how a simulator says either of the last two; in fixed
+   * words, nothing of the node's). This run is the node's failing one, unchecked.
    */
-  unpriced?: { failed: string; why: 'rate limited' | 'out of time' | 'failed' };
+  unpriced?: { failed: string; why: 'rate limited' | 'out of time' | 'failed' | 'no answer' };
   /** The `after` calls' results. */
   after?: SimulationResult[];
   /** What was simulated for `result` (and the `after` calls): for tracing it. */
@@ -3973,7 +3974,7 @@ const OVER_GAS_LIMIT = /^AA(26|36|40|41)\b|^AA33 reverted( \(or OOG\))?$/;
  * precompile's price is less by what the stand-in spent (ForkSimulator, forwardingGas), so the check costs its
  * caller what it will. The run, where it goes through; the node's marked `unpriced` where the local EVM's wasn't
  * had; null otherwise (the node's stands: the failure isn't the stand-in's), or where the first run was the local
- * EVM's already, or there is no local EVM to ask. (As for withStateReservoir, the two runs can be
+ * EVM's already, or there is no local EVM to ask (no Simulator.trace, or one whose `traces` says none for the chain). (As for withStateReservoir, the two runs can be
  * a block apart.) Every failing run of a node's is run so, not only those that used up their gas: a call inside
  * given a gas limit of its own (a Safe's safeTxGas, a hook's allowance) runs short the same way, on any call gas limit.
  */
@@ -3982,13 +3983,17 @@ async function atPrecompilePrice(op: OperationInput, deps: Dependencies, run: Op
   const failed = run.rejected !== undefined ? (OVER_GAS_LIMIT.test(run.rejected) ? run.rejected : undefined) : run.executed || run.postOpReverted ? undefined : run.revertReason ?? 'no reason given';
   if (failed === undefined || !sim?.trace || !req || !version || run.result.basis === 'fork') return null;
   if (!Object.values(req.stateOverrides ?? {}).some(o => o.forwardingGas)) return null;
+  // (A simulator that has no local EVM for this chain, and says so: nothing to ask.)
+  if (sim.traces?.(op.chainId) === false) return null;
   // A run that wasn't had says nothing of the failure: the node's stands, marked as unchecked (`unpriced`). Before,
   // it stood as if checked: on Arbitrum One (2026-12-07, the scheduled replays) the public node rate limited the
   // local EVM's reads (HTTP 429), and an operation on a call gas limit of 192,104 that was mined succeeding was
   // previewed, flatly, as one whose calls fail.
   let again: OperationRun | null;
   try { again = await runOperation(op, localSimulator(sim), req, version); } catch (e) { return { ...run, unpriced: { failed, why: notHad(e) } }; }
-  if (!again) return { ...run, unpriced: { failed, why: 'failed' } };
+  // No answer: from a simulator that says it has a local EVM for this chain, a run that failed or ran out of time
+  // (RpcSimulator.trace gives null for both); from one that doesn't say, nothing to ask (Simulator.trace's null).
+  if (!again) return sim.traces?.(op.chainId) ? { ...run, unpriced: { failed, why: 'no answer' } } : null;
   // Refused by the node: any run the EntryPoint takes (its calls may still fail, as that run says). Calls that failed
   // on the node: a run in which they, and the paymaster's charge after them, go through.
   if (again.rejected || (run.rejected === undefined && (!again.executed || again.postOpReverted))) return null;

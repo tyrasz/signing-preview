@@ -351,6 +351,8 @@ export class RpcSimulator implements Simulator {
    * The calls traced in the local EVM (Simulator.trace), within the budget given to it on chains it answers for;
    * null without one that covers the chain, or when it fails or runs out of time.
    */
+  /** Whether a local EVM is set up to trace calls on that chain (Simulator.traces). */
+  traces(chainId: number): boolean { return !!this.fork?.covers(chainId) && !!this.fork.trace; }
   async trace(reqs: SimulationRequest[], options?: { budgetMs?: number }): Promise<SimulationResult[] | null> {
     if (!reqs.length || !this.fork?.covers(reqs[0].chainId) || !this.fork.trace) return null;
     let timer: ReturnType<typeof setTimeout> | undefined;
