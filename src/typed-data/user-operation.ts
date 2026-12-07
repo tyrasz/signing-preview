@@ -198,6 +198,8 @@ const MODULE_INSTALLED = '0xd21d0b289f126c4b473ea641963e766833c2f13866e4ff480abd
 const MODULE_TYPES: Record<string, string> = { 1: 'validator', 2: 'executor', 3: 'fallback handler', 4: 'hook' };
 /** Warnings that already say what a rejection code does. */
 const REJECTION_COVERED: Record<string, string> = { AA21: 'userop_cannot_prefund', AA25: 'userop_nonce_used' };
+/** Why the local EVM's run of a failure the node reported wasn't had (OperationRun's `unpriced`), in a preview's words. */
+const NOT_HAD = { 'rate limited': "the chain's node rate limited the reads it needs", 'out of time': 'it ran out of time', failed: 'it failed' } as const;
 
 /**
  * The chain's node failed the whole operation's simulation (NodeFailure): what the preview then shows (its calls alone,
@@ -260,6 +262,7 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
     const asThem = origin && !origin.bundler && origin.tried && origin.rejected.startsWith(code)
       ? ` It fails the same way sent by ${origin.of ? `the busiest ${origin.tried === 1 ? '' : `${origin.tried} `}of the ${origin.of} bundlers` : origin.tried === 1 ? 'the bundler' : `each of the ${origin.tried} bundlers`} that recently ${sent}.` : '';
     if (!REJECTION_COVERED[code] || !b.warnings.some(w => w.code === REJECTION_COVERED[code])) b.warn('caution', 'userop_rejected', `Bundlers would reject this operation: ${REJECTIONS[code] ?? 'the EntryPoint refuses it'} (${run.rejected}).${asThem} Nothing it does happens unless that changes.`);
+    if (run.unpriced) b.warn('info', 'userop_gas_unchecked', `That refusal is the chain's node's simulation's, which charges about 200 gas more than the chain will for each signature of someone else's that validation checks (a paymaster's, a cosigner's). Such a refusal is run again in the local EVM, which charges for them what the chain does, and that run didn't finish (${NOT_HAD[run.unpriced.why]}). So if the operation's verification gas limits have almost nothing to spare, it can be accepted where this says it is refused.`);
     return null;
   }
   const sim = run.result;
@@ -317,6 +320,9 @@ export async function reportRun(run: OperationRun | null, u: Pick<Operation, 'se
     // (OperationRun's stateGasShort). Whether it does is its bundler's choice, so the failing run is the one shown.
     if (run.stateGasShort) b.warn('caution', 'userop_needs_state_gas', `The operation's calls run out of gas for the new state they write. They go through only in a bundle whose transaction carries gas beyond the ${ORDINARY_GAS_CAP.toLocaleString('en-US')} a transaction's code runs on: from Amsterdam on such gas pays for new state only, and whether a bundle carries it is its bundler's choice (on Sepolia some do and some don't). What is shown is the operation in a bundle that carries none.`);
   }
+  // The chain's node failed its calls and the local EVM's run, which says whether the node's surcharge for passing
+  // signatures on is why, wasn't had (OperationRun's `unpriced`): the failure above is unchecked, and says so.
+  if (run.unpriced && !run.executed && !run.postOpReverted) b.warn('info', 'userop_gas_unchecked', `That the calls fail is the chain's node's simulation's word, and it charges about 200 gas more than the chain will for each signature of someone else's the calls check (a signed quote, a permit). Such a failure is run again in the local EVM, which charges for them what the chain does, and that run didn't finish (${NOT_HAD[run.unpriced.why]}). So if the calls have almost no gas to spare, they can go through where this says they fail.`);
   // The chain's node failed it where gas decides, and the local EVM's run, shown here, goes through (OperationRun's
   // `tight`): the node's simulation charges about 200 gas more than the chain will for each signature that isn't the
   // stand-in's, and the operation's limits have no room for that. So they have next to none for anything else.

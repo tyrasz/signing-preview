@@ -1542,6 +1542,12 @@ function nodeBeside(fork: ForkSimulator, local: boolean): Dependencies {
   const simulate = async (q: SimulationRequest) => { const r = await fork.simulate(full(q)); if (!r) return r; const { basis: _, ...rest } = r; return rest as SimulationResult; };
   return { ...deps, simulator: { simulate, ...(local && { trace: (qs: SimulationRequest[]) => fork.trace(qs) }) } };
 }
+/** That node beside a local EVM whose runs aren't had: asking for one throws `e`, as the fork simulator does. */
+function nodeBesideFailing(fork: ForkSimulator, e: Error): Dependencies {
+  const node = nodeBeside(fork, false);
+  return { ...node, simulator: { ...node.simulator!, trace: async () => { throw e; } } };
+}
+const RATE_LIMITED = new Error('state fetch failed: HTTP 429 ""'), TIMED_OUT = Object.assign(new Error('the simulation needed more than 30000 ms'), { name: 'ForkTimeout' });
 
 test('A signature of someone else’s that the calls check costs what the precompile does; a node’s run that fails for the 200 gas more is run again in the local EVM', async () => {
   const { keccak256, encodeAbiParameters, parseAbiParameters } = await import('viem');
@@ -1593,6 +1599,29 @@ test('A signature of someone else’s that the calls check costs what the precom
   const roomy = operation({ callData });
   const q = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(roomy, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: roomy } }, both);
   assert.ok(!codes(q).includes('userop_gas_tight') && !codes(q).includes('userop_execution_reverts'), codes(q).join());
+
+  // The local EVM's run not had (its node rate limiting its reads, as Arbitrum One's public node did the scheduled
+  // replays of 2026-12-07): the node's failing run stands, marked as one nothing checked, with why in fixed words.
+  const limited = await ran(enough, nodeBesideFailing(fork, RATE_LIMITED));
+  assert.ok(!limited.executed && !limited.tight && limited.result.basis !== 'fork');
+  assert.deepEqual(limited.unpriced, { failed: 'no reason given', why: 'rate limited' });
+  assert.equal((await ran(enough, nodeBesideFailing(fork, TIMED_OUT))).unpriced?.why, 'out of time');
+  assert.equal((await ran(enough, nodeBesideFailing(fork, new Error('fetch failed: https://node.example/v2/a-key')))).unpriced?.why, 'failed');
+  // A run that goes through on the node asks for none, and one the local EVM fails too is checked: neither is marked.
+  assert.equal((await ran(onNode, nodeBesideFailing(fork, RATE_LIMITED))).unpriced, undefined);
+  assert.equal(short.unpriced, undefined);
+  // The preview still says the calls fail, and that this is the node's word, unchecked. Nothing of the error is in it.
+  const u = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBesideFailing(fork, RATE_LIMITED));
+  assert.ok(codes(u).includes('userop_execution_reverts') && !codes(u).includes('userop_gas_tight'), codes(u).join());
+  const unchecked = u.warnings.find(w => w.code === 'userop_gas_unchecked');
+  assert.equal(unchecked?.severity, 'info');
+  assert.match(unchecked?.message ?? '', /^That the calls fail is the chain's node's simulation's word, and it charges about 200 gas more than the chain will for each signature of someone else's the calls check .* that run didn't finish \(the chain's node rate limited the reads it needs\)\. So if the calls have almost no gas to spare, they can go through where this says they fail\.$/);
+  const v = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBesideFailing(fork, new Error('fetch failed: https://node.example/v2/a-key')));
+  assert.match(v.warnings.find(w => w.code === 'userop_gas_unchecked')?.message ?? '', /that run didn't finish \(it failed\)\./);
+  assert.ok(!JSON.stringify(v).includes('node.example'));
+  // With no local EVM to ask, nothing was to be checked: the node's failure is told as it always was.
+  const w = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBeside(fork, false));
+  assert.ok(codes(w).includes('userop_execution_reverts') && !codes(w).includes('userop_gas_unchecked'), codes(w).join());
 });
 
 test('A paymaster’s signature on a verification gas limit with nothing to spare: the node’s refusal is run again at the precompile’s price', async () => {
@@ -1623,6 +1652,14 @@ test('A paymaster’s signature on a verification gas limit with nothing to spar
   assert.ok(!codes(p).includes('userop_rejected'), codes(p).join());
   assert.match(p.warnings.find(w => w.code === 'userop_gas_tight')?.message ?? '', /^The operation's verification gas limits have almost nothing to spare\. The chain's node refuses it \(AA3[36] [^)]*\): .* there the operation is accepted\. A bundler whose own simulation counts a little more refuses it\.$/);
   assert.deepEqual(usdcChange(p), ['out 50']);
+
+  // The local EVM's run not had: the node's refusal stands, marked as unchecked, and the preview says so after it.
+  const limited = await simulateOperation(input(enough), nodeBesideFailing(fork, TIMED_OUT));
+  assert.match(limited?.rejected ?? '', /^AA3[36]/);
+  assert.deepEqual(limited?.unpriced, { failed: limited?.rejected, why: 'out of time' });
+  const u = await previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, nodeBesideFailing(fork, TIMED_OUT));
+  assert.deepEqual(codes(u).filter(c => /userop_(rejected|gas_)/.test(c)), ['userop_rejected', 'userop_gas_unchecked']);
+  assert.match(u.warnings.find(w => w.code === 'userop_gas_unchecked')?.message ?? '', /^That refusal is the chain's node's simulation's, which charges about 200 gas more than the chain will for each signature of someone else's that validation checks .* that run didn't finish \(it ran out of time\)\. So if the operation's verification gas limits have almost nothing to spare, it can be accepted where this says it is refused\.$/);
 });
 
 test('The cosigned EIP-7702 delegate’s third deployment: the first’s layout, with its own module and cosigner', async () => {

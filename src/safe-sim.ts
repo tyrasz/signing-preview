@@ -70,6 +70,8 @@ export interface SafeRun {
    * checks it itself (Zeal's signer), the assertion then a real one by a passkey made up for the run.
    */
   passkey?: boolean | 'inline';
+  /** That assertion's form was assumed, none of the owner's having been found (zealStandIn's `assumed`): its check's gas is the assumed form's. */
+  formAssumed?: boolean;
 }
 
 const word = (v: string | bigint) => (typeof v === 'bigint' ? v.toString(16) : v.toLowerCase().replace(/^0x/, '')).padStart(64, '0');
@@ -380,12 +382,13 @@ export function zealFormIn(signatures: Hex, owner: string): ZealForm | undefined
  * Safe's signatures, an assertion by the stand-in passkey in the form its wallet last signed in (from the Safe's latest
  * earlier operation through one of `entryPoints`, its signatures `signaturesAt` bytes in; else ZEAL_DEFAULT_FORM),
  * and what the run needs: zealSignerStandIn at the signer's implementation, its real code moved, warm as a
- * moved precompile is (the implementation itself stays cold, as on-chain). The challenge is what the owner is asked
+ * moved precompile is (the implementation itself stays cold, as on-chain); `assumed` where the form is the default,
+ * no earlier one having been found (zealFormAssumed says so in a preview). The challenge is what the owner is asked
  * about: Safe 1.5.0 passes the hash itself (isValidSignature(bytes32), whose challenge is its keccak256), earlier
  * Safes the data whose hash it is (the challenge is the hash). Null when the owner is neither a deployed signer of
  * Zeal's implementation nor the signer a deploying Safe's setup creates (`initCode`), or the code can't be read.
  */
-export async function zealStandIn(deps: Dependencies, chainId: number, owner: string, opts: { safe: string; hash: Hex; singleton?: string; initCode?: string; entryPoints?: string[]; signaturesAt?: number }): Promise<{ contract: Hex; stateOverrides: NonNullable<SimulationRequest['stateOverrides']>; warm: string[] } | null> {
+export async function zealStandIn(deps: Dependencies, chainId: number, owner: string, opts: { safe: string; hash: Hex; singleton?: string; initCode?: string; entryPoints?: string[]; signaturesAt?: number }): Promise<{ contract: Hex; stateOverrides: NonNullable<SimulationRequest['stateOverrides']>; warm: string[]; assumed: boolean } | null> {
   const rpc = deps.rpc;
   if (!rpc?.has(chainId)) return null;
   owner = owner.toLowerCase();
@@ -415,8 +418,16 @@ export async function zealStandIn(deps: Dependencies, chainId: number, owner: st
     if (form) break;
   }
   const challenge = singleton && SAFE_SINGLETONS[singleton.toLowerCase()]?.startsWith('Safe 1.5') ? keccak256(opts.hash) : opts.hash;
-  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED] };
+  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED], assumed: !form };
 }
+/**
+ * What a preview says where the form of a Zeal passkey's assertion was assumed (zealStandIn's `assumed`): which of
+ * Zeal's apps the owner signs in sets what its check costs, and nothing showed it. The figures are a signer's
+ * isValidSignature in each form (ZEAL_DEFAULT_FORM, on Arbitrum One; on OP Mainnet, 2026-12-07, 311,685 gas in the
+ * Android app's form and 348,173 in the site's: a Safe's operation there, the owner's first in the node's reach,
+ * signed in the Android app, came out 7.9% over its receipt in the site's form).
+ */
+export const zealFormAssumed = (deploys: boolean) => `Which of Zeal's apps this owner's passkey signs in isn't known: ${deploys ? 'the Safe is being deployed' : "no earlier operation it signed for the Safe was found in the blocks the chain's node serves"}. Its signature is stood in for in the form of Zeal's site (passkey.zealwallet.com), as about half of Zeal's passkeys sign their first operation. The owner's check costs by the form: signed in Zeal's Android app, the operation takes about 16,000 to 36,000 gas less than shown; in its browser extension, about 223,000 more.`;
 /** The EntryPoints whose operations a Safe's 4337 modules run (v0.6 for Safe4337Module v0.2.0, Zeal's; v0.7 for v0.3.0), where its owner's last assertion is looked for. */
 const SAFE_OP_ENTRY_POINTS = ['0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', '0x0000000071727de22e5e9d8baf0edac6f37da032'];
 
@@ -444,7 +455,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
   const call = async (data: Hex) => (opts.at && !opts.at.required ? read(data, opts.at.block).catch(() => read(data, 'latest')) : read(data, opts.at?.block ?? 'latest'));
   const before = config(await Promise.all(reads(safe).map(r => call(r.data).catch(() => undefined))));
   if (!before || before.partial) return null; // not a readable Safe
-  let exec: SimulationRequest, signedByPasskey: SafeRun['passkey'] = false, approved = 0, keyLists = 0;
+  let exec: SimulationRequest, signedByPasskey: SafeRun['passkey'] = false, formAssumed = false, approved = 0, keyLists = 0;
   if (opts.request) exec = { ...opts.request, account: safe, ...(given && { stateOverrides: mergeOverrides(given, opts.request.stateOverrides) }) };
   else {
     // The transaction's hash at the Safe's current nonce, as execTransaction computes it.
@@ -475,7 +486,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     keyLists = thresholdSigners(before.owners, before.threshold, executor).filter(o => keyed.has(o)).length;
     const standIn = ecdsaStandIn(ownKey ?? executor, hash, chainId, approvals.cosigners);
     if (passkey) signedByPasskey = true;
-    else if (zeal) signedByPasskey = 'inline';
+    else if (zeal) { signedByPasskey = 'inline'; formAssumed = zeal.assumed; }
     exec = { chainId, from: executor, account: safe, to: safe, value: 0n, accessList: [...standIn.accessList!, ...(passkey?.accessList ?? []), ...(zeal?.warm ?? []).map(address => ({ address, storageKeys: [] }))],
       stateOverrides: mergeOverrides(given, { ...standIn.stateOverrides, ...passkey?.stateOverrides, ...zeal?.stateOverrides, ...(Object.keys(stateDiff).length && { [safe]: { stateDiff } }) }),
       data: encodeFunctionData({ abi: ABI, functionName: 'execTransaction', args: [t.to as Hex, t.value, t.data, t.operation, t.safeTxGas, t.baseGas, t.gasPrice, t.gasToken as Hex, t.refundReceiver as Hex, signatures] }) };
@@ -552,7 +563,7 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     const read = there && config(there.map(r => (r.status === 'success' ? r.returnData as Hex : undefined)));
     if (read && !read.partial) was = read;
   }
-  return { result, executed, before: was, after, ...(priced && { priced }), ...(funded && { funded }), ...(approved && { approved }), ...(keyLists && { keyLists }), requests, ...(signedByPasskey && { passkey: signedByPasskey }) };
+  return { result, executed, before: was, after, ...(priced && { priced }), ...(funded && { funded }), ...(approved && { approved }), ...(keyLists && { keyLists }), requests, ...(signedByPasskey && { passkey: signedByPasskey }), ...(formAssumed && { formAssumed }) };
 }
 
 const SAFE_FACTORY = parseAbi([

@@ -638,6 +638,32 @@ test('A Zeal passkey owner is recognized deployed (its proxy’s implementation)
   // hash. Safe 1.5.0 asks isValidSignature(bytes32 hash): its keccak256.
   assert.equal(challengeOf(deployed!.contract), hash);
   assert.equal(challengeOf((await zealStandIn(deps(SIGNER), 1, OWNER, { safe: SAFE, hash, singleton: SAFE_150 }))!.contract), keccak256(hash));
+  // No earlier operation of the Safe's to show which of Zeal's apps the owner signs in: the form is the site's, and
+  // the stand-in says it was assumed (a preview then says so, with what the other apps' forms cost).
+  const originOf = (contract: Hex) => hexToString(decodeAbiParameters([{ type: 'bytes' }, { type: 'bytes' }, { type: 'uint256' }, { type: 'uint256[2]' }], contract)[1]).match(/"origin":"([^"]*)"/)?.[1];
+  assert.equal(deployed?.assumed, true);
+  assert.equal(originOf(deployed!.contract), 'https://passkey.zealwallet.com');
+  // With one the owner signed (through the EntryPoint, its signatures after the module's 12 bytes of validity), in
+  // Zeal's Android app: the stand-in is in that form, and nothing is assumed. (OP Mainnet, 2026-12-07: a Safe whose
+  // owner signed there, with no earlier operation in the node's reach, came out 7.9% over its receipt in the site's.)
+  const { safeSignatures, zealAssertion } = await import('../src/safe-sim.ts');
+  const ANDROID = 'android:apk-key-hash:agY2kcQcEUA_2HxGSV_nwMzgCrpgZ8tky1JaJwbOQSE', EP06 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', SIGNED = '0x5afe0000000000000000000000000000000051de';
+  const android = { authenticatorData: `0x${'ac'.repeat(32)}1d00000000` as Hex, clientDataJSON: `{"type":"webauthn.get","challenge":"${'A'.repeat(43)}","origin":"${ANDROID}","crossOrigin":false}`, challengeOffset: 36 };
+  const HANDLE_OPS_V06 = parseAbi(['function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, uint256 callGasLimit, uint256 verificationGasLimit, uint256 preVerificationGas, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)']);
+  const bundle = encodeFunctionData({ abi: HANDLE_OPS_V06, functionName: 'handleOps', args: [[{ sender: SIGNED, nonce: 1n, initCode: '0x', callData: '0x', callGasLimit: 0n, verificationGasLimit: 0n, preVerificationGas: 0n, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x',
+    signature: concatHex([`0x${'00'.repeat(12)}`, safeSignatures([{ owner: OWNER, contract: zealAssertion(keccak256('0x02'), android) }])]) }], BOB as Hex] });
+  const withEarlier = { rpc: { has: () => true, call: async (_: number, method: string, params: unknown[]) => {
+    if (method === 'eth_getStorageAt') return `0x${SIGNER.slice(2).padStart(64, '0')}`;
+    if (method === 'eth_getCode') return '0x6001';
+    if (method === 'eth_getBlockByNumber') return { number: '0x100' };
+    if (method === 'eth_getLogs') return [{ address: EP06, topics: ['0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f', `0x${'77'.repeat(32)}`, `0x${SIGNED.slice(2).padStart(64, '0')}`], data: '0x', transactionHash: `0x${'88'.repeat(32)}` }];
+    if (method === 'eth_getTransactionByHash') return params[0] === `0x${'88'.repeat(32)}` ? { input: bundle } : null;
+    throw new Error(method);
+  } } } as unknown as Dependencies;
+  const signedBefore = await zealStandIn(withEarlier, 10, OWNER, { safe: SIGNED, hash, singleton: SAFE_141, entryPoints: [EP06] });
+  assert.equal(signedBefore?.assumed, false);
+  assert.equal(originOf(signedBefore!.contract), ANDROID);
+  assert.equal(challengeOf(signedBefore!.contract), hash);
   // Another implementation (or none: an EOA owner) is not Zeal's.
   assert.equal(await zealStandIn(deps(`0x${'11'.repeat(20)}`), 1, OWNER, { safe: SAFE, hash }), null);
   assert.equal(await zealStandIn(deps(SIGNER), 1, ALICE, { safe: SAFE, hash }), null);
@@ -649,6 +675,7 @@ test('A Zeal passkey owner is recognized deployed (its proxy’s implementation)
   seen.length = 0;
   const deploying = await zealStandIn(deps(ZERO), 1, OWNER, { safe: SAFE, hash, initCode: initCode('0xf2230dc5924b7cb5757c86dbd658515a8894b493'), entryPoints: ['0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789'] });
   assert.deepEqual(deploying?.stateOverrides, deployed?.stateOverrides);
+  assert.equal(deploying?.assumed, true);
   assert.ok(!seen.includes('eth_getStorageAt') && !seen.includes('eth_getLogs'), 'nothing read of the owner or the Safe’s past');
   assert.equal(await zealStandIn(deps(ZERO), 1, OWNER, { safe: SAFE, hash, initCode: initCode(BOB) }), null);
   // The fallback handler the deployed Safe ends up with: Zeal's router enables the module Zeal's factory names (its
@@ -687,6 +714,8 @@ test('A SafeTx signed by a Zeal passkey owner: its assertion as the owner’s co
     simulator: { simulate: async () => null, simulateBatch: async rs => { batches.push(rs); return rs.map((r, i) => ({ status: 'success' as const, source: 'mock', transfers: [], returnData: i === 0 ? enc([{ type: 'uint256' }], [1n]) : view(r.data) })); } } };
   const run = await simulateSafeExecution({ safe: SAFE, to: USDC, value: 0n, data: transfer, operation: 0, safeTxGas: 0n, baseGas: 0n, gasPrice: 0n, gasToken: ZERO, refundReceiver: ZERO }, 1, d, { executor: OWNER });
   assert.equal(run?.passkey, 'inline');
+  // (No earlier operation of the Safe's shows which of Zeal's apps the owner signs in: its form was assumed.)
+  assert.equal(run?.formAssumed, true);
   const exec = batches[0][0];
   assert.equal(exec.stateOverrides?.[SIGNER]?.code, zealSignerStandIn());
   assert.equal(exec.stateOverrides?.[MOVED]?.code, '0x6001');
@@ -700,6 +729,9 @@ test('A SafeTx signed by a Zeal passkey owner: its assertion as the owner’s co
   assert.equal(signatures.length, 196 + length * 2);
   const [, clientData, offset] = decodeAbiParameters([{ type: 'bytes' }, { type: 'bytes' }, { type: 'uint256' }, { type: 'uint256[2]' }], contract);
   assert.equal(hexToString(clientData).slice(Number(offset), Number(offset) + 43), base64url(HASH));
+  // The preview of signing that transaction says the form was assumed, and what the other apps' forms cost.
+  const p = await sign({}, d);
+  assert.ok(p.decoding.notes.some(n => /^Which of Zeal's apps this owner's passkey signs in isn't known: no earlier operation it signed for the Safe was found in the blocks the chain's node serves\. Its signature is stood in for in the form of Zeal's site \(passkey\.zealwallet\.com\), .* in its browser extension, about 223,000 more\.$/.test(n)), p.decoding.notes.join('\n'));
 });
 
 test("A later call's Safe transaction that fails on its own but runs after the calls before it is a note, not a failure", async () => {

@@ -11,7 +11,7 @@ import { callerOverrides, decodeTransaction, simulationNote, warnOverridden } fr
 import { netChanges, nftChanges } from './evm/effects.ts';
 import type { AdapterEnv, Decoded } from './evm/common.ts';
 import type { AssetChange, SimulationRequest, SimulationResult, TokenInfo, Warning } from './types.ts';
-import { configChanges, SAFE_SINGLETONS, simulateSafeExecution, type SafeConfig } from './safe-sim.ts';
+import { configChanges, SAFE_SINGLETONS, simulateSafeExecution, zealFormAssumed, type SafeConfig } from './safe-sim.ts';
 import { namedBlock, pinLatest } from './block.ts';
 import { tracePreviews, noTrace, type TraceEnv } from './evm/trace.ts';
 
@@ -497,6 +497,8 @@ export function viaExecTransaction(t: SafeTx, chainId: number, env: AdapterEnv, 
       : opts.request
       ? 'Simulated as sent: execTransaction with its signatures, so guards, the gas refund and delegatecalls run as they will.'
       : `Simulated as the Safe runs it: execTransaction itself, signed by enough owners (${run.approved ? `a stand-in for the signing owner's signature, and for the other ${run.approved} an approval of the transaction the Safe is given to hold: more than the sixteen signatures that can be stood in for` : "stand-ins for their signatures, each taken as its owner's"}${run.keyLists ? `; ${run.keyLists === 1 ? 'one of them is a key list (KeyListSigner), which signs as a contract: the stand-in is taken as one of its keys\', after its own check' : `${run.keyLists} of them are key lists (KeyListSigner), which sign as contracts: each one's stand-in is taken as one of its keys', after its own check`}` : ''}${run.passkey === 'inline' ? ", and for the signing owner's passkey a WebAuthn assertion by a passkey made up for the run, which the owner's own P-256 check is given in place of its key" : run.passkey ? ", and for the signing owner's passkey a stand-in WebAuthn assertion, which the P-256 verifier it is checked with accepts after running its real check" : ''}), so guards, the gas refund and delegatecalls run as they will.`, !!(replay || named));
+    // The signing owner a Zeal passkey whose assertion's form was assumed: what its check costs is that form's.
+    if (outcome && run.formAssumed) b.note(zealFormAssumed(false));
     // The run shown had the coin the Safe transaction spends sent along with it (SafeRun.funded).
     if (outcome && 'assetChanges' in outcome && run.funded) {
       const native = CHAINS[chainId]?.nativeSymbol ?? 'native', unit = (v: bigint) => `${formatUnits(v, CHAINS[chainId]?.nativeDecimals ?? 18)} ${native}`;

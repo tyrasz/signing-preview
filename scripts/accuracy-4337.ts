@@ -1071,6 +1071,9 @@ async function replay(item: string): Promise<void> {
     // The node failed it where gas decides and the local EVM's run, at what ecrecover costs, went through and is the
     // one shown (userop_gas_tight: src/erc4337-sim.ts atPrecompilePrice).
     ...(p.warnings.some(w => w.code === 'userop_gas_tight') && { tight: true }),
+    // The node failed it there and the local EVM's run of it wasn't had (userop_gas_unchecked): the failure shown is
+    // the node's, and the preview says nothing checked it.
+    ...(p.warnings.some(w => w.code === 'userop_gas_unchecked') && { unchecked: true }),
     callsOnlyBecause: whole ? undefined : nodeFailed ?? rejected ?? fallbackNote ?? (p.warnings.some(w => w.code === 'userop_account_no_code') ? 'no code at the account before the bundle (delegated in it)'
       : p.decoding.notes.find(x => /simulat/.test(x)) ?? "the simulation didn't run (the node refused or failed it)"),
     gas: gasCompared ? { simulated: gasCompared.simulated, actual: gasCompared.actual.toString(), percent: gasPercent, ...(gasCompared.gasless && { gasless: true }) } : undefined,
@@ -1100,9 +1103,17 @@ async function replay(item: string): Promise<void> {
   const handedSignature = p.warnings.some(w => w.code === 'userop_execution_reverts' && /handed the whole operation, its signature included/.test(w.message));
   // And one replayed without its block's earlier transactions (the node refused them): it didn't meet what the
   // operation met, and an earlier transaction can be what made the operation fail (another keeper's bundle, above).
-  const warned = !row.outcome && (timeBumped || callsAlone || handedSignature || !!row.prefix);
+  // And one the chain's node failed where gas decides, mined succeeding, whose run at what the chain charges the
+  // preview asked of the local EVM and didn't get (userop_gas_unchecked: the node rate limiting its reads, or the
+  // run out of time). The preview says the failure is the node's word and unchecked, and that the operation can go
+  // through: what it said it couldn't check isn't a wrong preview. On Arbitrum One (2026-12-07, 0x0ae01986…209b) the
+  // one such run of a day's 5,796 operations got HTTP 429 from the public node, and the operation, on a call gas
+  // limit of 192,104 with nothing to spare, counted as a wrong outcome. The count of runs not answered is in the
+  // summary either way; one mined failing is judged as any (the preview said it fails).
+  const unchecked = !!row.unchecked && succeeded;
+  const warned = !row.outcome && (timeBumped || callsAlone || handedSignature || !!row.prefix || unchecked);
   // The preview's own warning first: on BNB Chain most such operations are also run a second late.
-  if (warned) row.warned = handedSignature ? 'outcome' : callsAlone ? 'outcome (its calls simulated alone)' : row.prefix ? "outcome (replayed without its block's earlier transactions)" : 'outcome (run a second after its block)';
+  if (warned) row.warned = handedSignature ? 'outcome' : callsAlone ? 'outcome (its calls simulated alone)' : row.prefix ? "outcome (replayed without its block's earlier transactions)" : unchecked ? "outcome (the node's run failed where gas decides, and the local EVM's run at what the chain charges wasn't had: the preview says the failure is unchecked)" : 'outcome (run a second after its block)';
   const judged = row.whole === true && !row.prefix && !warned;
   // A passkey's assertion whose clientDataJSON carries the key Chrome adds to some at random
   // ("other_keys_can_be_added_here", 109 bytes; 35 of 163 of the bullbit.ai wallet's operations on Base): which
@@ -1127,12 +1138,27 @@ async function replay(item: string): Promise<void> {
     const gap = tookPrecompile ? short : -short;
     if (gap >= 250_000n && gap <= 420_000n) row.passkeyVerifierAssumed = true;
   }
+  // A Safe whose Zeal passkey owner's app wasn't known (no earlier operation it signed in the node's reach: the
+  // preview takes the form of Zeal's site and says so, with what the others cost, zealFormAssumed), and which signed
+  // in another: on OP Mainnet (2026-12-07, 0x2de5c73d…2cf4) a Safe's owner signed in Zeal's Android app, whose
+  // origin the signer's check finds first, and the operation came out 7.9% over (about 40,700 gas; the signer's
+  // isValidSignature there 311,685 gas in the app's form, 348,173 in the site's). Its gas is reported, not judged,
+  // as for the ZeroDev wallet above, and only where it is off as that form's cost is: over by 8,000 to 60,000 gas
+  // for the Android app's (16,081 on Arbitrum One and 36,488 on OP Mainnet for the check alone; a P-256
+  // verification in Solidity moves by thousands with the signature), short by 150,000 to 300,000 for the browser
+  // extension's (223,140 on Arbitrum One). Any other origin, or gas off by anything else, is judged as any.
+  const zealAssumed = p.decoding.notes.some(x => /^Which of Zeal's apps this owner's passkey signs in isn't known/.test(x));
+  const signedAt = zealAssumed ? Buffer.from(op.signature.slice(2), 'hex').toString('latin1').match(/"origin":"([\x20-\x7e]{1,200}?)"/)?.[1] : undefined;
+  if (signedAt && gasCompared && signedAt !== 'https://passkey.zealwallet.com') {
+    const over = gasCompared.gasless ? BigInt(gasCompared.simulated) - gasCompared.actual : (BigInt(gasCompared.simulated) - gasCompared.actual) * actualGasUsed / gasCompared.actual;
+    if (signedAt.startsWith('android:apk-key-hash:') ? over >= 8_000n && over <= 60_000n : signedAt.startsWith('chrome-extension://') && over <= -150_000n && over >= -300_000n) row.zealFormAssumed = signedAt.slice(0, 80);
+  }
   // A fee priced on gas that isn't judged moves with it. On Arbitrum One (2026-11-24, 0xe4f79ee6…c313) such a ZeroDev
   // account paid its paymaster 0.032305 USDC where the preview, 38.7% short in gas for the verifier it didn't know
   // of, showed 0.019875: 38.5% short, and the operation was a difference in its tokens. Held to the gas's
   // percentage, as a bundle of several's fee is, where the fee is one its paymaster charged; an amount off by more
   // than its fee can be still differs.
-  if ((row.passkeyVerifierAssumed || row.passkeyExtraKey) && row.tokens === 'other') {
+  if ((row.passkeyVerifierAssumed || row.passkeyExtraKey || row.zealFormAssumed) && row.tokens === 'other') {
     gasNotJudged = true;
     const again = matchOf();
     if (again !== 'other') row.tokens = again;
@@ -1141,7 +1167,7 @@ async function replay(item: string): Promise<void> {
     !row.outcome && !warned && 'outcome',
     // Not for an account that rejected the stand-in: its own signature check didn't run, which can be most of the gas
     // (a post-quantum SPHINCS+ wallet on Base, 40%); a shape to add, not a wrong preview, as for calls simulated alone.
-    judged && !timeBumped && !relayed && row.standIn !== 'rejected' && !row.passkeyExtraKey && !row.passkeyVerifierAssumed && ops.length === 1 && gasPercent !== undefined && Math.abs(gasPercent) >= 5 && 'gas',
+    judged && !timeBumped && !relayed && row.standIn !== 'rejected' && !row.passkeyExtraKey && !row.passkeyVerifierAssumed && !row.zealFormAssumed && ops.length === 1 && gasPercent !== undefined && Math.abs(gasPercent) >= 5 && 'gas',
     // (Whether or not the node answered the balance reads after the run: both sides here are events, the receipt's
     // and, without the reads, the run's.)
     judged && row.tokens === 'other' && 'tokens',
@@ -1376,6 +1402,7 @@ if (PREFIX && count(r => !!r.earlierRoomy)) say(`  (for ${count(r => !!r.earlier
 say(`  outcome ${count(r => r.outcome === true)}/${rows.length} | ran whole ${count(r => r.whole === true)} (the stand-in validated for ${count(r => r.standIn === 'validated')}) | not simulated at all (the node refused) ${count(r => !!r.notSimulated)} | not whole, the node failed it ${count(r => !!r.nodeFailed)} | SafeOps ${count(r => r.kind === 'SafeOp')}`);
 if (localRuns.asked) say(`  runs the previews asked of the local EVM (a node's run that failed where gas decides, or a bundle's gas for new state): ${localRuns.asked}, answered ${localRuns.answered}${localRuns.unanswered.size ? ` (not answered: ${[...localRuns.unanswered].sort((a, z) => z[1] - a[1]).map(([why, n]) => `${n} ${why}`).join('; ')})` : ''}`);
 if (count(r => !!r.tight)) say(`  on gas limits with nothing to spare (the node's run failed for the 200 gas more it charges a signature passed on to ecrecover, and the local EVM's, at the precompile's price, is the one shown): ${count(r => !!r.tight)}, the receipt's outcome theirs for ${count(r => !!r.tight && r.outcome === true)}`);
+if (count(r => !!r.unchecked)) say(`  failures of the node's where gas decides that the local EVM's run didn't check (its run wasn't had: the preview says so, userop_gas_unchecked): ${count(r => !!r.unchecked)}, mined succeeding ${count(r => !!r.unchecked && r.succeeded === true)}`);
 if (count(r => !!r.session)) say(`  session keys' operations (SmartSession): ${count(r => !!r.session)} (${['OwnableValidator', 'K1MeeValidator'].map(v => `through ${v} ${count(r => r.sessionValidator === v)}`).join(', ')}), the stand-in validated for ${count(r => !!r.session && r.standIn === 'validated')}`);
 if (count(r => !!r.meeOwner)) say(`  owners' operations through their own K1MeeValidator in simple mode (Biconomy Nexus): ${count(r => !!r.meeOwner)}, the stand-in validated for ${count(r => !!r.meeOwner && r.standIn === 'validated')}`);
 if (count(r => !!r.deferredAction)) say(`  Modular Account v2's deferred actions (previewed with their own signatures): ${count(r => !!r.deferredAction)}, run whole for ${count(r => !!r.deferredAction && !!r.whole)}`);
@@ -1388,7 +1415,7 @@ if (count(r => !!bg(r))) say(`  in bundles of several or relayed by a bundler's 
 if (Object.keys(skipped).length) say(`  skipped: ${Object.entries(skipped).map(([k, v]) => `${k}: ${v}`).join('; ')}`);
 for (const r of rows) {
   const issues = [!r.outcome && `outcome: simulated ${r.succeeded ? 'failing' : 'succeeding'}, the receipt ${r.succeeded ? 'succeeded' : 'failed'}${r.minedOutcome ? ` (as mined: ${r.minedOutcome})` : ''}`, !r.whole && `${r.nodeFailed ? 'not whole, the node failed it' : 'calls only'}: ${String(r.callsOnlyBecause ?? '').slice(0, 140)}`,
-    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && `${r.deferredAction ? "Modular Account v2's deferred action" : "Kernel's enable mode"}: no stand-in made (run with its signatures as they were)`, g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
+    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && `${r.deferredAction ? "Modular Account v2's deferred action" : "Kernel's enable mode"}: no stand-in made (run with its signatures as they were)`, g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : r.zealFormAssumed ? ` (a Zeal passkey that signed in another of Zeal's apps than the site's, whose form the preview took and said it didn't know, ${String(r.zealFormAssumed)}: not judged)` : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
     nat(r)?.match === 'other' && `native coin: simulated ${nat(r)!.simulated}, actual ${nat(r)!.actual}${nat(r)!.mixed ? ` (${nat(r)!.mixed})` : ''}`].filter(Boolean);
   if (issues.length) say(`    ${r.hash} (${r.kind}): ${issues.join('; ')}`);
   if (issues.length && r.digest) say(`      ${r.digest}`);
