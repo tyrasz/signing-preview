@@ -4000,10 +4000,13 @@ async function atPrecompilePrice(op: OperationInput, deps: Dependencies, run: Op
   return { ...run, ...again, rejected: undefined, revertReason: again.revertReason, postOpReverted: again.postOpReverted, tight: { failed } };
 }
 
-/** Why a run of the local EVM's wasn't had, from its error (the fork simulator's: a ForkTimeout, or a state read the node refused). */
+/**
+ * Why a run of the local EVM's wasn't had, from its error: the fork simulator's (a ForkTimeout, or a state read the
+ * node refused) or the preview's own time being up (PreviewTimeout, from withDeadline's simulator).
+ */
 const notHad = (e: unknown): NonNullable<OperationRun['unpriced']>['why'] => {
   const message = e instanceof Error ? e.message : String(e);
-  return /rate limited|\bHTTP 429\b/.test(message) ? 'rate limited' : e instanceof Error && e.name === 'ForkTimeout' ? 'out of time' : 'failed';
+  return /rate limited|\bHTTP 429\b/.test(message) ? 'rate limited' : e instanceof Error && /Timeout$/.test(e.name) ? 'out of time' : 'failed';
 };
 
 /** The local EVM as a simulator (Simulator.trace's runs, without their traces' use). */

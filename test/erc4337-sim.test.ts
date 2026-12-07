@@ -1606,6 +1606,9 @@ test('A signature of someone else’s that the calls check costs what the precom
   assert.ok(!limited.executed && !limited.tight && limited.result.basis !== 'fork');
   assert.deepEqual(limited.unpriced, { failed: 'no reason given', why: 'rate limited' });
   assert.equal((await ran(enough, nodeBesideFailing(fork, TIMED_OUT))).unpriced?.why, 'out of time');
+  // (The preview's own time being up while it waited for that run is the same to it.)
+  const { PreviewTimeout } = await import('../src/deadline.ts');
+  assert.equal((await ran(enough, nodeBesideFailing(fork, new PreviewTimeout(8000)))).unpriced?.why, 'out of time');
   assert.equal((await ran(enough, nodeBesideFailing(fork, new Error('fetch failed: https://node.example/v2/a-key')))).unpriced?.why, 'failed');
   // A run that goes through on the node asks for none, and one the local EVM fails too is checked: neither is marked.
   assert.equal((await ran(onNode, nodeBesideFailing(fork, RATE_LIMITED))).unpriced, undefined);
