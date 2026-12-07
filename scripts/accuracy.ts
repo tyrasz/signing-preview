@@ -29,7 +29,7 @@
 // overrides and the request's unsignedAuthorizations), which is how a preview before signing sees them.
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { ForkSimulator } from '../src/fork-simulator.ts';
-import { millisecondsOf } from '../src/block.ts';
+import { headerOf, type RpcHeader } from '../src/block.ts';
 import { NATIVE_LOG_ADDRESS, parseLogs, RpcSimulator } from '../src/simulation.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
 import type { SimulationRequest, SimulationResult, Simulator } from '../src/types.ts';
@@ -136,24 +136,22 @@ async function replay(b: B, seen?: Set<string>) {
   const randomness: Record<string, string> = CHAIN === 56 ? { difficulty } : CHAIN === 137 ? { prevRandao: b.mixHash, difficulty } : { prevRandao: b.mixHash };
   // Every transaction's receipt, waited for while the node's view lags the block's (scripts/replay-reads.ts).
   const receipts = await blockReceipts<R>(rpc, CHAIN, b);
-  // The local EVM's block: opcode 0x44 as the chain answers it (above; 1 on Arbitrum), and on Arbitrum NUMBER as the
-  // L1 block the chain had seen, with the chain's own number for ArbSys.
-  const word32 = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}` as Hex;
-  const l1Number = (b as B & { l1BlockNumber?: Hex }).l1BlockNumber;
-  const glam = b as B & { blockAccessListHash?: Hex; slotNumber?: Hex };
-  const forkAt = (trace = false) => new ForkSimulator({ [CHAIN]: URL_ }, { block: () => parent, header: () => ({ number: CHAIN === 42161 && l1Number ? BigInt(l1Number) : BigInt(n), arbBlockNumber: BigInt(n), timestamp: BigInt(b.timestamp), coinbase: b.miner,
-    prevRandao: CHAIN === 42161 ? word32(1n) : CHAIN === 56 || CHAIN === 137 ? word32(BigInt(difficulty)) : b.mixHash, gasLimit: BigInt(b.gasLimit), baseFeePerGas: BigInt(b.baseFeePerGas),
-    // (BNB Chain's milliseconds, which its MILLI_TIMESTAMP precompile adds from its fork of 2026-12-08.)
-    ...(CHAIN === 56 && { milliseconds: millisecondsOf(b.mixHash) }),
-    // An Amsterdam (Glamsterdam) block says so in its header, and has a slot number: the local EVM runs its rules.
-    ...(glam.blockAccessListHash !== undefined && { amsterdam: true }), ...(glam.slotNumber !== undefined && { slotNumber: BigInt(glam.slotNumber) }) }), timeoutMs: 120_000, trace });
+  // The local EVM's block, as the previewer makes a replayed block's (src/block.ts, which the UserOperation replays
+  // use too): opcode 0x44 as the chain answers it (above; 1 on Arbitrum); on Arbitrum NUMBER as the L1 block the
+  // chain had seen, with the chain's own number for ArbSys; BNB Chain's milliseconds; an Amsterdam block's rules and
+  // slot; the beacon root the block wrote; and COINBASE as the chain answers it, which on Polygon is not the header's
+  // miner. (Polygon's headers name the zero address, and every block's COINBASE is one fee address. This header was
+  // made here by hand until 2026-12-07 and took the miner: the local EVM then held the zero address warm, and a
+  // bundle whose UserOperation called it came out 2,500 gas under its receipt.)
+  const header = headerOf(CHAIN, b as unknown as RpcHeader);
+  const forkAt = (trace = false) => new ForkSimulator({ [CHAIN]: URL_ }, { block: () => parent, header: () => header, timeoutMs: 120_000, trace });
   const simulators = ([
     // Not the block's gas limit: public nodes refuse a simulated block above their RPC gas cap (50M on publicnode,
     // below Ethereum's 60M); the parent's, the node's default, is all but the same.
     // (With the local EVM beside it, as the previewer has it: what RpcSimulator hands over to it is run there. From
     // Amsterdam on that is a transaction on a gas limit over the cap, which the chain's node simulates otherwise:
     // two of 73 on Sepolia on 2026-11-27, both mined and both failing in the node's simulation alone.)
-    ['eth_simulateV1', new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: b.number, time, feeRecipient: b.miner, ...randomness, baseFeePerGas: b.baseFeePerGas } }), fork: forkAt() })],
+    ['eth_simulateV1', new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: b.number, time, feeRecipient: header.coinbase, ...randomness, baseFeePerGas: b.baseFeePerGas } }), fork: forkAt() })],
     ['fork', forkAt()],
   ] as [string, Simulator][]).filter(([name]) => SIMULATORS.includes(name));
   let taken = 0;
@@ -304,18 +302,27 @@ async function replay(b: B, seen?: Set<string>) {
           if (earlier !== 0n) { cell.nativeEarlier = earlier.toString(); cell.native = nativeGot === nativeActual + paidIn - earlier; }
         }
         if (!cell.native && name === 'eth_simulateV1' && res.status === 'success' && !nativeLogged) {
-          try {
-            // Without their gas limits (together they can exceed the block's) or prices (unlimited gas at a price is
-            // more than a sender has): only what they send the sender matters here, not their fees.
-            const after = await Promise.all(b.transactions.slice(index + 1).filter(x => !SYSTEM.has(x.type)).map(async x => ({ ...await reqOf(x, parent), gas: undefined, gasPrice: undefined })));
-            const whole = (await sim.simulateBatch!([...before, target, ...after]))!.slice(before.length + 1);
-            const later = whole.reduce((sum, x) => sum + (net(x.transfers, from).get('native') ?? 0n), 0n);
-            const earlier = BigInt(cell.nativeEarlier ?? 0);
-            if (later !== 0n) {
-              cell.nativeLater = later.toString();
-              cell.native = nativeGot === nativeActual + paidIn - earlier - later;
-            }
-          } catch (e) { cell.nativeLaterError = String(e).slice(0, 120); }
+          const earlier = BigInt(cell.nativeEarlier ?? 0);
+          let rest: SimulationRequest[] | undefined;
+          try { rest = await Promise.all(b.transactions.slice(index + 1).filter(x => !SYSTEM.has(x.type)).map(async x => withL1(await reqOf(x, parent), x))); } catch (e) { cell.nativeLaterError = String(e).slice(0, 120); }
+          // The rest of the block as it was mined, each transaction on its own gas limit and price: what a contract
+          // pays out can go by the price of the transaction that calls it. (A searcher's contract on Ethereum pays one
+          // address on every call, whoever sends it: 3,306,438,324,188,067 wei in a call run at its price, which is
+          // that address's change over the block to the wei, and 1,582,732,130,048,116 in the same call given none;
+          // 2026-12-07, block 26579293.) Where the node refuses that block (one of six did, "intrinsic gas too low"),
+          // or it doesn't account for the difference, the rest is run without gas limits and prices, as it was
+          // before that day: only what they send the sender matters there, not their fees.
+          for (const mined of rest ? [true, false] : []) {
+            try {
+              const after = mined ? rest! : rest!.map(({ gasForL1: _l1, ...q }) => ({ ...q, gas: undefined, gasPrice: undefined }));
+              const whole = (await sim.simulateBatch!([...before, target, ...after]))!.slice(before.length + 1);
+              const later = whole.reduce((sum, x) => sum + (net(x.transfers, from).get('native') ?? 0n), 0n);
+              if (later === 0n) continue;
+              const accounts = nativeGot === nativeActual + paidIn - earlier - later;
+              if (accounts || cell.nativeLater === undefined) { cell.nativeLater = later.toString(); cell.nativeLaterRun = mined ? 'as mined' : 'without gas limits and prices'; }
+              if (accounts) { cell.native = true; break; }
+            } catch (e) { cell.nativeLaterError = `${mined ? 'as mined' : 'without gas limits and prices'}: ${String(e).slice(0, 120)}`; }
+          }
         }
         // The local EVM reads each call's own sender's balance only, so what the node's run found the block's other
         // transactions moved for this sender is left out the same way (a contract created just before that
@@ -435,6 +442,15 @@ for (const row of rows) for (const name of SIMULATORS) {
 }
 const out = arg('out', '');
 if (out) writeFileSync(out, JSON.stringify(rows, null, 1));
+/**
+ * What the block's other transactions were found to pay the sender, beside a native difference that stays: the
+ * amounts the reruns counted, and why one couldn't be made (the report's rows have them too, but a log is what is
+ * left to read of a scheduled run).
+ */
+const othersPaid = (r: Record<string, any>) => {
+  const said = [r.nativeEarlier && `${r.nativeEarlier} from earlier ones`, r.nativeLater && `${r.nativeLater} from later ones run ${r.nativeLaterRun}`, r.nativeLaterError && `a run of the later ones failed (${r.nativeLaterError})`].filter(Boolean);
+  return said.length ? ` (the block's other transactions paid the sender ${said.join(', ')})` : '';
+};
 const pct = (a: number, b: number) => b ? `${(100 * a / b).toFixed(1)}%` : '-';
 const numbers = blocks.map(b => Number(b.number));
 const md: string[] = [];
@@ -450,7 +466,7 @@ for (const name of SIMULATORS) {
   console.log(`  ${name.padEnd(15)} outcome ${pct(ok.filter(r => r.outcome).length, ok.length)} | token movements ${sum('tokens')}/${sum('tokenTotal')} (${pct(sum('tokens'), sum('tokenTotal'))}) | native ${pct(ok.filter(r => r.native).length, ok.length)} | approvals ${sum('approvals')}/${sum('approvalTotal')} | gas exact ${pct(ok.filter(r => r.gas).length, ok.length)} | errors ${rs.length - ok.length} | median ${ok.map(r => r.ms).sort((a, b) => a - b)[ok.length >> 1]} ms`);
   for (const [i, r] of rs.entries()) {
     if (r.error) { console.log(`    error ${rows[i].hash}: ${r.error}`); continue; }
-    const issues = [!r.outcome && `outcome ${r.status} (${r.revert}) vs ${rows[i].receipt}`, r.tokenDiffs.length && `tokens ${JSON.stringify(r.tokenDiffs)}`, !r.native && `native ${r.nativeSimulated} vs ${r.nativeActual}`,
+    const issues = [!r.outcome && `outcome ${r.status} (${r.revert}) vs ${rows[i].receipt}`, r.tokenDiffs.length && `tokens ${JSON.stringify(r.tokenDiffs)}`, !r.native && `native ${r.nativeSimulated} vs ${r.nativeActual}${othersPaid(r)}`,
       r.approvals < r.approvalTotal && `approvals ${r.approvals}/${r.approvalTotal}`, !r.gas && `gas ${r.gasUsed} vs ${rows[i].receiptGas}`].filter(Boolean);
     if (issues.length) (r.differs ? say : console.log)(`    ${rows[i].hash} ${rows[i].selector}: ${issues.join('; ')}${r.differs ? '' : ' (reported, not failed)'}`);
   }

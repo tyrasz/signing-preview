@@ -234,13 +234,22 @@ export const offBy = (t: Compared): boolean => { const d = BigInt(t.actual) - Bi
  * balance (a millionth of it: a position of a million at 4% a year grows 0.015 in twelve seconds, whatever moved).
  * Where the balance can't say (another transaction of the block moved the token for the account, `others` being
  * their receipts; or the node no longer has it), the token is `unjudged`, with why: not a difference.
+ *
+ * Each token to the balance of the account it is compared for: the previewed one (`account`), or another the
+ * preview shows (the token's own `account`), which `balanceOf` is told. Only the previewed account's were read until
+ * 2026-12-07: a Safe on Ethereum that day moved its owner's Aave position to another market (repaying the owner's
+ * debt and withdrawing the owner's collateral, on the owner's approvals), and its preview showed the owner's debt
+ * token falling 30,104.787905 and aLINK 8,001.334040646035837194, which is what the owner held of each; the logs
+ * said 30,097.692743 and 8,001.327177967130522083, less the interest each logged with it (7.095162 and
+ * 0.006862678905315110), and the Safe's step was a difference.
  */
-export async function heldToBalance(tokens: (Compared & { balance?: string; unjudged?: string })[], account: string, others: readonly { logs: readonly Log[] }[], balanceOf: (token: string, when: 'before' | 'after') => Promise<bigint>): Promise<void> {
+export async function heldToBalance(tokens: (Compared & { balance?: string; unjudged?: string })[], account: string, others: readonly { logs: readonly Log[] }[], balanceOf: (token: string, when: 'before' | 'after', account: string) => Promise<bigint>): Promise<void> {
   const abs = (x: bigint) => (x < 0n ? -x : x);
-  for (const t of tokens.filter(t => offBy(t) && !t.account && t.id === undefined)) {
-    if (others.some(r => r.logs.some(l => l.address.toLowerCase() === t.token && l.topics[0] === TRANSFER && l.topics.slice(1).some(x => `0x${x.slice(26)}`.toLowerCase() === account)))) { t.unjudged = 'another transaction of the block moved the token for the account'; continue; }
+  for (const t of tokens.filter(t => offBy(t) && t.id === undefined)) {
+    const holder = (t.account ?? account).toLowerCase();
+    if (others.some(r => r.logs.some(l => l.address.toLowerCase() === t.token && l.topics[0] === TRANSFER && l.topics.slice(1).some(x => `0x${x.slice(26)}`.toLowerCase() === holder)))) { t.unjudged = 'another transaction of the block moved the token for the account'; continue; }
     try {
-      const [b0, b1] = await Promise.all([balanceOf(t.token, 'before'), balanceOf(t.token, 'after')]);
+      const [b0, b1] = await Promise.all([balanceOf(t.token, 'before', holder), balanceOf(t.token, 'after', holder)]);
       // Where the balance moved as the logs say, the logs stand, and a preview that says another amount differs:
       // only a balance that says something else than its token's logs is the one to hold the preview to. (Within
       // the tolerance alone, a preview half a token off both the logs and the balance of a large holder passed.)

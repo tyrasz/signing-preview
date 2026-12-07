@@ -201,11 +201,22 @@ test("A token whose logs carry its interest is held to the account's balance acr
   const gone = [token(-4_990n * M, -5_000n * M)];
   await heldToBalance(gone, ACCOUNT, [], async () => { throw new Error('missing trie node'); });
   assert.deepEqual([gone[0].unjudged, differsIn(gone[0])], ["its balance across the block isn't served by the node any more", false]);
-  // Amounts that agree are left alone, and so is another account's token (the preview's own account is what is read).
-  const same = [token(-5n, -5n), { ...token(-4_990n * M, -5_000n * M), account: SAFE }];
+  // Amounts that agree are left alone.
+  const same = [token(-5n, -5n)];
   await heldToBalance(same, ACCOUNT, [], async () => { throw new Error('not asked'); });
-  assert.deepEqual(same.map(t => [t.balance, t.unjudged]), [[undefined, undefined], [undefined, undefined]]);
-  assert.deepEqual(same.map(differsIn), [false, true]);
+  assert.deepEqual(same.map(t => [t.balance, t.unjudged, differsIn(t)]), [[undefined, undefined, false]]);
+  // Another account's token, which the preview shows too, is held to that account's balance: a Safe closing its
+  // owner's Aave position (Ethereum, 2026-12-07) burned the owner's debt token, which logged 30,097.692743 and the
+  // interest since the owner's last movement, 7.095162, beside it; the preview showed the 30,104.787905 held.
+  const debt = 30_104_787_905n, asked: [string, string][] = [];
+  const owners = [{ ...token(-30_097_692_743n, -debt), account: SAFE }, token(-4_990n * M, -5_000n * M)];
+  await heldToBalance(owners, ACCOUNT, [], async (_t, when, holder) => { asked.push([when, holder]); return holder === SAFE ? (when === 'before' ? debt : 0n) : when === 'before' ? held : held - 5_000n * M; });
+  assert.deepEqual(owners.map(t => [t.balance, differsIn(t)]), [[(-debt).toString(), false], [(-5_000n * M).toString(), false]]);
+  assert.deepEqual(asked.map(([, holder]) => holder), [SAFE, SAFE, ACCOUNT, ACCOUNT]);
+  // And what else in the block moved the token is looked for under that account: the previewed one's are still read.
+  const others = [{ ...token(-30_097_692_743n, -debt), account: SAFE }, token(-4_990n * M, -5_000n * M)];
+  await heldToBalance(others, ACCOUNT, [{ logs: [transfer(USDT, OTHER, SAFE, 1n)] }], async (_t, when) => (when === 'before' ? held : held - 5_000n * M));
+  assert.deepEqual(others.map(t => [t.balance, t.unjudged]), [[undefined, 'another transaction of the block moved the token for the account'], [(-5_000n * M).toString(), undefined]]);
 });
 
 test('a run that could not look is not a pass: blocks unread, or more failed reads than transactions compared', () => {

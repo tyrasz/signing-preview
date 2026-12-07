@@ -174,7 +174,7 @@ async function replay(hash: string): Promise<void> {
     const differs: string[] = [];
     if (!unjudged && preview === 'fails') differs.push('outcome');
     const tokens: Row['tokens'] = actual === 'success' && preview === 'success' && !batch.tryMode && !ranNothing ? await compareTokens(own.logs, account, p.assetChanges ?? [], tokenLike) : [];
-    await heldToBalance(tokens, account, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, account, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${account.slice(2).padStart(64, '0')}` }, hex(number)])))));
+    await heldToBalance(tokens, account, others, async (token, when, holder) => (when === 'before' ? balanceAtTime(call, token, holder, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${holder.slice(2).padStart(64, '0')}` }, hex(number)])))));
     if (tokens.some(differsIn)) differs.push('tokens');
     return { p, preview, how, unjudged, differs, tokens };
   };

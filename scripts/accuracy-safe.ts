@@ -220,9 +220,10 @@ async function replay(hash: string): Promise<void> {
     // The Safe's tokens, where both ran the call (the preview of a call that fails shows what it asks for).
     const tokens: Row['tokens'] = actual === 'success' && preview === 'success' ? await compareTokens(own.logs, safe, p.assetChanges ?? [], tokenLike) : [];
     const abs = (x: bigint) => (x < 0n ? -x : x);
-    // A token whose logs say another amount than the preview is held to the Safe's balance across the block (an
-    // aToken's logs carry its interest: scripts/userop-tokens.ts, heldToBalance).
-    await heldToBalance(tokens, safe, others, async (token, when) => (when === 'before' ? balanceAtTime(call, token, safe, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${safe.slice(2).padStart(64, '0')}` }, hex(number)])))));
+    // A token whose logs say another amount than the preview is held to the balance across the block of the account
+    // it moved for, the Safe or another the preview shows (an aToken's logs carry its interest:
+    // scripts/userop-tokens.ts, heldToBalance).
+    await heldToBalance(tokens, safe, others, async (token, when, holder) => (when === 'before' ? balanceAtTime(call, token, holder, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${holder.slice(2).padStart(64, '0')}` }, hex(number)])))));
     if (tokens.some(differsIn)) differs.push('tokens');
     // Its native coin: its balance across the block, where nothing else in the block touched the Safe (a Safe logs
     // what it receives, and sends only by a transaction or a module's, which it logs too).
