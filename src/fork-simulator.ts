@@ -1055,7 +1055,7 @@ class StateSource {
    * ecrecover's with `v`, a P-256 check's without): asked as only a real signature answers otherwise, the call is
    * answered as a real one's would be.
    */
-  answers = new Map<string, { r: bigint; s: bigint; v?: bigint; times: number }[]>();
+  answers = new Map<string, { r: bigint; s: bigint; v?: bigint; times: number; digest?: bigint; within?: string }[]>();
   /** Native balances set for this simulation (a request's state overrides), instead of the chain's. */
   balanceOverrides = new Map<string, bigint>();
   /** Nonces the simulated block had already moved (BlockAt.state: a replay's earlier transactions), instead of the chain's. */
@@ -2621,7 +2621,7 @@ export class ForkSimulator implements Simulator {
       // (A precompile moved with no code in its place is the caller's own move, eth_simulateV1's: it runs where it was
       // moved to for whoever calls it, as on a node.)
       if (o.movePrecompileToAddress && o.code !== undefined) reached(hexOf(o.movePrecompileToAddress), [a], false);
-      if (o.answers?.length && o.code !== undefined) source.answers.set(hexOf(a), o.answers.map(x => ({ r: BigInt(x.r), s: BigInt(x.s), times: Math.max(1, Math.floor(x.times ?? 1)), ...(x.v !== undefined && { v: BigInt(x.v) }) })));
+      if (o.answers?.length && o.code !== undefined) source.answers.set(hexOf(a), o.answers.map(x => ({ r: BigInt(x.r), s: BigInt(x.s), times: Math.max(1, Math.floor(x.times ?? 1)), ...(x.v !== undefined && { v: BigInt(x.v) }), ...(x.digest !== undefined && { digest: BigInt(x.digest) }), ...(x.within !== undefined && { within: hexOf(x.within) }) })));
     }
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
     // chain's well-known tokens, then those the logs reveal. Named ones matter: WETH-style wrappers emit Deposit and
@@ -3155,9 +3155,14 @@ export class ForkSimulator implements Simulator {
     const running: { code?: string; chains?: boolean }[] = [];
     // The message and key each stand-in P-256 pair was first asked with, in this run (as many as carry the pair).
     const askedWith = new Map<string, string[]>();
+    // Whose call each running call is (the account a call runs as, by depth), and the digests an account's own calls
+    // asked ecrecover about each stand-in signature over (by its r).
+    const contexts: (string | undefined)[] = [], askedOver = new Map<bigint, bigint[]>();
     if (source.inside.size || source.madeUp.size || source.answers.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; delegatecall?: boolean; code?: unknown; isCompiled?: boolean }, next?: () => void) => {
       const address = (m._codeAddress ?? m.to)?.toString(), inside = address === undefined ? undefined : source.inside.get(address);
       running.length = m.depth;
+      contexts.length = m.depth;
+      contexts[m.depth] = m.to?.toString();
       const above = running[m.depth - 1], own = inside ? source.hidden.get(address!) ?? new Uint8Array(0) : undefined;
       let chains = false;
       // An address the simulation made up (StateSource.madeUp) is there for the stand-ins that reach it. Called by
@@ -3177,17 +3182,28 @@ export class ForkSimulator implements Simulator {
       if (answers) {
         const word = (i: number) => { const w = new Uint8Array(32); w.set(m.data.subarray(32 * i, 32 * i + 32)); return BigInt(bytesToHex(w)); };
         const by = above?.code ?? m.caller.toString();
-        const asked = (what: 'v' | 'twin' | 'message' | 'numbers') => { if (recording && !looks.some(l => l.by === by && l.address === address && l.asked === what)) looks.push({ by, address: address!, how: 'CALL', asked: what }); };
+        const asked = (what: 'v' | 'twin' | 'message' | 'digest' | 'numbers') => { if (recording && !looks.some(l => l.by === by && l.address === address && l.asked === what)) looks.push({ by, address: address!, how: 'CALL', asked: what }); };
         // (The precompile itself, at its own price; a verifier contract's own code, which the chain has there.)
         const real = () => { const fn = originals.get(address!); if (fn) { m.code = fn; m.isCompiled = true; } else m.code = source.hidden.get(address!) ?? new Uint8Array(0); };
         if (answers[0].v !== undefined) {
           // ecrecover (digest, v, r, s). The other `v` recovers someone else, as it does for any signature (an
           // account that tries both pays for both); the twin, n - s with the other v, recovers the same signer; and
           // the signature's r with any other s is arithmetic on it, which the precompile answers as it answers.
-          const v = word(1), r = word(2), s = word(3), a = answers.find(x => x.r === r);
-          if (a && !(s === a.s && v === a.v)) {
-            if (s === SECP256K1_ORDER - a.s && v === 55n - a.v!) { m.data = hexToBytes(`0x${[word(0), a.v!, r, a.s].map(x => x.toString(16).padStart(64, '0')).join('')}`); asked('twin'); }
-            else { real(); asked(s === a.s || s === SECP256K1_ORDER - a.s ? 'v' : 'numbers'); }
+          const digest = word(0), v = word(1), r = word(2), s = word(3), a = answers.find(x => x.r === r);
+          if (a) {
+            const twin = s === SECP256K1_ORDER - a.s && v === 55n - a.v!;
+            if (!twin && !(s === a.s && v === a.v)) { real(); asked(s === a.s || s === SECP256K1_ORDER - a.s ? 'v' : 'numbers'); }
+            else {
+              // Over which digest: a signature is one digest's. The one the stand-in is made for, where that is
+              // known (over another the precompile answers, someone different for each, where the code may answer
+              // one made-up address for all). Where it isn't, the account reads a form of the hash that this package
+              // doesn't know, and the stand-in is its signer's over whatever the account's own check asks about: to
+              // anyone else (a paymaster, which is handed the signature), over those digests alone.
+              const accounts = a.within !== undefined && contexts.slice(0, m.depth).includes(a.within), over = askedOver.get(r) ?? [];
+              if (a.digest === undefined && accounts && !over.includes(digest)) askedOver.set(r, [...over, digest]);
+              if (a.digest !== undefined ? digest !== a.digest : a.within !== undefined && !accounts && !over.includes(digest)) { real(); if (a.within !== undefined && !accounts) asked('digest'); }
+              else if (twin) { m.data = hexToBytes(`0x${[digest, a.v!, r, a.s].map(x => x.toString(16).padStart(64, '0')).join('')}`); asked('twin'); }
+            }
           }
         } else {
           // A P-256 check (hash, r, s, x, y): the pair is one message's, under one key, the first it is asked with

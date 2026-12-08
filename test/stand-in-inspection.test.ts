@@ -633,7 +633,7 @@ test('A stand-in signature’s numbers are the run’s own: ecrecover asked abou
 });
 
 test('A contract that is handed the signature asks its stand-in what a real one answers otherwise, and is answered as a real one is', async () => {
-  const { ecdsaStandIn, standInNumbers, verifierAccepting, STUB_SIGNATURE, P256_STUB } = await import('../src/erc4337-sim.ts');
+  const { ecdsaStandIn, standInNumbers, verifierAccepting, stubSignature, STUB_SIGNATURE, P256_STUB } = await import('../src/erc4337-sim.ts');
   const { keccak256, pad, numberToHex } = await import('viem');
   clearForkCaches();
   // A paymaster is handed the operation, its signature with it. One that asks ecrecover about that signature as only
@@ -667,6 +667,16 @@ test('A contract that is handed the signature asks its stand-in what a real one 
   assert.match(w!.message, /^A contract this request reaches \(0x[0-9a-f]{4}…[0-9a-f]{4}\) asks ecrecover about the numbers of the stand-in for a signature that doesn't exist yet as no check of a signature does \(its r with another s\)/);
   assert.match(w!.message, /What it was answered is the precompile's answer for the stand-in's numbers, not the one the signature will give: what is shown may not be what it does when really run\.$/);
 
+  // Over another digest. The preview above knows the digest the wallet signs, and the stand-in is that digest's
+  // alone. Where it isn't known (an operation run with no digest named) the stand-in is its signer's over whatever
+  // the account's own check asks about, and a paymaster that asks about another (how 4) is answered as the
+  // precompile answers: someone else, as it will be.
+  const { simulateOperation } = await import('../src/erc4337-sim.ts');
+  const over = await simulateOperation({ chainId: 999, entryPoint: EP, sender: account, nonce: 0n, initCode: '0x', callData: call('execute', [pill, 0n, call('claim', [0n])]), callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n,
+    paymasterAndData: `${pill}${numberToHex(200_000n, { size: 16 }).slice(2)}${numberToHex(0n, { size: 16 }).slice(2)}${numberToHex(4n, { size: 32 }).slice(2)}` as Hex, signer: OWNER }, deps);
+  assert.deepEqual([over?.rejected, over?.account?.signatureFailed, over?.executed], [undefined, false, true]);
+  assert.deepEqual(over!.result.transfers.map(t => `${t.from.toLowerCase() === account.toLowerCase() ? 'out' : 'in'} ${t.raw} ${t.asset.toLowerCase() === usdc.toLowerCase() ? 'USDC' : 'RWD'}`), ['out 100000000 USDC']);
+  assert.deepEqual(over!.result.inspected, [{ by: pill.toLowerCase(), address: ECRECOVER, how: 'CALL', asked: 'digest' }]);
   // The calls themselves, at ecrecover with a signature's stand-in in place (ecdsaStandIn), in one run: the
   // signature as it is, with the other v, its twin, the other v given as a word no v is, and its r with another s.
   const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n, digest = keccak256('0x5157'), other = keccak256('0x5158');
@@ -686,6 +696,16 @@ test('A contract that is handed the signature asks its stand-in what a real one 
   assert.deepEqual([as, otherV, twin, doubled, elsewhere].map((x, i) => x.gasUsed! - calldata([asked[0], asked[1], asked[2], asked[4], asked[5]][i])), Array(5).fill(40_800n));
   assert.deepEqual([as.inspected, otherV.inspected, twin.inspected, noV.inspected, doubled.inspected, elsewhere.inspected],
     [undefined, [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'twin' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'numbers' }], undefined]);
+
+  // A cosignature's stand-in made for a digest of its own: over any other its code answers one made-up address, the
+  // same each time (0x…ec0b0d). Here the precompile answers, someone different for each, for the same price.
+  const theirs = standInNumbers().of(stubSignature(1)), third = keccak256('0x5159');
+  const cosigned = (d: string): SimulationRequest => ({ chainId: 999, from: USER, to: ECRECOVER, data: `0x${d.slice(2)}${word(28n)}${theirs.slice(2, 130)}`, value: 0n, ...ecdsaStandIn(OWNER, digest as Hex, 999, [{ signature: theirs, signer: ATTACKER, digest: other as Hex }], mine) });
+  const [its, one, another] = (await fork.simulateBatch([cosigned(other), cosigned(digest), cosigned(third)]))!;
+  assert.equal(its.returnData, pad(ATTACKER as Hex).toLowerCase());
+  assert.ok([one, another].every(x => x.returnData!.length === 66 && x.returnData !== its.returnData && !x.returnData!.endsWith('ec0b0d')) && one.returnData !== another.returnData, 'over another digest, someone else each time');
+  assert.deepEqual([its, one, another].map((x, i) => x.gasUsed! - calldata(cosigned([other, digest, third][i]))), Array(3).fill(40_800n));
+  assert.deepEqual([its.inspected, one.inspected, another.inspected], [undefined, undefined, undefined]);
 
   // A P-256 check's stand-in (a verifier contract's here, its own code refusing everything): its pair is accepted
   // for the message and key it is first asked with, again for the same, and for another answered by the verifier's

@@ -3297,16 +3297,20 @@ const FORWARD_GAS = 158;
  * signed quote, a permit, a paymaster's) costs there what it will. On a call gas limit with nothing to spare that
  * decides whether the calls go through: see simulateOperation.
  */
-export type Recover = { code: Hex; forwardingGas: number; answers: { r: Hex; s: Hex; v: number }[] };
-/** A stand-in signature's numbers, for the local EVM to answer it as a real one's are answered (SimulationRequest's `answers`). */
-const numbersOf = (signature: Hex) => ({ r: `0x${signature.slice(2, 66)}` as Hex, s: `0x${signature.slice(66, 130)}` as Hex, v: parseInt(signature.slice(130, 132), 16) });
+export type Recover = { code: Hex; forwardingGas: number; answers: { r: Hex; s: Hex; v: number; digest?: Hex; within?: string }[] };
+/**
+ * A stand-in signature's numbers, for the local EVM to answer it as a real one's are answered (SimulationRequest's
+ * `answers`), with the digest it is made for. (Not a written one's: its r may be no point of the curve, and the
+ * precompile then recovers no one where the code answers someone; a run with the written ones is left as it was.)
+ */
+const numbersOf = (signature: Hex, digest?: Hex) => ({ r: `0x${signature.slice(2, 66)}` as Hex, s: `0x${signature.slice(66, 130)}` as Hex, v: parseInt(signature.slice(130, 132), 16), ...(digest && !/^0xf{31}0{32}[0-9a-f]7a{63}/i.test(signature) && { digest }) });
 /** ecrecoverAs, as a Recover. */
 export function ecrecoverStandIn(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000, own: Hex = STUB_SIGNATURE): Recover {
-  return { code: ecrecoverAs(signer, digest, cosigners, price, own), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40), answers: [own, ...cosigners.map(c => c.signature)].map(numbersOf) };
+  return { code: ecrecoverAs(signer, digest, cosigners, price, own), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40), answers: [numbersOf(own, digest), ...cosigners.map(c => numbersOf(c.signature, c.digest ?? digest))] };
 }
 /** ecrecoverAsMany, as a Recover. */
 export function ecrecoverStandInMany(pairs: Cosigner[], price = 3000): Recover {
-  return { code: ecrecoverAsMany(pairs, price), forwardingGas: FORWARD_GAS + 40 * pairs.length, answers: pairs.map(p => numbersOf(p.signature)) };
+  return { code: ecrecoverAsMany(pairs, price), forwardingGas: FORWARD_GAS + 40 * pairs.length, answers: pairs.map(p => numbersOf(p.signature, p.digest)) };
 }
 /**
  * ecrecover (0x01) recovering STUB_SIGNATURE as `signer`: the account's validation runs as it will once signed.
@@ -3955,7 +3959,11 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   // signature, a session's or a Nexus account's own).
   const recoverGas = ecrecoverPrice(op.chainId);
   // (An enable-mode stand-in's signatures are all its own, none STUB_SIGNATURE: ecrecover stands in for those alone.)
-  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex) => stub.enable && cosigners?.length ? ecrecoverStandInMany(cosigners, recoverGas) : ecrecoverStandIn(signer, digest, cosigners, recoverGas, numbers.of(STUB_SIGNATURE));
+  // (The account is the one whose check the stand-ins are for: SimulationRequest's `answers`, `within`.)
+  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex): Recover => {
+    const r = stub.enable && cosigners?.length ? ecrecoverStandInMany(cosigners, recoverGas) : ecrecoverStandIn(signer, digest, cosigners, recoverGas, numbers.of(STUB_SIGNATURE));
+    return { ...r, answers: r.answers.map(a => ({ ...a, within: sender })) };
+  };
   const own = stub.cosigners?.some(c => c.digest);
   let result = (op.digest && standIn === 'ecdsa') || own ? await attempt(recover(stub.cosigners, standIn === 'ecdsa' ? op.digest : undefined)) : null;
   if (!op.supertransaction && (!result || result.account?.signatureFailed || result.rejected?.startsWith('AA23'))) result = await attempt(recover(stub.cosigners?.map(({ digest: _, ...c }) => c)));

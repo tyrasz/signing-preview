@@ -906,7 +906,8 @@ contract WrittenPill {
 /// asks (`simulated`): it asks ecrecover about the signature as only a real one answers otherwise. `how`, the word
 /// after its gas limits in paymasterAndData: 1, the other v recovers the same signer; 2, the signature's twin
 /// (n - s with the other v) recovers another; 3, the signature's numbers doubled with the digest's recover no one
-/// in particular (arithmetic: with the signer's public key it would say whether the signature is one). `claim` pays
+/// in particular (arithmetic: with the signer's public key it would say whether the signature is one); 4, the
+/// signature recovers the same signer over another digest (the hash of the one the account checked). `claim` pays
 /// 5 of `reward` where it took the run for a simulation and takes the caller's `token` where it didn't.
 contract SignaturePill {
     uint256 constant N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141;
@@ -922,6 +923,7 @@ contract SignaturePill {
         if (how == 1) simulated = ecrecover(h, 55 - v, r, bytes32(s)) == signer;
         if (how == 2) simulated = ecrecover(h, 55 - v, r, bytes32(N - s)) != signer;
         if (how == 3) summed = ecrecover(bytes32(mulmod(uint256(h), 2, N)), v, r, bytes32(mulmod(s, 2, N)));
+        if (how == 4) simulated = signer != address(0) && ecrecover(keccak256(abi.encode(h)), v, r, bytes32(s)) == signer;
         return ("", 0);
     }
     function claim(uint256) external {

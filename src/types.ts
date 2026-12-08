@@ -528,8 +528,15 @@ export interface SimulationRequest {
      * such call is in the result (SimulationResult.inspected, `asked`), and so is one that asks ecrecover with a
      * stand-in's r and another s: arithmetic on its numbers, which no stand-in can answer as the signature that will
      * be made would.
+     *
+     * Over which digest an ecrecover stand-in's signature is its signer's. `digest`: the one it is made for, and over
+     * any other the precompile answers (where the code may answer a made-up address, the same for every digest).
+     * With none, the code recovers it over any digest, for an account that reads a form of the hash this package
+     * doesn't know; `within` names that account, and only a call made within a call of it is answered so: anyone
+     * else (a paymaster) is answered as its signer over the digests the account itself asked about, and as the
+     * precompile answers over any other, which is in the result too.
      */
-    answers?: { r: string; s: string; v?: number; times?: number }[];
+    answers?: { r: string; s: string; v?: number; times?: number; digest?: string; within?: string }[];
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -705,11 +712,12 @@ export interface SimulationResult {
    * `asked`: the contract asked a signature's stand-in (StateOverride.answers) about its signature as only a real
    * one answers otherwise, and was answered as a real one would be: "v", with another `v` (or an s that isn't a
    * signature's); "twin", its twin; "message", a P-256 pair with another message or key than it was first asked
-   * with. "numbers": ecrecover with the signature's r and another s, which is arithmetic on the signature (a check
+   * with; "digest", over a digest that isn't its own, by a contract other than the account whose signature it is.
+   * "numbers": ecrecover with the signature's r and another s, which is arithmetic on the signature (a check
    * of it against the signer's public key by other inputs): answered as the precompile answers, which is not as
    * the signature that will be made would be. Only code looking for a simulation does that.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean; asked?: 'v' | 'twin' | 'message' | 'numbers' }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean; asked?: 'v' | 'twin' | 'message' | 'digest' | 'numbers' }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed
