@@ -144,17 +144,20 @@ test('A node is paused for as long as it asks, and one that asks for long is not
   assert.equal((await forever.fetch(NODE)).headers.get('retry-after'), '60');
 });
 
-test('An answer that is slow in coming is not a refusal: after a second without a turn a request goes', async () => {
-  let slow = true;
-  const fake = node(async n => { if (n === 0) return refusal(); if (slow) { slow = false; await sleep(1500); } return ok(); });
+test('An answer that is slow in coming is not a refusal: after a second without a turn a request goes', { timeout: 20_000 }, async () => {
+  // The first out after the pause isn't answered until the other has arrived.
+  let arrived!: () => void;
+  const other = new Promise<void>(resolve => { arrived = resolve; });
+  const fake = node(async n => { if (n === 0) return refusal(); if (n === 1) await other; else arrived(); return ok(); });
   const pace = paced(fake.fetchImpl, { firstMs: 10, turnMs: 60 });
   await pace.fetch(NODE);
-  // The first out after the pause takes a second and a half to be answered; the second has waited its 60 ms and
-  // goes, and is answered first. (Which comes first, not how soon: the machine may be busy with other tests.)
-  const [first, second] = [pace.fetch(NODE), pace.fetch(NODE)];
-  assert.equal(await Promise.race([first.then(() => 'first'), second.then(() => 'second')]), 'second');
-  assert.equal((await second).status, 200);
-  assert.equal((await first).status, 200);
+  // Two wait the pause out, and one goes. The node takes one at a time since it refused, so the other waits for a
+  // turn, and after 60 ms without one it goes: it arrives while the first is still out. (Which of the two goes
+  // first is the timers' to say, not the order they were asked in: if the clock ticks between the two calls, the
+  // second's pause is a millisecond shorter and can end first. So neither that nor how soon is held to here.)
+  const answers = await Promise.all([pace.fetch(NODE), pace.fetch(NODE)]);
+  assert.deepEqual(answers.map(r => r.status), [200, 200]);
+  assert.deepEqual(fake.seen.outAt, [1, 1, 2]);
 });
 
 test('A request given up on while it waits is given up on, and one that gets no answer is counted', async () => {
