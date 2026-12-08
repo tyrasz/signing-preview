@@ -490,6 +490,17 @@ export interface SimulationRequest {
      * stand-in (SimulationResult.inspected's `own`).
      */
     shownCode?: string;
+    /**
+     * With `standIn` and `code`, for the local EVM: the stand-in's functions that the code the chain has at the address
+     * answers otherwise, by selector, and what a call of one made from inside the run is given. The run's own call,
+     * and the stand-in's calls of itself, run the stand-in; a call of one of these by anything else runs the code the
+     * chain has there (and so do that code's calls of itself), so the caller is answered as it will be when the
+     * request really runs. `told`: nothing ordinary calls it from inside a run (an EntryPoint's simulateHandleOp), and
+     * the preview says who did (SimulationResult.inspected). `revert`: the call reverts with this data instead, while
+     * the stand-in is running: what the chain's code answers under an entry the simulation doesn't make (the
+     * reentrancy guard a bundle's handleOps holds). A node runs the stand-in for all of them.
+     */
+    inside?: Record<string, { told?: boolean; revert?: string }>;
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -656,8 +667,11 @@ export interface SimulationResult {
    * ordinary looks for code at a precompile's address: code that does is telling a simulation from the real thing.
    * `own`: an account's own code, run as the account under code the simulation placed at it, reading the account's
    * code (as an account with delegated code does to find its delegation): shown its own, and nothing to remark on.
+   * `how` "CALL": the contract called a function of the stand-in that the chain's code at the address answers
+   * otherwise (StateOverride.inside; `selector`), and was answered as the chain's code answers. `told`: a function
+   * nothing ordinary calls from inside a run.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE'; precompile?: boolean; own?: boolean }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed

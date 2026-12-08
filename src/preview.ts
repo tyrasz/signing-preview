@@ -171,7 +171,7 @@ function notingRuns(simulator: Simulator, partial: SimulationResult[], inspected
     for (const x of Array.isArray(r) ? r : r ? [r] : []) {
       if (x?.partial && x.status === 'success') partial.push(x);
       if (x?.uninspected && !uninspected.includes(x.uninspected)) uninspected.push(x.uninspected);
-      for (const l of x?.inspected ?? []) if (!inspected.some(k => k.by === l.by && k.address === l.address && k.how === l.how)) inspected.push(l);
+      for (const l of x?.inspected ?? []) if (!inspected.some(k => k.by === l.by && k.address === l.address && k.how === l.how && k.selector === l.selector)) inspected.push(l);
     }
     return r;
   };

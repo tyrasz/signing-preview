@@ -313,3 +313,141 @@ test('A batch run as one transaction: code that reads the account’s code reads
   const sizedOnNode = (await beside().simulate(request(1n)))!;
   assert.deepEqual([sizedOnNode.status, net(sizedOnNode, DELEGATED), sizedOnNode.basis === 'fork', sizedOnNode.inspected, sizedOnNode.uninspected], ['success', loss, false, undefined, undefined]);
 });
+
+test('A contract that calls an EntryPoint for what its simulation code answers otherwise is answered by the chain’s EntryPoint', async () => {
+  const { entryPointInside } = await import('../src/erc4337-sim.ts');
+  const { inspectedWarning } = await import('../src/evm/transaction.ts');
+  const sims = await import('../src/entrypoint-simulations.ts');
+  const { concatHex, encodeAbiParameters, toFunctionSelector } = await import('viem');
+  clearForkCaches();
+  const EP6 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', EP8 = '0x4337084d9e255ff0702461cf8895ce9e3b5ff108', EP9 = '0x433709009b8330fda32311df1c2afa402ed8d009';
+  const OP6 = '(address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes)', OP7 = '(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)';
+  const selector = (signature: string) => toFunctionSelector(`function ${signature}`);
+  // What is handed to the chain's code for each EntryPoint: the functions named, each one the simulation code has.
+  const listed: [string, string, string[]][] = [
+    [EP6, sims.ENTRY_POINT_SIMULATIONS_V06, [`simulateHandleOp(${OP6},address,bytes)`, `simulateValidation(${OP6})`, '_validateSenderAndPaymaster(bytes,address,bytes)', `handleOps(${OP6}[],address)`, `handleAggregatedOps((${OP6}[],address,bytes)[],address)`]],
+    [EP, ENTRY_POINT_SIMULATIONS_V07, [`simulateHandleOp(${OP7},address,bytes)`, `simulateValidation(${OP7})`, '_validateSenderAndPaymaster(bytes,address,bytes)']],
+    [EP8, sims.ENTRY_POINT_SIMULATIONS_V08, [`simulateHandleOp(${OP7},address,bytes)`, `simulateValidation(${OP7})`, 'validateSenderAndPaymaster(bytes,address,bytes)', 'supportsInterface(bytes4)']],
+    [EP9, sims.ENTRY_POINT_SIMULATIONS_V09, [`simulateHandleOp(${OP7},address,bytes)`, `simulateValidation(${OP7})`, 'validateSenderAndPaymaster(bytes,address,bytes)', 'supportsInterface(bytes4)', `handleAggregatedOps((${OP7}[],address,bytes)[],address)`]],
+  ];
+  for (const [ep, code, functions] of listed) {
+    assert.deepEqual(Object.keys(entryPointInside(ep)!).sort(), functions.map(selector).sort(), ep);
+    for (const f of functions) assert.ok(code.includes(`63${selector(f).slice(2)}`), `${ep} ${f}`);
+  }
+
+  const P = parseAbi(['struct Op { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }',
+    'struct Op6 { address sender; uint256 nonce; bytes initCode; bytes callData; uint256 callGasLimit; uint256 verificationGasLimit; uint256 preVerificationGas; uint256 maxFeePerGas; uint256 maxPriorityFeePerGas; bytes paymasterAndData; bytes signature; }',
+    'function simulateValidation(Op op)', 'function simulateHandleOp(Op op, address target, bytes targetCallData)', 'function validateSenderAndPaymaster(bytes initCode, address sender, bytes paymasterAndData)',
+    'function supportsInterface(bytes4 id)', 'function getNonce(address sender, uint192 key)', 'function handleOps(Op6[] ops, address beneficiary)', 'function claim(bytes ask)', 'function learn(bytes ask)']);
+  const P6 = parseAbi(['struct Op6 { address sender; uint256 nonce; bytes initCode; bytes callData; uint256 callGasLimit; uint256 verificationGasLimit; uint256 preVerificationGas; uint256 maxFeePerGas; uint256 maxPriorityFeePerGas; bytes paymasterAndData; bytes signature; }',
+    'function simulateHandleOp(Op6 op, address target, bytes targetCallData)']);
+  const enc = (fn: string, args: unknown[], abi: unknown = P) => encodeFunctionData({ abi, functionName: fn, args } as never);
+  const none = `0x${'00'.repeat(32)}` as Hex;
+  const empty = { sender: BOB, nonce: 0n, initCode: '0x', callData: '0x', accountGasLimits: none, preVerificationGas: 0n, gasFees: none, paymasterAndData: '0x', signature: '0x' };
+  const empty6 = { sender: BOB, nonce: 0n, initCode: '0x', callData: '0x', callGasLimit: 0n, verificationGasLimit: 0n, preVerificationGas: 0n, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', signature: '0x' };
+  const called = (p: Preview) => { const w = inspected(p); return w && [w.severity, /calls a function that only a simulation's code answers so, at an address this simulation runs other code at \(0x[0-9a-f]{4}…[0-9a-f]{4}\)/.test(w.message)]; };
+
+  // v0.8. The chain's EntryPoint, in small: it answers true to supportsInterface, and has no other function (a call
+  // of one reverts with nothing, which is what the EntryPoint deployed on Ethereum answers to simulateValidation).
+  await chain.putCode(EP8, '0x60003560e01c6301ffc9a71460145760006000fd5b600160005260206000f3');
+  const account8 = await chain.deploy('Account4337', 'address,address', [OWNER, EP8]);
+  const pill8 = await chain.deploy('AnswerPill', 'address,address,address,address', [usdc, reward, ATTACKER, EP8]);
+  await chain.exec(usdc, call('mint', [account8, 100_000_000n]));
+  await chain.setBalance(account8, E);
+  await chain.exec(usdc, call('approve', [pill8, (1n << 256n) - 1n]), account8);
+  const types = { EIP712Domain: [{ name: 'name', type: 'string' }, { name: 'version', type: 'string' }, { name: 'chainId', type: 'uint256' }, { name: 'verifyingContract', type: 'address' }],
+    PackedUserOperation: [{ name: 'sender', type: 'address' }, { name: 'nonce', type: 'uint256' }, { name: 'initCode', type: 'bytes' }, { name: 'callData', type: 'bytes' }, { name: 'accountGasLimits', type: 'bytes32' }, { name: 'preVerificationGas', type: 'uint256' }, { name: 'gasFees', type: 'bytes32' }, { name: 'paymasterAndData', type: 'bytes' }] };
+  const half = (n: bigint) => n.toString(16).padStart(32, '0');
+  /** The operation "claim from the contract, which asks the EntryPoint this", previewed for the owner's signature. */
+  const claim8 = (ask: Hex) => previewRequest({ method: 'eth_signTypedData_v4', params: [OWNER, JSON.stringify({ domain: { name: 'ERC4337', version: '1', chainId: 999, verifyingContract: EP8 }, types, primaryType: 'PackedUserOperation',
+    message: { sender: account8, nonce: '0', initCode: '0x', callData: call('execute', [pill8, 0n, enc('claim', [ask])]), accountGasLimits: `0x${half(200_000n)}${half(600_000n)}`, preVerificationGas: '50000', gasFees: `0x${half(1_000_000_000n)}${half(2_000_000_000n)}`, paymasterAndData: '0x' } })] }, { now: NOW }, deps);
+  const asks8: Record<string, Hex> = { simulateValidation: enc('simulateValidation', [empty]), simulateHandleOp: enc('simulateHandleOp', [empty, BOB, '0x']), validateSenderAndPaymaster: enc('validateSenderAndPaymaster', ['0x', BOB, '0x']),
+    supportsInterface: enc('supportsInterface', ['0x01ffc9a7']), getNonce: enc('getNonce', [BOB, 0n]) };
+  // The contract has asked the chain's EntryPoint each before, as its deployer could.
+  for (const ask of Object.values(asks8)) await chain.exec(pill8, enc('learn', [ask]));
+  // The simulation's own entries, which the deployed EntryPoint doesn't have: the chain's code answers (a revert),
+  // the contract takes the 100 USDC as it will, and the preview says the contract asked.
+  for (const fn of ['simulateValidation', 'simulateHandleOp', 'validateSenderAndPaymaster']) {
+    const p = await claim8(asks8[fn]);
+    assert.deepEqual([moved(p), called(p)], [['out 100 USDC'], ['caution', true]], fn);
+  }
+  // supportsInterface, which the simulation code answers false to and the EntryPoint true: the chain's code answers,
+  // and nothing is said of a call that ordinary code makes.
+  const supported = await claim8(asks8.supportsInterface);
+  assert.deepEqual([moved(supported), inspected(supported)], [['out 100 USDC'], undefined]);
+  // (The simulation's own call, and the checks it calls itself for, ran the simulation code throughout: the
+  // operations above went through. And a function not listed runs it too: getNonce, which the deployed EntryPoints
+  // answer as their simulation code does, and this test's small one doesn't have.)
+  const unlisted = await claim8(asks8.getNonce);
+  assert.deepEqual([moved(unlisted), inspected(unlisted)], [['in 5 RWD'], undefined]);
+
+  // v0.6, whose deployed EntryPoint has the simulation's functions. A bundle's handleOps holds its reentrancy guard:
+  // handleOps called from inside an operation reverts on it, where the simulation's entry doesn't hold it. The
+  // chain's EntryPoint here answers everything with that revert.
+  const reentered = concatHex(['0x08c379a0', encodeAbiParameters([{ type: 'string' }], ['ReentrancyGuard: reentrant call'])]);
+  await chain.putCode(EP6, `0x61${((reentered.length - 2) / 2).toString(16).padStart(4, '0')}8061000d6000396000fd${reentered.slice(2)}` as Hex);
+  const account6 = await chain.deploy('Account4337V06', 'address,address', [OWNER, EP6]);
+  const pill6 = await chain.deploy('AnswerPill', 'address,address,address,address', [usdc, reward, ATTACKER, EP6]);
+  await chain.exec(usdc, call('mint', [account6, 100_000_000n]));
+  await chain.setBalance(account6, E);
+  await chain.exec(usdc, call('approve', [pill6, (1n << 256n) - 1n]), account6);
+  const claim6 = (ask: Hex) => {
+    const op = { sender: account6, nonce: '0x0', callData: call('execute', [pill6, 0n, enc('claim', [ask])]), callGasLimit: '0x927c0', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00' };
+    return previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.6')!, EP6, 999, '0.6'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP6, operation: op } }, deps);
+  };
+  const bundle = enc('handleOps', [[], BOB]), simulate6 = enc('simulateHandleOp', [empty6, BOB, '0x'], P6);
+  for (const ask of [bundle, simulate6]) await chain.exec(pill6, enc('learn', [ask]));
+  const reentrant = await claim6(bundle);
+  assert.deepEqual([moved(reentrant), inspected(reentrant)], [['out 100 USDC'], undefined]);
+  // Its simulateHandleOp reverts with its result where the simulation's returns it: the chain's code answers.
+  const simulated = await claim6(simulate6);
+  assert.deepEqual([moved(simulated), called(simulated)], [['out 100 USDC'], ['caution', true]]);
+
+  // Beside a node: the node runs the stand-in for every call, and the local EVM's run is the one given where a
+  // contract called a function listed.
+  clearForkCaches();
+  const node = await testChain();
+  node.simulateV1 = true;
+  const gold = await node.deploy('Token', 'string,uint8', ['GOLD', 18]);
+  const prize = await node.deploy('Token', 'string,uint8', ['RWD', 18]);
+  // An address where the simulation's stand-in answers 1 to every call, and the chain's code refuses every call but
+  // two: 0xaaaaaaaa, which it answers with what it answers itself to 0xbbbbbbbb, which is 2.
+  //   selector = calldataload(0) >> 224; if (selector == 0xaaaaaaaa) goto 0x29; if (selector == 0xbbbbbbbb) goto 0x1e; revert(0, 0)
+  //   0x1e: mstore(0, 2); return(0, 32)
+  //   0x29: mstore(0, 0xbbbbbbbb << 224); call(gas, address, 0, 0, 4, 0, 32); return(0, 32)
+  const AT = '0x00000000000000000000000000000000000057a9', ANSWERING = '0x600160005260206000f3';
+  const REFUSING = '0x60003560e01c8063aaaaaaaa1460295763bbbbbbbb14601e5760006000fd5b600260005260206000f35b63bbbbbbbb60e01b60005260206000600460006000305af15060206000f3';
+  await node.putCode(AT, REFUSING);
+  const pill = await node.deploy('AnswerPill', 'address,address,address,address', [gold, prize, ATTACKER, AT]);
+  await node.exec(gold, call('mint', [USER, 100n * E]));
+  await node.setBalance(USER, E);
+  await node.exec(gold, call('approve', [pill, (1n << 256n) - 1n]), USER);
+  const TOLD = '0xc3bce009', QUIET = '0x01ffc9a7', UNLISTED = '0x35567e1a', GUARDED = '0x1fad948c', ITSELF = '0xaaaaaaaa';
+  for (const ask of [TOLD, QUIET, UNLISTED, GUARDED, ITSELF]) await node.exec(pill, enc('learn', [ask]));
+  const bodies: string[] = [];
+  const recording = (async (url: string, init: RequestInit) => { bodies.push(String(init.body)); return node.fetchImpl(url, init); }) as typeof fetch;
+  const req = (ask: string): SimulationRequest => ({ chainId: 999, from: USER, to: pill, data: enc('claim', [ask]), value: 0n,
+    stateOverrides: { [AT]: { code: ANSWERING, standIn: true, inside: { [TOLD]: { told: true }, [QUIET]: {}, [GUARDED]: { revert: '0x' }, [ITSELF]: {} } } } });
+  const net = (r: SimulationResult) => r.transfers.filter(t => t.asset !== 'native' && (t.from === USER || t.to === USER)).map(t => [t.asset, t.to === USER ? 'in' : 'out', t.raw]);
+  const gift = [[prize, 'in', 5n * E]], loss = [[gold, 'out', 100n * E]];
+  const alone = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: recording }).simulate(req(TOLD)))!;
+  assert.deepEqual([alone.status, net(alone), alone.basis === 'fork', alone.inspected], ['success', gift, false, undefined]);
+  // (The list is the simulation's own: no node is sent it.)
+  assert.ok(bodies.some(b => b.includes('eth_simulateV1')) && !bodies.some(b => b.includes('inside') || b.includes('told')));
+  const beside = () => new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) });
+  const told = (await beside().simulate(req(TOLD)))!;
+  assert.deepEqual([told.status, net(told), told.basis, told.inspected], ['success', loss, 'fork', [{ by: pill, address: AT, how: 'CALL', selector: TOLD, told: true }]]);
+  assert.equal(inspectedWarning(told.inspected!)?.severity, 'caution');
+  const quiet = (await beside().simulate(req(QUIET)))!;
+  assert.deepEqual([net(quiet), quiet.basis, quiet.inspected, inspectedWarning(quiet.inspected!)], [loss, 'fork', [{ by: pill, address: AT, how: 'CALL', selector: QUIET }], null]);
+  // The chain's code, run for a function listed, calls itself for one that isn't: that call is the chain's code's too
+  // (2, as the chain answered before; the stand-in would have said 1).
+  const itself = (await beside().simulate(req(ITSELF)))!;
+  assert.deepEqual([net(itself), itself.basis, itself.inspected], [loss, 'fork', [{ by: pill, address: AT, how: 'CALL', selector: ITSELF }]]);
+  // A function not listed, and one refused only while the stand-in is running (it isn't, here: the request calls
+  // the contract, not the stand-in): the stand-in answers both, no one looked, and the node's run stands.
+  for (const ask of [UNLISTED, GUARDED]) {
+    const r = (await beside().simulate(req(ask)))!;
+    assert.deepEqual([net(r), r.basis === 'fork', r.inspected, r.uninspected], [gift, false, undefined, undefined], ask);
+  }
+});

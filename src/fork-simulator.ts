@@ -284,6 +284,12 @@ const ARBOS_METHODS: Record<string, { writes: string[]; payable?: string[]; pure
   [low(0x74)]: { writes: ['0xcb470491', '0xd26374b1'] }, // ArbFilteredTransactionsManager: addFilteredTransaction, deleteFilteredTransaction
   [low(0xa4b05)]: { writes: ['0xb6693771', '0x9998269e', '0x6bf6a42d'] }, // ArbosActs: batchPostingReport, batchPostingReportV2, startBlock
 };
+/** Code that reverts with `data`, whatever it is called with: PUSH2 length, DUP1, PUSH2 13, PUSH1 0, CODECOPY, PUSH1 0, REVERT, and the data. */
+const revertingWith = (data: string): Uint8Array => {
+  const hex = data.replace(/^0x/, '');
+  return hexToBytes(`0x61${(hex.length / 2).toString(16).padStart(4, '0')}8061000d6000396000fd${hex}`);
+};
+
 /** How ArbOS's precompiles are called: the last message to each, as it is about to run (see ARBOS_METHODS). */
 interface ArbOsCall { caller: string; value: bigint; isStatic: boolean; /** A delegate call or callcode: run as the calling account. */ foreign: boolean;
   /** How many calls are running above it: 0 for the transaction's own call. */ depth: number;
@@ -1013,6 +1019,11 @@ class StateSource {
    * account under code placed at it for the run. Its own code, run as the account, is shown it too.
    */
   hiddenOwn = new Set<string>();
+  /**
+   * The stand-ins with functions that the chain's code at their address answers otherwise, and what a call of each
+   * from inside the run is given (StateOverride.inside), by address and selector.
+   */
+  inside = new Map<string, Record<string, { told?: boolean; revert?: string }>>();
   /**
    * The balances code that reads them is shown at the addresses given one for this simulation alone (a stand-in's
    * `balance`: a simulated bundler's): the override's shownBalance, or the chain's.
@@ -2561,6 +2572,9 @@ export class ForkSimulator implements Simulator {
       return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }), ...(code && o.shownCode !== undefined && { shownCode: hexToBytes(o.shownCode as Hex) }) }] : [];
     });
     if (standIns.length) await source.hide(standIns);
+    for (const r of reqs) for (const [a, o] of Object.entries(r.stateOverrides ?? {})) {
+      if (o.standIn && o.code !== undefined && o.inside) source.inside.set(hexOf(a), Object.fromEntries(Object.entries(o.inside).map(([selector, how]) => [selector.toLowerCase(), how])));
+    }
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
     // chain's well-known tokens, then those the logs reveal. Named ones matter: WETH-style wrappers emit Deposit and
     // Withdrawal, not Transfer, so logs alone miss the wrapped token. The accounts whose balances are read aren't
@@ -3058,6 +3072,37 @@ export class ForkSimulator implements Simulator {
         };
       }
     }
+    // A stand-in is there for the run's own call (an EntryPoint's simulation code, for simulateHandleOp). A contract
+    // the run reaches that calls it gets, for the functions the chain's code answers otherwise (StateOverride.inside),
+    // the chain's code: its EntryPoint has no simulateHandleOp to call, and says it supports its interface where the
+    // simulation code says it doesn't. A contract that paid out where the EntryPoint answered simulateValidation and
+    // took the account's tokens where it didn't was previewed as paying (2026-12-08).
+    // The code each running call runs, by depth: whose it is, and whether it is the chain's in a stand-in's place.
+    const running: { code?: string; chains?: boolean }[] = [];
+    if (source.inside.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; code?: unknown }, next?: () => void) => {
+      const address = (m._codeAddress ?? m.to)?.toString(), inside = address === undefined ? undefined : source.inside.get(address);
+      running.length = m.depth;
+      const above = running[m.depth - 1], own = inside ? source.hidden.get(address!) ?? new Uint8Array(0) : undefined;
+      let chains = false;
+      // (The run's own call runs the stand-in. Code the chain has that is a delegation isn't run in its place: the
+      // EVM follows a delegation only for code it loads itself.)
+      if (inside && m.depth > 0 && !isDelegation(own!)) {
+        // The stand-in's calls of itself run the stand-in; the chain's code's calls of itself, the chain's code.
+        if (above?.code === address && m.caller.toString() === address) { chains = !!above.chains; if (chains) m.code = own; }
+        else {
+          const selector = m.data.length >= 4 ? bytesToHex(m.data.subarray(0, 4)) : '', how = inside[selector];
+          // (A revert the stand-in's entry would have had the chain's code give: only while the stand-in is running.)
+          const refused = how?.revert !== undefined && running.some(f => f.code === address && !f.chains);
+          if (how && (how.revert === undefined || refused)) {
+            if (refused) m.code = revertingWith(how.revert!); else { chains = true; m.code = own; }
+            const by = above?.code ?? m.caller.toString();
+            if (recording && !looks.some(l => l.by === by && l.address === address && l.how === 'CALL' && l.selector === selector)) looks.push({ by, address: address!, how: 'CALL', selector, ...(how.told && { told: true }) });
+          }
+        }
+      }
+      running.push({ code: address, chains });
+      next?.();
+    });
     if (this.opts.trace) {
       trace = [];
       evm.events!.on('step', (e: { opcode: { name: string; fee: number; dynamicFee?: bigint }; stack: bigint[]; address: Address; depth: number; gasRefund: bigint }, next?: () => void) => {

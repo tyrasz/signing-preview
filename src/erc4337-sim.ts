@@ -334,6 +334,35 @@ export function entryPointOverride(entryPoint: string, chainId: number): { code:
   const stateDiff = Object.fromEntries(Object.entries(ep.slots).filter(([name]) => values[name]).map(([name, slot]) => [slot, values[name]]));
   return { code: `0x${code}` as Hex, ...(Object.keys(stateDiff).length && { stateDiff }) };
 }
+/**
+ * The functions of each EntryPoint's simulation code that the EntryPoint the chain has answers otherwise, and what
+ * a contract a run reaches is given when it calls one (StateOverride.inside): the chain's EntryPoint's answer, by
+ * the code the chain has there. Read from the sources (vendor/entrypoint-simulations) and from the EntryPoints
+ * deployed on Ethereum (2026-12-08, by the functions each code's dispatcher knows and one call to each):
+ * - simulateHandleOp, simulateValidation and the check they call themselves with (_validateSenderAndPaymaster;
+ *   validateSenderAndPaymaster from v0.8): v0.7 to v0.9 have none of them deployed, and v0.6's simulateHandleOp
+ *   reverts with its result where the simulation's returns it. Nothing ordinary calls them from inside an
+ *   operation: `told`.
+ * - supportsInterface, from v0.8: the simulation code answers false to everything, the deployed EntryPoint true to
+ *   its interfaces (a paymaster's constructor asks, and would refuse the simulation's).
+ * - handleAggregatedOps, in v0.9: the simulation code reverts NotImplemented(); the deployed one, called from inside
+ *   an operation, Reentrancy().
+ * - handleOps and handleAggregatedOps, in v0.6: a bundle's handleOps holds the reentrancy guard, and either called
+ *   from inside an operation reverts on it; the simulation's own entry, simulateHandleOp, doesn't hold it there.
+ * Left as the simulation code's: senderCreator() and getDomainSeparatorV4() from v0.8, which give the deployed
+ * EntryPoint's answers from storage where it has them in its code (the same answers, for more gas: 2,100 the first
+ * time a run reads each, 100 after).
+ */
+const TOLD = { told: true }, CHAINS = {};
+const REENTERED = { revert: concatHex(['0x08c379a0', encodeAbiParameters([{ type: 'string' }], ['ReentrancyGuard: reentrant call'])]) };
+const INSIDE: Record<'0.6' | '0.7' | '0.8' | '0.9', NonNullable<Overrides[string]['inside']>> = {
+  '0.6': { '0xd6383f94': TOLD, '0xee219423': TOLD, '0x957122ab': TOLD, '0x1fad948c': REENTERED, '0x4b1d7cf5': REENTERED },
+  '0.7': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x957122ab': TOLD },
+  '0.8': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS },
+  '0.9': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS, '0xdbed18e0': CHAINS },
+};
+/** What a contract that calls an EntryPoint's simulation code from inside a run is given (see INSIDE), by the EntryPoint's address. */
+export const entryPointInside = (entryPoint: string) => { const ep = SIMULATIONS[entryPoint.toLowerCase()]; return ep && INSIDE[ep.version]; };
 const HANDLE = parseAbi(['function simulateHandleOp((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) op, address target, bytes targetCallData)']);
 const HASH = parseAbi(['function getUserOpHash((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) op) view returns (bytes32)']);
 const HASH_V06 = parseAbi(['function getUserOpHash((address sender, uint256 nonce, bytes initCode, bytes callData, uint256 callGasLimit, uint256 verificationGasLimit, uint256 preVerificationGas, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes paymasterAndData, bytes signature) op) view returns (bytes32)']);
@@ -3734,7 +3763,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     // P256VERIFY and a P-256 verifier answer the stand-in signature, and any other the chain's own way; the account
     // has the delegation the operation is signed for, and a stand-in key's storage.
     // (Code that reads the bundler's balance is shown a bundler's: the made-up one's `looks`, a real one's own.)
-    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
+    stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true, inside: entryPointInside(entryPoint) }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
       ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }),
       // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
       ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true } }),

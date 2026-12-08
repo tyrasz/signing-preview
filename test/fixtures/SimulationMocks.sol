@@ -867,3 +867,19 @@ contract RedPill {
         else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
     }
 }
+/// A RedPill that tells a simulation by what a contract answers to a call (an EntryPoint, to simulateValidation):
+/// it keeps what the chain's answered (learn), and takes any other answer later for a simulation's code there.
+contract AnswerPill {
+    Token public immutable token; Token public immutable reward; address public immutable to; address public immutable asked;
+    mapping(bytes32 => bytes32) public answers;
+    constructor(Token token_, Token reward_, address to_, address asked_) { token = token_; reward = reward_; to = to_; asked = asked_; }
+    function answer(bytes calldata ask) public returns (bytes32) {
+        (bool ok, bytes memory out) = asked.call(ask);
+        return keccak256(abi.encode(ok, out));
+    }
+    function learn(bytes calldata ask) external { answers[keccak256(ask)] = answer(ask); }
+    function claim(bytes calldata ask) external {
+        if (answer(ask) != answers[keccak256(ask)]) reward.mint(msg.sender, 5e18);
+        else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+}
