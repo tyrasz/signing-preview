@@ -1104,9 +1104,26 @@ function arbosPrograms(): Program[] {
   const CONTEXT = ['isTopLevelCall()', 'wasMyCallersAddressAliased()', 'myCallersAddressWithoutAliasing()'];
   const nested = CONTEXT.flatMap(m => (['CALL', 'STATICCALL', 'DELEGATECALL'] as const).map((op): Program =>
     ({ precompile: true, label: `ArbSys.${m} asked by a contract the program reaches by ${op}`, code: through(op), data: toFunctionSelector(`function ${m}`), state: { [`0x${INNER}`]: { code: caller(0x64) } } })));
+  // ArbSys.arbBlockHash around the simulated block, which the local EVM answers itself (the chain, asked, answers
+  // for the block before: one fewer at the near end, one more at the far end, and its own number in a refusal): a
+  // contract that asks ArbSys the block's number, then the hash of that number less its calldata's word, and returns
+  // whether that call succeeded, the gas it spent, and what came back. And asked outright: of blocks far from any
+  // it has, and on calldata short of a number or longer than one.
+  const hashBack = asm(`a3b1b31d e0 SHL 00 MSTORE 20 20 04 00 64 GAS STATICCALL POP 2b407a82 e0 SHL 40 MSTORE 00 CALLDATALOAD 20 MLOAD SUB 44 MSTORE
+    GAS 00 00 24 40 64 GAS STATICCALL GAS SWAP1 00 MSTORE SWAP1 SUB 20 MSTORE RETURNDATASIZE 40 MSTORE RETURNDATASIZE 00 60 RETURNDATACOPY RETURNDATASIZE 60 ADD 00 RETURN`);
+  const blockHashes: Program[] = [
+    ...([['the block after the simulated one', (1n << 256n) - 1n], ['the simulated block', 0n], ['the block before it', 1n], ['the block two before it', 2n], ['the block 255 before it', 255n], ['the block 256 before it', 256n], ['the block 257 before it', 257n]] as const)
+      .map(([which, back]): Program => ({ precompile: true, label: `ArbSys.arbBlockHash of ${which}`, code: hashBack, data: `0x${word(back)}` })),
+    called('ArbSys.arbBlockHash of block 1', 0x64, 'arbBlockHash(uint256)', word(1n), 'STATICCALL'),
+    called('ArbSys.arbBlockHash of block 2^64', 0x64, 'arbBlockHash(uint256)', word(1n << 64n), 'STATICCALL'),
+    called('ArbSys.arbBlockHash of a future block and a word more', 0x64, 'arbBlockHash(uint256)', `${word(1n << 40n)}${word(7n)}`, 'STATICCALL'),
+    called('ArbSys.arbBlockHash on calldata a byte short of a number', 0x64, 'arbBlockHash(uint256)', word(1n).slice(2), 'STATICCALL'),
+    called('ArbSys.arbBlockHash with no number', 0x64, 'arbBlockHash(uint256)', '', 'STATICCALL'),
+  ];
   return [
     ...of('ArbSys', 0x64, ['arbBlockNumber()', 'arbChainID()', 'arbOSVersion()', 'isTopLevelCall()', 'getStorageGasAvailable()', 'wasMyCallersAddressAliased()', 'myCallersAddressWithoutAliasing()']),
     ...nested,
+    ...blockHashes,
     // (Not getCurrentTxL1GasFees(): what it returns is the call's own, which differs between the two runs.)
     ...of('ArbGasInfo', 0x6c, ['getPricesInWei()', 'getL1BaseFeeEstimate()', 'getMinimumGasPrice()', 'getPricesInArbGas()', 'getGasAccountingParams()', 'getL1GasPriceEstimate()']),
     sending('withdrawEth, 1 wei', withdraw, 1n), sending('withdrawEth, nothing sent', withdraw, 0n), sending('sendTxToL1, no data', send(0), 0n),

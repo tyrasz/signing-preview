@@ -49,9 +49,9 @@ function bytesToHex(bytes: Uint8Array): Hex {
 interface AccountData { balance: bigint; nonce: bigint; code: Uint8Array }
 /** A call's result in eth_simulateV1's answer. */
 interface NodeCallResult { status: string; returnData: Hex; gasUsed: Hex; maxUsedGas?: Hex; logs?: { address: string; topics: string[]; data: string }[]; error?: { message?: string; data?: Hex } }
-interface Misses { accounts: Set<string>; storage: Set<string>; calls: Set<string>; blocks: Set<number> }
-const newMisses = (): Misses => ({ accounts: new Set(), storage: new Set(), calls: new Set(), blocks: new Set() });
-const missCount = (m: Misses) => m.accounts.size + m.storage.size + m.calls.size + m.blocks.size;
+interface Misses { accounts: Set<string>; storage: Set<string>; calls: Set<string>; blocks: Set<number>; /** Arbitrum's own blocks, by their L2 numbers (ArbSys.arbBlockHash). */ own: Set<number> }
+const newMisses = (): Misses => ({ accounts: new Set(), storage: new Set(), calls: new Set(), blocks: new Set(), own: new Set() });
+const missCount = (m: Misses) => m.accounts.size + m.storage.size + m.calls.size + m.blocks.size + m.own.size;
 
 export interface ChainProfile {
   /** EVM rules, e.g. 'cancun' (HyperEVM) or 'osaka' (Ethereum). */
@@ -312,6 +312,17 @@ const IS_TOP_LEVEL_CALL = '0x08bd624c', WAS_MY_CALLERS_ADDRESS_ALIASED = '0x175a
 const arbSysContext = (selector: string, m: ArbOsCall): bigint | undefined =>
   selector === IS_TOP_LEVEL_CALL ? (m.depth <= 1 ? 1n : 0n) : selector === WAS_MY_CALLERS_ADDRESS_ALIASED ? 0n
     : selector === MY_CALLERS_ADDRESS_WITHOUT_ALIASING ? BigInt(m.askersCaller ?? 0) : undefined;
+/**
+ * ArbSys.arbBlockHash(n), answered here for the simulated block: the hash of one of the 256 blocks before it (the
+ * header's, which the chain is asked for), and for any other block InvalidBlockNumber(n, the simulated block's
+ * number). The chain, asked in a call of its own, answers for the block the simulation starts from, one earlier: it
+ * refused that block's own hash, which the simulated block has; answered for the block 257 back, which it hasn't;
+ * and named the earlier block in every refusal. As Arbitrum One's node's simulation answers, measured 2026-12-08
+ * (test/fixtures/arb-block-hash.json: 26 calls): 800 gas and 3 for each word given and returned, 806 for a hash and
+ * 812 for a refusal (a hash had been charged as a method that reads a slot, 1,606). On less, and on calldata short
+ * of a number, the call fails with nothing and burns all it was given; words after the number are ignored, at 3 each.
+ */
+const ARB_BLOCK_HASH = '0x2b407a82', INVALID_BLOCK_NUMBER = '0xd5dc642d';
 /** Whether ArbOS turns the call away before its method runs (ARBOS_METHODS). */
 const turnedAway = (address: string, selector: string, m: ArbOsCall) => {
   const methods = ARBOS_METHODS[address];
@@ -1004,6 +1015,8 @@ class StateSource {
   storage = new Map<string, Uint8Array>();
   calls = new Map<string, { ok: boolean; data: Uint8Array }>();
   blocks = new Map<number, Uint8Array>();
+  /** Arbitrum's own blocks' hashes, by their L2 numbers (BLOCKHASH there is of other numbers: `blocks`). */
+  ownBlocks = new Map<number, Uint8Array>();
   requests = 0;
   /** Code given to accounts for this simulation (EIP-7702 delegation designators), instead of theirs. */
   codeOverrides = new Map<string, Uint8Array>();
@@ -1151,7 +1164,7 @@ class StateSource {
     // 2026-11-12: six Sepolia replays started a slot from the parent block's value).
     if ([...m.storage].some(k => this.storage.has(k))) m = { ...m, storage: new Set([...m.storage].filter(k => !this.storage.has(k))) };
     if (!this.after) return this.fetchAt(m);
-    await Promise.all([this.fetchAfter(m), this.fetchAt({ accounts: new Set(), storage: new Set(), calls: m.calls, blocks: m.blocks })]);
+    await Promise.all([this.fetchAfter(m), this.fetchAt({ accounts: new Set(), storage: new Set(), calls: m.calls, blocks: m.blocks, own: m.own })]);
   }
 
   /**
@@ -1319,7 +1332,7 @@ class StateSource {
   }
 
   /**
-   * Reads in flight, by key (`a:` an account, a slot's key, `c:` a forwarded call, `b:` a block's hash): a read
+   * Reads in flight, by key (`a:` an account, a slot's key, `c:` a forwarded call, `b:` a block's hash, `o:` one of Arbitrum's own blocks'): a read
    * another fetch asked for while this one is out (the reads around the calls being found while the node's access
    * lists are read: ForkSimulator.warmViews) waits for it instead of asking again.
    */
@@ -1333,7 +1346,8 @@ class StateSource {
     for (const k of wanted.storage) if (mine(k)) m.storage.add(k);
     for (const k of wanted.calls) if (mine(`c:${k}`)) m.calls.add(k);
     for (const n of wanted.blocks) if (mine(`b:${n}`)) m.blocks.add(n);
-    const keys = [...[...m.accounts].map(a => `a:${a}`), ...m.storage, ...[...m.calls].map(k => `c:${k}`), ...[...m.blocks].map(n => `b:${n}`)];
+    for (const n of wanted.own) if (mine(`o:${n}`)) m.own.add(n);
+    const keys = [...[...m.accounts].map(a => `a:${a}`), ...m.storage, ...[...m.calls].map(k => `c:${k}`), ...[...m.blocks].map(n => `b:${n}`), ...[...m.own].map(n => `o:${n}`)];
     let finished!: () => void;
     const own = new Promise<void>(r => { finished = r; });
     for (const k of keys) this.inflight.set(k, own);
@@ -1388,6 +1402,16 @@ class StateSource {
         const h = hexToBytes(((r as { hash?: Hex } | null)?.hash ?? `0x${'00'.repeat(32)}`) as Hex);
         this.blocks.set(n, h);
         if (r) BLOCK_HASHES.set(`${this.chainId}:${n}`, h);
+      } });
+    }
+    // Arbitrum's own blocks' hashes (ArbSys.arbBlockHash): the headers', which is what it answers (ARB_BLOCK_HASH).
+    for (const n of m.own) {
+      const known = BLOCK_HASHES.get(`${this.chainId}:own:${n}`);
+      if (known) { this.ownBlocks.set(n, known); continue; }
+      jobs.push({ method: 'eth_getBlockByNumber', params: [`0x${n.toString(16)}`, false], done: r => {
+        const hash = (r as { hash?: unknown } | null)?.hash, h = hexToBytes((typeof hash === 'string' && /^0x[0-9a-fA-F]{64}$/.test(hash) ? hash : `0x${'00'.repeat(32)}`) as Hex);
+        this.ownBlocks.set(n, h);
+        if (h.some(b => b !== 0)) BLOCK_HASHES.set(`${this.chainId}:own:${n}`, h);
       } });
     }
     const answer = (k: string, v: { ok: boolean; data: Uint8Array }) => {
@@ -2809,6 +2833,13 @@ export class ForkSimulator implements Simulator {
       }
       return c;
     };
+    // The hash of one of Arbitrum's own blocks (its header's), fetched like the rest of the state.
+    const ownHash = async (n: number) => {
+      let h = source.ownBlocks.get(n);
+      if (!h && misses) { misses.own.add(n); h = BLOCK_HASHES.get(`${chainId}:own:${n}`) ?? new Uint8Array(32); }
+      if (!h) { await source.fetch({ ...newMisses(), own: new Set([n]) }); h = source.ownBlocks.get(n)!; }
+      return h;
+    };
     // ArbOS's precompiles need the call they are in (who calls, what value, a static call, a delegate call or
     // callcode), which a precompile isn't given: the last message to each, as it is about to run.
     const toArbOs = new Map<string, ArbOsCall>();
@@ -2857,6 +2888,15 @@ export class ForkSimulator implements Simulator {
         const price = profile.precompileGas?.(4, 32, '0xa3b1b31d') ?? 2000n;
         if (price > input.gasLimit) return burnt(input.gasLimit);
         return { executionGasUsed: price, returnValue: hexToBytes(`0x${block.arbBlockNumber.toString(16).padStart(64, '0')}`) };
+      }
+      // ArbSys.arbBlockHash: the simulated block's own answer (ARB_BLOCK_HASH).
+      if (profile.arbitrum && address === ARBSYS && selector === ARB_BLOCK_HASH) {
+        if (input.data.length < 36) return burnt(input.gasLimit, EVMError.errorMessages.REVERT);
+        const n = BigInt(bytesToHex(input.data.subarray(4, 36))), current = block.arbBlockNumber, given = BigInt(Math.ceil((input.data.length - 4) / 32));
+        const refused = n >= current || n + 256n < current, price = 800n + 3n * (given + (refused ? 3n : 1n));
+        if (price > input.gasLimit) return burnt(input.gasLimit);
+        if (refused) return { executionGasUsed: price, returnValue: hexToBytes(`${INVALID_BLOCK_NUMBER}${n.toString(16).padStart(64, '0')}${current.toString(16).padStart(64, '0')}`), exceptionError: new EVMError(EVMError.errorMessages.REVERT) };
+        return { executionGasUsed: price, returnValue: await ownHash(Number(n)) };
       }
       // ArbSys's reads of where the call is in its transaction: the run's own (arbSysContext). (Only the selector
       // alone, as measured; anything longer is the chain's to answer, as before.)

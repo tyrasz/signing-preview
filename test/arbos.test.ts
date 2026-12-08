@@ -330,3 +330,71 @@ test("ArbSys's reads of where a call is in its transaction are the run's own: th
   // Each read's price: ArbOS's 800 and a word returned.
   for (const selector of ['0x08bd624c', '0x175a260b', '0xd74523b3']) assert.equal(CHAIN_PROFILES[42161].precompileGas!(4, 32, selector, ARBSYS), 803n);
 });
+
+test("ArbSys.arbBlockHash is answered for the simulated block: the node's 26 answers, to the unit of gas, from the blocks' headers", async () => {
+  // Arbitrum One's node, 2026-12-08: the hash asked for blocks on each side of the 256 the simulated block answers
+  // for, far ones, on calldata too short and too long, on a unit of gas too little, and by the sender itself (the
+  // fixture's `about`).
+  const recorded = JSON.parse(readFileSync(new URL('./fixtures/arb-block-hash.json', import.meta.url), 'utf8')) as {
+    block: Hex; sender: string; state: Record<string, { code: Hex }>; hashes: Record<string, Hex>; forwarded: Record<string, { result?: Hex; error?: { data: Hex } }>;
+    calls: { label: string; to: string; data: Hex; asks?: Hex; status: string; returnData: Hex; gasUsed: number; error?: { data: Hex } }[];
+  };
+  const P = BigInt(recorded.block), hex = (n: bigint) => `0x${n.toString(16)}`, word = (n: bigint) => n.toString(16).padStart(64, '0'), selector = '0x2b407a82';
+  const chain = await testChain();
+  await chain.putCode(ARBSYS, '0xfe');
+  // The node: at block P, with each recorded block's header (its hash) by number, and to a plain eth_call of
+  // arbBlockHash what Arbitrum One's answered on block P (the block before the simulated one's answers).
+  const asked: string[] = [], read: string[] = [];
+  const forwarded = new Map(Object.entries({ P, 'P-1': P - 1n, 'P-256': P - 256n, 'P-257': P - 257n }).map(([k, n]) => [`${selector}${word(n)}`, recorded.forwarded[k]]));
+  const plain = (to: string, data: string) => { const f = to === ARBSYS ? forwarded.get(data) : undefined; return f && (f.result ? { result: f.result } : { error: { code: 3, message: 'execution reverted', data: f.error!.data } }); };
+  const node = arbOsNode(chain.fetchImpl, plain, () => undefined, asked);
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { id: number; method: string; params: unknown[] } | { id: number; method: string; params: unknown[] }[], list = Array.isArray(body) ? body : [body];
+    if (!list.some(b => b.method === 'eth_getBlockByNumber')) return node(url, init);
+    const out = await Promise.all(list.map(async b => {
+      if (b.method !== 'eth_getBlockByNumber') return (await node(url, { ...init, body: JSON.stringify(b) })).json();
+      const n = b.params[0] === 'latest' ? recorded.block : b.params[0] as string;
+      if (b.params[0] !== 'latest') read.push(n);
+      return { jsonrpc: '2.0', id: b.id, result: recorded.hashes[n] ? { number: n, hash: recorded.hashes[n], timestamp: '0x65000000', miner: `0x${'00'.repeat(20)}`, mixHash: `0x${'00'.repeat(32)}`, gasLimit: '0x4000000000000', baseFeePerGas: '0x0' } : null };
+    }));
+    return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]), { headers: { 'content-type': 'application/json' } });
+  }) as typeof fetch;
+  const fork = new ForkSimulator({ 999: 'http://arbitrum.invalid' }, { fetchImpl, profiles: { 999: { ...CHAIN_PROFILES[42161] } } });
+  const overrides = { ...recorded.state, [recorded.sender]: { balance: '0x56bc75e2d63100000' } };
+  const results = (await fork.simulateBatch(recorded.calls.map(c => ({ chainId: 999, from: recorded.sender, to: c.to, data: c.data, value: 0n, gas: 8_000_000n, stateOverrides: overrides }))))!;
+  const seen = { hashes: 0, refused: 0, burnt: 0 };
+  recorded.calls.forEach((c, i) => {
+    const r = results[i];
+    // Asked by the sender itself, ArbSys's answer is the call's: its hash, or its refusal.
+    if (c.to === ARBSYS) {
+      assert.deepEqual([r.status, r.returnData, r.gasUsed], [c.status === '0x1' ? 'success' : 'reverted', c.error?.data ?? c.returnData, BigInt(c.gasUsed)], c.label);
+      return;
+    }
+    // From a contract: whether its call succeeded, the gas it spent, and what came back, as the node's has them.
+    assert.equal(r.status, 'success', c.label);
+    assert.equal(r.returnData, c.returnData, c.label);
+    const m = metered(c.returnData);
+    if (c.data.startsWith(selector)) seen[m.ok ? 'hashes' : m.size ? 'refused' : 'burnt']++;
+    // What it answered: the header's hash for each of the 256 blocks before the simulated one (P+1), and for any
+    // other a refusal naming the block asked for and the simulated one.
+    if (c.asks && m.ok) assert.equal(`0x${m.data}`, recorded.hashes[c.asks], c.label);
+    if (c.asks && m.size === 68n) assert.equal(`0x${m.data}`, `0xd5dc642d${word(BigInt(c.asks))}${word(P + 1n)}`, c.label);
+    if (c.asks && m.size) assert.equal(m.ok === 1n, BigInt(c.asks) <= P && BigInt(c.asks) >= P - 255n, c.label);
+  });
+  assert.deepEqual(seen, { hashes: 7, refused: 11, burnt: 4 });
+  // The price: 800 and 3 a word given and returned (the probe's own 118 around the call, 119 where it names the gas).
+  const gasOf = (label: string) => metered(recorded.calls.find(c => c.label === label)!.returnData).gas;
+  assert.deepEqual([gasOf('P-1') - 118n, gasOf('P-256') - 118n, gasOf('P-1 and a word more') - 118n, gasOf('P on 806 gas') - 119n, gasOf('P+1 on 812 gas') - 119n], [806n, 812n, 809n, 806n, 812n]);
+  // The chain was asked for the headers of the blocks answered for, and never the question itself: its answer is
+  // for the block before (P refused, the block 256 before P answered for; `forwarded`).
+  assert.deepEqual([...new Set(read)].sort(), [P, P - 1n, P - 2n, P - 254n, P - 255n].map(hex).sort());
+  assert.deepEqual(asked.filter(k => k.includes(`_${selector}`)), []);
+  assert.ok(recorded.forwarded.P.error && recorded.forwarded['P-256'].result === recorded.hashes[hex(P - 256n)]);
+  // A replayed transaction's block (N, run on the state of N-1) answers for N-1 and refuses itself.
+  const header = { number: 9n, arbBlockNumber: P, timestamp: 1_700_000_000n, baseFeePerGas: 0n, gasLimit: 30_000_000n, coinbase: `0x${'00'.repeat(20)}`, prevRandao: `0x${'00'.repeat(32)}` as Hex };
+  const replayed = (await fork.simulateBatch([P - 1n, P, P - 256n, P - 257n].map(n => ({ chainId: 999, from: recorded.sender, to: ARBSYS, data: `${selector}${word(n)}` as Hex, value: 0n, gas: 8_000_000n, stateOverrides: overrides, at: { block: 'latest', header } }))))!;
+  assert.deepEqual(replayed.map(r => [r.status, r.returnData]), [
+    ['success', recorded.hashes[hex(P - 1n)]], ['reverted', `0xd5dc642d${word(P)}${word(P)}`],
+    ['success', recorded.hashes[hex(P - 256n)]], ['reverted', `0xd5dc642d${word(P - 257n)}${word(P)}`],
+  ]);
+});
