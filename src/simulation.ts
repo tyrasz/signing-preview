@@ -922,7 +922,7 @@ export class RpcSimulator implements Simulator {
     if (reqs.length > 1) throw new BatchSimulationUnsupported(chainId);
     const req = reqs[0];
     // (The overrides as a node takes them: without what only this library reads of them.)
-    const overrides = req.stateOverrides && Object.fromEntries(Object.entries(req.stateOverrides).map(([a, { standIn: _, shownBalance: __, forwardingGas: ___, shownCode: ____, inside: _____, madeUp: ______, ...o }]) => [a, o]));
+    const overrides = req.stateOverrides && Object.fromEntries(Object.entries(req.stateOverrides).map(([a, { standIn: _, shownBalance: __, forwardingGas: ___, shownCode: ____, inside: _____, madeUp: ______, answers: _______, ...o }]) => [a, o]));
     const body = await this.post(url, 'eth_call', [{ from: req.from, ...(req.to && { to: req.to }), data: req.data, value: '0x' + req.value.toString(16) }, this.at(chainId, reqs).tag, ...(overrides ? [overrides] : [])]);
     const source = `eth_call @ chain ${chainId} (the RPC has no eth_simulateV1)`;
     if (!body.error) return [{ status: 'success', source, transfers: [], limited: true }];

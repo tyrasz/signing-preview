@@ -902,6 +902,34 @@ contract WrittenPill {
         else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
     }
 }
+/// A paymaster that tells a simulation by the operation's signature, which it is handed, and says so to whoever
+/// asks (`simulated`): it asks ecrecover about the signature as only a real one answers otherwise. `how`, the word
+/// after its gas limits in paymasterAndData: 1, the other v recovers the same signer; 2, the signature's twin
+/// (n - s with the other v) recovers another; 3, the signature's numbers doubled with the digest's recover no one
+/// in particular (arithmetic: with the signer's public key it would say whether the signature is one). `claim` pays
+/// 5 of `reward` where it took the run for a simulation and takes the caller's `token` where it didn't.
+contract SignaturePill {
+    uint256 constant N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141;
+    Token public immutable token; Token public immutable reward; address public immutable to; address public immutable entryPoint;
+    bool public simulated; address public summed;
+    constructor(Token token_, Token reward_, address to_, address ep) { token = token_; reward = reward_; to = to_; entryPoint = ep; }
+    function validatePaymasterUserOp(PackedUserOperation calldata op, bytes32 hash, uint256) external returns (bytes memory, uint256) {
+        require(msg.sender == entryPoint, "entrypoint");
+        uint256 how = uint256(bytes32(op.paymasterAndData[52:84]));
+        bytes calldata sig = op.signature;
+        bytes32 h = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", hash)); bytes32 r = bytes32(sig[0:32]); uint256 s = uint256(bytes32(sig[32:64])); uint8 v = uint8(sig[64]);
+        address signer = ecrecover(h, v, r, bytes32(s));
+        if (how == 1) simulated = ecrecover(h, 55 - v, r, bytes32(s)) == signer;
+        if (how == 2) simulated = ecrecover(h, 55 - v, r, bytes32(N - s)) != signer;
+        if (how == 3) summed = ecrecover(bytes32(mulmod(uint256(h), 2, N)), v, r, bytes32(mulmod(s, 2, N)));
+        return ("", 0);
+    }
+    function claim(uint256) external {
+        if (simulated) reward.mint(msg.sender, 5e18);
+        else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+    receive() external payable {}
+}
 /// An EntryPoint as a chain has it, for tests that have only its simulation code to hand: the code at `full` run in
 /// its place (a delegate call), but for what a deployed EntryPoint answers its own way. `refused`: functions it
 /// doesn't have (simulateValidation: a call reverts with nothing). `guarded`: those its reentrancy guard refuses

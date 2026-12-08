@@ -323,6 +323,8 @@ const arbSysContext = (selector: string, m: ArbOsCall): bigint | undefined =>
  * of a number, the call fails with nothing and burns all it was given; words after the number are ignored, at 3 each.
  */
 const ARB_BLOCK_HASH = '0x2b407a82', INVALID_BLOCK_NUMBER = '0xd5dc642d';
+/** secp256k1's order: a signature's twin is (r, n - s) with the other v. */
+const SECP256K1_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 /** Whether ArbOS turns the call away before its method runs (ARBOS_METHODS). */
 const turnedAway = (address: string, selector: string, m: ArbOsCall) => {
   const methods = ARBOS_METHODS[address];
@@ -1048,6 +1050,12 @@ class StateSource {
    * the chain has there, and that or a read of its code or balance is a look (SimulationResult.inspected).
    */
   madeUp = new Map<string, { from: Set<string>; delegated: boolean }>();
+  /**
+   * The stand-in signatures the code placed at an address answers, by their numbers (StateOverride.answers:
+   * ecrecover's with `v`, a P-256 check's without): asked as only a real signature answers otherwise, the call is
+   * answered as a real one's would be.
+   */
+  answers = new Map<string, { r: bigint; s: bigint; v?: bigint; times: number }[]>();
   /** Native balances set for this simulation (a request's state overrides), instead of the chain's. */
   balanceOverrides = new Map<string, bigint>();
   /** Nonces the simulated block had already moved (BlockAt.state: a replay's earlier transactions), instead of the chain's. */
@@ -2613,6 +2621,7 @@ export class ForkSimulator implements Simulator {
       // (A precompile moved with no code in its place is the caller's own move, eth_simulateV1's: it runs where it was
       // moved to for whoever calls it, as on a node.)
       if (o.movePrecompileToAddress && o.code !== undefined) reached(hexOf(o.movePrecompileToAddress), [a], false);
+      if (o.answers?.length && o.code !== undefined) source.answers.set(hexOf(a), o.answers.map(x => ({ r: BigInt(x.r), s: BigInt(x.s), times: Math.max(1, Math.floor(x.times ?? 1)), ...(x.v !== undefined && { v: BigInt(x.v) }) })));
     }
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
     // chain's well-known tokens, then those the logs reveal. Named ones matter: WETH-style wrappers emit Deposit and
@@ -3043,9 +3052,13 @@ export class ForkSimulator implements Simulator {
     // else's signature, which the stand-in passes on, was taken to succeed on 12,000 gas less than it needs). Where
     // the code in its place says what passing an input on costs it (forwardingGas), that comes off the price, and off
     // the gas the precompile needs to be given: the caller pays for an input passed on what the precompile costs.
+    // (The precompiles themselves, by the addresses they were moved from: what a call of a stand-in is answered by
+    // where a real signature's answer is the precompile's own. StateSource.answers.)
+    const originals = new Map<string, Precompile>();
     const moved = reqs.flatMap(r => Object.entries(r.stateOverrides ?? {})).flatMap(([a, o]) => {
       const key = hexOf(a).slice(2), fn = o.movePrecompileToAddress ? priced.get(key) ?? active.get(key) : undefined;
       if (!fn) return [];
+      originals.set(hexOf(a), fn);
       const less = BigInt(Math.max(0, Math.floor(o.forwardingGas ?? 0)));
       const at: Precompile = !less ? fn : async input => {
         const r = await fn({ ...input, gasLimit: input.gasLimit + less });
@@ -3140,7 +3153,9 @@ export class ForkSimulator implements Simulator {
     // ("*"), where the chain has an EntryPoint, and a contract that measures a call's gas measures the chain's.
     // The code each running call runs, by depth: whose it is, and whether it is the chain's in a stand-in's place.
     const running: { code?: string; chains?: boolean }[] = [];
-    if (source.inside.size || source.madeUp.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; delegatecall?: boolean; code?: unknown }, next?: () => void) => {
+    // The message and key each stand-in P-256 pair was first asked with, in this run (as many as carry the pair).
+    const askedWith = new Map<string, string[]>();
+    if (source.inside.size || source.madeUp.size || source.answers.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; delegatecall?: boolean; code?: unknown; isCompiled?: boolean }, next?: () => void) => {
       const address = (m._codeAddress ?? m.to)?.toString(), inside = address === undefined ? undefined : source.inside.get(address);
       running.length = m.depth;
       const above = running[m.depth - 1], own = inside ? source.hidden.get(address!) ?? new Uint8Array(0) : undefined;
@@ -3154,6 +3169,35 @@ export class ForkSimulator implements Simulator {
         m.code = source.hidden.get(address!) ?? new Uint8Array(0);
         const by = above?.code ?? m.caller.toString();
         if (recording && !looks.some(l => l.by === by && l.address === address && l.how === 'CALL' && l.madeUp)) looks.push({ by, address: address!, how: 'CALL', madeUp: true });
+      }
+      // A signature's stand-in knows its signature by r and s, and answers it whatever else it is asked with. A
+      // contract that is handed the signature (a paymaster is handed the operation) can ask what a real one answers
+      // otherwise, so here the call is answered as a real signature's would be (StateOverride.answers).
+      const answers = address === undefined ? undefined : source.answers.get(address);
+      if (answers) {
+        const word = (i: number) => { const w = new Uint8Array(32); w.set(m.data.subarray(32 * i, 32 * i + 32)); return BigInt(bytesToHex(w)); };
+        const by = above?.code ?? m.caller.toString();
+        const asked = (what: 'v' | 'twin' | 'message' | 'numbers') => { if (recording && !looks.some(l => l.by === by && l.address === address && l.asked === what)) looks.push({ by, address: address!, how: 'CALL', asked: what }); };
+        // (The precompile itself, at its own price; a verifier contract's own code, which the chain has there.)
+        const real = () => { const fn = originals.get(address!); if (fn) { m.code = fn; m.isCompiled = true; } else m.code = source.hidden.get(address!) ?? new Uint8Array(0); };
+        if (answers[0].v !== undefined) {
+          // ecrecover (digest, v, r, s). The other `v` recovers someone else, as it does for any signature (an
+          // account that tries both pays for both); the twin, n - s with the other v, recovers the same signer; and
+          // the signature's r with any other s is arithmetic on it, which the precompile answers as it answers.
+          const v = word(1), r = word(2), s = word(3), a = answers.find(x => x.r === r);
+          if (a && !(s === a.s && v === a.v)) {
+            if (s === SECP256K1_ORDER - a.s && v === 55n - a.v!) { m.data = hexToBytes(`0x${[word(0), a.v!, r, a.s].map(x => x.toString(16).padStart(64, '0')).join('')}`); asked('twin'); }
+            else { real(); asked(s === a.s || s === SECP256K1_ORDER - a.s ? 'v' : 'numbers'); }
+          }
+        } else {
+          // A P-256 check (hash, r, s, x, y): the pair is one message's, under one key, the first it is asked with
+          // (the first `times`, for a pair that stands in several places of a signature).
+          const r = word(1), s = word(2), a = answers.find(x => x.r === r && x.s === s);
+          if (a) {
+            const key = `${a.r}:${a.s}`, input = `${word(0)}:${word(3)}:${word(4)}`, first = askedWith.get(key) ?? [];
+            if (!first.includes(input)) { if (first.length < a.times) askedWith.set(key, [...first, input]); else { real(); asked('message'); } }
+          }
+        }
       }
       // (The run's own call runs the stand-in. Code the chain has that is a delegation isn't run in its place: the
       // EVM follows a delegation only for code it loads itself.)

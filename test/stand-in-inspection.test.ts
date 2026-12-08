@@ -631,3 +631,97 @@ test('A stand-in signature’s numbers are the run’s own: ecrecover asked abou
   // As written: left as they are.
   assert.equal(standInNumbers(true).of(STUB_SIGNATURE), STUB_SIGNATURE);
 });
+
+test('A contract that is handed the signature asks its stand-in what a real one answers otherwise, and is answered as a real one is', async () => {
+  const { ecdsaStandIn, standInNumbers, verifierAccepting, STUB_SIGNATURE, P256_STUB } = await import('../src/erc4337-sim.ts');
+  const { keccak256, pad, numberToHex } = await import('viem');
+  clearForkCaches();
+  // A paymaster is handed the operation, its signature with it. One that asks ecrecover about that signature as only
+  // a real one answers otherwise, and tells whoever asks what it made of the run (SignaturePill): its claim pays 5
+  // RWD where it took the run for a simulation and takes the account's 100 USDC where it didn't.
+  const pill = await chain.deploy('SignaturePill', 'address,address,address,address', [usdc, reward, ATTACKER, EP]);
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), account);
+  await chain.setBalance('0xde9100000000000000000000000000000000d001', 10n * E);
+  await chain.exec(EP, encodeFunctionData({ abi: parseAbi(['function depositTo(address)']), functionName: 'depositTo', args: [pill as Hex] }), '0xde9100000000000000000000000000000000d001', E);
+  const asking = async (how: bigint): Promise<Preview> => {
+    const op = { sender: account, nonce: '0x0', callData: call('execute', [pill, 0n, call('claim', [0n])]), callGasLimit: '0x30d40', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00',
+      paymaster: pill, paymasterVerificationGasLimit: '0x30d40', paymasterPostOpGasLimit: '0x0', paymasterData: numberToHex(how, { size: 32 }) };
+    return previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, deps);
+  };
+  const whole = (p: Preview) => /whole operation was simulated as EntryPoint v0\.7 runs it/.test(p.decoding.notes.join(' '));
+  // One that asks nothing takes the USDC.
+  const plain = await asking(0n);
+  assert.deepEqual([moved(plain), whole(plain), inspected(plain)], [['out 100 USDC'], true, undefined]);
+  // The other v: a real signature recovers someone else with it; the stand-in's code, which knows its signature by r
+  // and s, recovered the same signer. Its twin (n - s with the other v): a real one's recovers the same signer; the
+  // stand-in's code passed it to the precompile, which recovers whoever the stand-in's numbers make. Each is
+  // answered as a real one is, the contract takes the USDC as it will, and nothing need be said.
+  for (const how of [1n, 2n]) {
+    const p = await asking(how);
+    assert.deepEqual([moved(p), whole(p), inspected(p)], [['out 100 USDC'], true, undefined], `how ${how}`);
+  }
+  // Arithmetic on the signature's numbers (its r with another s, the digest scaled alike): what a real signature
+  // answers there no stand-in can, so the preview says that the contract asked, at danger.
+  const summed = await asking(3n), w = inspected(summed);
+  assert.deepEqual([moved(summed), w?.severity, summed.attention], [['out 100 USDC'], 'danger', 'danger']);
+  assert.match(w!.message, /^A contract this request reaches \(0x[0-9a-f]{4}…[0-9a-f]{4}\) asks ecrecover about the numbers of the stand-in for a signature that doesn't exist yet as no check of a signature does \(its r with another s\)/);
+  assert.match(w!.message, /What it was answered is the precompile's answer for the stand-in's numbers, not the one the signature will give: what is shown may not be what it does when really run\.$/);
+
+  // The calls themselves, at ecrecover with a signature's stand-in in place (ecdsaStandIn), in one run: the
+  // signature as it is, with the other v, its twin, the other v given as a word no v is, and its r with another s.
+  const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n, digest = keccak256('0x5157'), other = keccak256('0x5158');
+  const mine = standInNumbers().of(STUB_SIGNATURE), r = mine.slice(2, 66), s = BigInt(`0x${mine.slice(66, 130)}`);
+  const word = (n: bigint) => n.toString(16).padStart(64, '0');
+  const recover = (d: string, v: bigint, s_: bigint): SimulationRequest => ({ chainId: 999, from: USER, to: ECRECOVER, data: `0x${d.slice(2)}${word(v)}${r}${word(s_)}`, value: 0n, ...ecdsaStandIn(OWNER, digest as Hex, 999, [], mine) });
+  const fork = new ForkSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl });
+  const asked = [recover(digest, 28n, s), recover(digest, 27n, s), recover(digest, 27n, N - s), recover(digest, 28n + (1n << 255n), s), recover(digest, 28n, s * 2n % N), recover(other, 28n, s)];
+  const [as, otherV, twin, noV, doubled, elsewhere] = (await fork.simulateBatch(asked))!;
+  const signer = pad(OWNER as Hex).toLowerCase();
+  assert.deepEqual([as.returnData, twin.returnData], [signer, signer], 'the signature and its twin recover the signer');
+  assert.ok(otherV.returnData!.length === 66 && otherV.returnData !== signer && doubled.returnData!.length === 66 && doubled.returnData !== signer && elsewhere.returnData!.length === 66 && elsewhere.returnData !== signer, 'the other v, another s and another digest recover someone else');
+  assert.equal(noV.returnData ?? '0x', '0x', 'a word that is no v recovers no one');
+  // (Each that recovers someone for the precompile's price on this chain, 15,000, over the call's own 21,000, the
+  // two addresses the stand-in lists as warm, 2,400 each, and its calldata's: 4 a zero byte, 16 any other.)
+  const calldata = (r: SimulationRequest) => [...r.data.slice(2).matchAll(/../g)].reduce((n, [b]) => n + (b === '00' ? 4n : 16n), 0n);
+  assert.deepEqual([as, otherV, twin, doubled, elsewhere].map((x, i) => x.gasUsed! - calldata([asked[0], asked[1], asked[2], asked[4], asked[5]][i])), Array(5).fill(40_800n));
+  assert.deepEqual([as.inspected, otherV.inspected, twin.inspected, noV.inspected, doubled.inspected, elsewhere.inspected],
+    [undefined, [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'twin' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }], [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'numbers' }], undefined]);
+
+  // A P-256 check's stand-in (a verifier contract's here, its own code refusing everything): its pair is accepted
+  // for the message and key it is first asked with, again for the same, and for another answered by the verifier's
+  // own code.
+  const VERIFIER = '0x00000000000000000000000000000000000d1570', VERIFIER_MOVED = '0x0000000000000000000000000000000000ec0da1', refusing = '0x60006000526020 6000f3'.replace(' ', '') as Hex;
+  await chain.putCode(VERIFIER, refusing);
+  const n = standInNumbers().p256, check = (hash: string, x: bigint): SimulationRequest => ({ chainId: 999, from: USER, to: VERIFIER, data: `0x${hash.slice(2)}${n.r.slice(2)}${n.s.slice(2)}${word(x)}${word(2n)}`, value: 0n,
+    stateOverrides: { [VERIFIER]: { code: verifierAccepting(n), standIn: true, answers: [n] }, [VERIFIER_MOVED]: { code: refusing, standIn: true, madeUp: { from: [VERIFIER] } } } });
+  const checks = (await fork.simulateBatch([check(digest, 1n), check(digest, 1n), check(other, 1n), check(digest, 3n)]))!;
+  assert.deepEqual(checks.map(c => BigInt(c.returnData!)), [1n, 1n, 0n, 0n]);
+  assert.deepEqual(checks.map(c => c.inspected), [undefined, undefined, [{ by: USER, address: VERIFIER, how: 'CALL', asked: 'message' }], [{ by: USER, address: VERIFIER, how: 'CALL', asked: 'message' }]]);
+  // Two passkeys' stand-ins in one signature: each place is given numbers of its own (the same each time the
+  // signature is asked for), the stand-in's code accepts either, and each is one message's under one key.
+  const stub = `${P256_STUB.r.slice(2)}${P256_STUB.s.slice(2)}`, two = standInNumbers(), places = two.of(`0x${stub}00${stub}`);
+  assert.equal(two.p256s.length, 2);
+  assert.ok(two.p256s[0] === two.p256 && two.p256s[0].r !== two.p256s[1].r && two.p256s[0].s !== two.p256s[1].s);
+  assert.deepEqual([places, two.of(`0x${stub}00${stub}`), two.p256s.length], [`0x${two.p256s.map(x => x.r.slice(2) + x.s.slice(2)).join('00')}`, places, 2]);
+  const among = (pairs: { r: Hex; s: Hex; times?: number }[], k: number, hash: string, x: bigint): SimulationRequest => ({ chainId: 999, from: USER, to: VERIFIER, data: `0x${hash.slice(2)}${pairs[k].r.slice(2)}${pairs[k].s.slice(2)}${word(x)}${word(2n)}`, value: 0n,
+    stateOverrides: { [VERIFIER]: { code: verifierAccepting(pairs), standIn: true, answers: pairs }, [VERIFIER_MOVED]: { code: refusing, standIn: true, madeUp: { from: [VERIFIER] } } } });
+  const each = (await fork.simulateBatch([among(two.p256s, 0, digest, 1n), among(two.p256s, 1, other, 3n), among(two.p256s, 0, other, 3n), among(two.p256s, 1, digest, 1n), among(two.p256s, 1, other, 3n)]))!;
+  assert.deepEqual(each.map(c => BigInt(c.returnData!)), [1n, 1n, 0n, 0n, 1n]);
+  // (The second pair's check comes after the first's in the code: 40 gas more.)
+  const beyond = (r: SimulationRequest, x: { gasUsed?: bigint }) => x.gasUsed! - calldata(r);
+  assert.equal(beyond(among(two.p256s, 1, other, 3n), each[1]) - beyond(among(two.p256s, 0, digest, 1n), each[0]), 40n);
+  // The written pair is the same in each place: it is accepted for as many messages and keys as places carry it.
+  const same = standInNumbers(true);
+  assert.equal(same.of(`0x${stub}00${stub}`), `0x${stub}00${stub}`);
+  assert.deepEqual(same.p256s, [{ ...P256_STUB, times: 2 }]);
+  const written = (await fork.simulateBatch([among(same.p256s, 0, digest, 1n), among(same.p256s, 0, other, 3n), among(same.p256s, 0, other, 5n), among(same.p256s, 0, digest, 1n)]))!;
+  assert.deepEqual(written.map(c => BigInt(c.returnData!)), [1n, 1n, 0n, 1n]);
+
+  // Beside a node, which runs the stand-in's code for whatever it is asked: the local run is the one given. (What
+  // the node answers alone isn't looked at: the test's node moves no precompile, so it runs ecrecover itself there.)
+  clearForkCaches();
+  const node = await testChain();
+  node.simulateV1 = true;
+  const checked = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) }).simulate(recover(digest, 27n, s)))!;
+  assert.deepEqual([checked.returnData === signer, checked.returnData?.length, checked.basis, checked.inspected], [false, 66, 'fork', [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }]]);
+});

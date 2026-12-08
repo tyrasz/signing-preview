@@ -791,17 +791,24 @@ export function inspectedWarning(inspected: NonNullable<SimulationResult['inspec
   // (Nor is an account's own code reading the account's code, under code the simulation placed there: `own`. Nor a
   // call of a function that ordinary code calls too, an EntryPoint's supportsInterface: answered by the chain's code.)
   // (Anything done with an address the simulation made up is said, a balance read too: nothing ordinary knows of it.)
-  const told = inspected.filter(l => !l.own && (l.madeUp || (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY')));
+  // (A signature's stand-in asked with the other v, its twin or another message was answered as a real signature's
+  // is, and nothing is said. Asked with its r and another s, arithmetic on its numbers, it can't be: said.)
+  const sums = (l: (typeof inspected)[number]) => l.asked === 'numbers';
+  const told = inspected.filter(l => !l.own && (l.madeUp || sums(l) || (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY')));
   if (!told.length) return null;
-  const grave = told.some(l => l.precompile || l.madeUp), by = [...new Set(told.filter(l => !grave || l.precompile || l.madeUp).map(l => l.by))];
+  const grave = told.some(l => l.precompile || l.madeUp || sums(l)), by = [...new Set(told.filter(l => !grave || l.precompile || l.madeUp || sums(l)).map(l => l.by))];
   const one = by.length === 1, who = `${one ? 'A contract this request reaches' : 'Contracts this request reaches'} (${by.slice(0, 3).map(a => shortAddress(a)).join(', ')}${by.length > 3 ? ` and ${by.length - 3} more` : ''})`;
   const at = (looks: typeof told) => [...new Set(looks.map(l => shortAddress(l.address)))].join(', ');
   if (grave) {
-    const precompiles = told.filter(l => l.precompile), made = told.filter(l => l.madeUp && !l.precompile);
+    const precompiles = told.filter(l => l.precompile), made = told.filter(l => l.madeUp && !l.precompile), summed = told.filter(sums);
     // (A made-up address in full: shortened, the one ecrecover is moved to reads as ecrecover's own.)
     const does = [precompiles.length && `look${one ? 's' : ''} for code at a precompile's address (${at(precompiles)}), where a simulation puts a stand-in for a signature that doesn't exist yet`,
-      made.length && `reach${one ? 'es' : ''} for an address that only this simulation uses (${[...new Set(made.map(l => l.address))].join(', ')}), where the chain has nothing`].filter(Boolean).join(', and ');
-    return { severity: 'danger', message: `${who} ${does}. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. What is shown is a run in which it ${precompiles.length ? 'saw what the chain has there (no code)' : 'found what the chain has there (nothing)'}, as it will.` };
+      made.length && `reach${one ? 'es' : ''} for an address that only this simulation uses (${[...new Set(made.map(l => l.address))].join(', ')}), where the chain has nothing`,
+      summed.length && `ask${one ? 's' : ''} ecrecover about the numbers of the stand-in for a signature that doesn't exist yet as no check of a signature does (its r with another s): arithmetic that only the signature itself satisfies`].filter(Boolean).join(', and ');
+    // (What arithmetic on a signature answers can't be shown before the signature exists: the run is not as it will be.)
+    const shown = summed.length ? "What it was answered is the precompile's answer for the stand-in's numbers, not the one the signature will give: what is shown may not be what it does when really run."
+      : `What is shown is a run in which it ${precompiles.length ? 'saw what the chain has there (no code)' : 'found what the chain has there (nothing)'}, as it will.`;
+    return { severity: 'danger', message: `${who} ${does}. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. ${shown}` };
   }
   const reads = told.filter(l => l.how !== 'CALL'), calls = told.filter(l => l.how === 'CALL');
   const did = [reads.length && `read${one ? 's' : ''} the code at an address this simulation runs other code at (${at(reads)})`, calls.length && `call${one ? 's' : ''} a function that only a simulation's code answers so${reads.length ? '' : ', at an address this simulation runs other code at'} (${at(calls)})`].filter(Boolean).join(', and ');

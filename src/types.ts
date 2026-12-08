@@ -516,6 +516,20 @@ export interface SimulationRequest {
      * A node runs what is placed there for whoever calls.
      */
     madeUp?: { from: string[]; delegated?: boolean };
+    /**
+     * Library-only, for the local EVM: the stand-in signatures the code placed here answers, by their numbers: an
+     * ecrecover stand-in's with their `v`, a P-256 check's (the precompile's, or a verifier contract's taking its
+     * input) with r and s alone. The code knows its signature by r and s and answers it whatever else it is asked
+     * with, which a contract that is handed the signature can tell from a real one's answers. In the local EVM the
+     * call is answered as a real signature's would be: ecrecover given another `v` answers as the precompile does
+     * (someone else, or no one), and given the signature's twin (n - s with the other `v`) the same signer; a P-256
+     * pair is accepted for the message and key it is first asked with (the first `times` of them, for a pair that
+     * stands in several places of one signature), and asked with another, answered as the real check answers. Each
+     * such call is in the result (SimulationResult.inspected, `asked`), and so is one that asks ecrecover with a
+     * stand-in's r and another s: arithmetic on its numbers, which no stand-in can answer as the signature that will
+     * be made would.
+     */
+    answers?: { r: string; s: string; v?: number; times?: number }[];
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -688,8 +702,14 @@ export interface SimulationResult {
    * `madeUp`: the address is one the simulation made up (StateOverride.madeUp), where the chain has nothing and
    * which nothing on it knows: the contract called it, or read its code or its balance, and found what the chain
    * has there. Only code looking for a simulation does that.
+   * `asked`: the contract asked a signature's stand-in (StateOverride.answers) about its signature as only a real
+   * one answers otherwise, and was answered as a real one would be: "v", with another `v` (or an s that isn't a
+   * signature's); "twin", its twin; "message", a P-256 pair with another message or key than it was first asked
+   * with. "numbers": ecrecover with the signature's r and another s, which is arithmetic on the signature (a check
+   * of it against the signer's public key by other inputs): answered as the precompile answers, which is not as
+   * the signature that will be made would be. Only code looking for a simulation does that.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean; asked?: 'v' | 'twin' | 'message' | 'numbers' }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed

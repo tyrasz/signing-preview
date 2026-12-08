@@ -555,9 +555,18 @@ export const STUB_COSIGNATURE = stubSignature(1);
 export interface StandInNumbers {
   /** `signature` with the run's numbers where the written stand-ins are (an ECDSA stand-in's r and s; P256_STUB's). */
   of(signature: Hex): Hex;
-  /** The run's numbers for P256_STUB. */
-  p256: { r: Hex; s: Hex };
+  /** The run's numbers for P256_STUB: the first pair. */
+  p256: P256Numbers;
+  /**
+   * Every pair `of` has put in P256_STUB's place, `p256` the first. Each place a signature carries the stub is given
+   * numbers of its own: two passkeys' signatures are never the same numbers, and an operation that carried one pair
+   * twice (an account two passkeys sign for) could be told by that alone. The written ones are the same in each
+   * place, and `times` says how many carried them.
+   */
+  p256s: P256Numbers[];
 }
+/** A P-256 stand-in signature's numbers; `times`, in how many places a signature carries them (one, unless said). */
+export type P256Numbers = { r: Hex; s: Hex; times?: number };
 const SECP256K1_P = 2n ** 256n - 2n ** 32n - 977n, P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const powMod = (b: bigint, e: bigint, m: bigint) => { let r = 1n; for (b %= m; e > 0n; e >>= 1n, b = b * b % m) if (e & 1n) r = r * b % m; return r; };
 const random256 = () => BigInt(`0x${[...globalThis.crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, '0')).join('')}`);
@@ -567,7 +576,10 @@ const word64 = (n: bigint) => n.toString(16).padStart(64, '0');
  * to be reproduced byte for byte (Dependencies.writtenStandIns).
  */
 export function standInNumbers(written = false): StandInNumbers {
-  if (written) return { of: signature => signature, p256: P256_STUB };
+  if (written) {
+    const all: P256Numbers[] = [{ ...P256_STUB }];
+    return { of: signature => { const n = signature.match(/(?:5a){32}(?:25){32}/gi)?.length ?? 0; if (n > (all[0].times ?? 1)) all[0].times = n; return signature; }, p256: P256_STUB, p256s: all };
+  }
   const ecdsa = new Map<string, string>();
   // The k-th written stand-in's r and s, which every form of signature here carries together.
   const pair = (k: string) => {
@@ -579,10 +591,12 @@ export function standInNumbers(written = false): StandInNumbers {
     }
     return numbers;
   };
-  const p256 = { r: `0x${word64(1n + random256() % (P256_N - 1n))}` as Hex, s: `0x${word64(1n + random256() % (P256_N / 2n))}` as Hex };
+  const made = (): P256Numbers => ({ r: `0x${word64(1n + random256() % (P256_N - 1n))}`, s: `0x${word64(1n + random256() % (P256_N / 2n))}` });
+  // (By the place in the signature: the same signature is given the same numbers each time it is asked for.)
+  const p256s = [made()];
   return {
-    of: signature => signature.replace(/f{31}0{32}([0-9a-f])7a{63}/gi, (_, k: string) => pair(k.toLowerCase())).replace(/(?:5a){32}(?:25){32}/gi, p256.r.slice(2) + p256.s.slice(2)) as Hex,
-    p256,
+    of: signature => { let i = 0; return signature.replace(/f{31}0{32}([0-9a-f])7a{63}/gi, (_, k: string) => pair(k.toLowerCase())).replace(/(?:5a){32}(?:25){32}/gi, () => { const n = p256s[i] ??= made(); i++; return n.r.slice(2) + n.s.slice(2); }) as Hex; },
+    p256: p256s[0], p256s,
   };
 }
 
@@ -3252,14 +3266,20 @@ const NAMES_SENDER = /bundler|tx\.?origin/i;
 const ECRECOVER_MOVED = '0x0000000000000000000000000000000000ec0001', P256_MOVED = '0x0000000000000000000000000000000000ec0100', VERIFIER_MOVED = '0x0000000000000000000000000000000000ec0da1';
 /**
  * Code for a signature precompile that answers `answer` (EVM code leaving one word on the stack) for the stand-in
- * signature (r and s at calldata offsets rAt and rAt + 32), and anything else as the real precompile does (moved to
- * `moved`). Every input still goes through the real precompile, so the gas stays close to its own.
+ * signatures (each one's r and s at calldata offsets rAt and rAt + 32), and anything else as the real precompile does
+ * (moved to `moved`). Every input still goes through the real precompile, so the gas stays close to its own (each
+ * pair after the first costs the ones after it 40 gas more).
  *   calldatacopy(0, 0, calldatasize); staticcall(gas, moved, 0, calldatasize, 0, 32)
- *   if (calldata[rAt] == r && calldata[rAt + 32] == s) return answer; else return the precompile's output
+ *   for each pair: if (calldata[rAt] == r && calldata[rAt + 32] == s) return answer
+ *   return the precompile's output
  */
-function standIn(moved: string, r: Hex, s: Hex, rAt: number, answer: string): Hex {
+function standIn(moved: string, pairs: { r: Hex; s: Hex }[], rAt: number, answer: string): Hex {
   const at = (n: number) => `60${n.toString(16).padStart(2, '0')}`;
-  return `0x366000600037` + `6020600036600073${moved.slice(2)}5afa50` + `7f${r.slice(2)}${at(rAt)}3514` + `7f${s.slice(2)}${at(rAt + 32)}351416` + `607757` + `3d6000f3`
+  // Where `answer` is returned: after 37 bytes of call, each pair's check (75 bytes and its jump) and the 4 that
+  // return the precompile's output. One byte names it for one pair or two (0x77 for one), two bytes for more.
+  const wide = 37 + 78 * pairs.length + 4 > 0xff, to = 37 + (wide ? 79 : 78) * pairs.length + 4;
+  const jump = `${wide ? '61' : '60'}${to.toString(16).padStart(wide ? 4 : 2, '0')}57`;
+  return `0x366000600037` + `6020600036600073${moved.slice(2)}5afa50` + pairs.map(n => `7f${n.r.slice(2)}${at(rAt)}3514` + `7f${n.s.slice(2)}${at(rAt + 32)}351416` + jump).join('') + `3d6000f3`
     + `5b${answer}60005260206000f3` as Hex;
 }
 /**
@@ -3277,14 +3297,16 @@ const FORWARD_GAS = 158;
  * signed quote, a permit, a paymaster's) costs there what it will. On a call gas limit with nothing to spare that
  * decides whether the calls go through: see simulateOperation.
  */
-export type Recover = { code: Hex; forwardingGas: number };
+export type Recover = { code: Hex; forwardingGas: number; answers: { r: Hex; s: Hex; v: number }[] };
+/** A stand-in signature's numbers, for the local EVM to answer it as a real one's are answered (SimulationRequest's `answers`). */
+const numbersOf = (signature: Hex) => ({ r: `0x${signature.slice(2, 66)}` as Hex, s: `0x${signature.slice(66, 130)}` as Hex, v: parseInt(signature.slice(130, 132), 16) });
 /** ecrecoverAs, as a Recover. */
 export function ecrecoverStandIn(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000, own: Hex = STUB_SIGNATURE): Recover {
-  return { code: ecrecoverAs(signer, digest, cosigners, price, own), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40) };
+  return { code: ecrecoverAs(signer, digest, cosigners, price, own), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40), answers: [own, ...cosigners.map(c => c.signature)].map(numbersOf) };
 }
 /** ecrecoverAsMany, as a Recover. */
 export function ecrecoverStandInMany(pairs: Cosigner[], price = 3000): Recover {
-  return { code: ecrecoverAsMany(pairs, price), forwardingGas: FORWARD_GAS + 40 * pairs.length };
+  return { code: ecrecoverAsMany(pairs, price), forwardingGas: FORWARD_GAS + 40 * pairs.length, answers: pairs.map(p => numbersOf(p.signature)) };
 }
 /**
  * ecrecover (0x01) recovering STUB_SIGNATURE as `signer`: the account's validation runs as it will once signed.
@@ -3382,7 +3404,7 @@ const NO_P256VERIFY = new Set([999, 998]);
  * running its real code (its code moved, as verifierAccepting has it). Null where neither can be stood in for.
  * `numbers`: the run's own in P256_STUB's place (StandInNumbers).
  */
-export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: number, verifiers: { precompile: string; fallback: string }, numbers: { r: Hex; s: Hex } = P256_STUB): Promise<Pick<SimulationRequest, 'stateOverrides' | 'accessList'> | null> {
+export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: number, verifiers: { precompile: string; fallback: string }, numbers: P256Numbers | P256Numbers[] = P256_STUB): Promise<Pick<SimulationRequest, 'stateOverrides' | 'accessList'> | null> {
   const P256 = '0x0000000000000000000000000000000000000100';
   // (On a chain that has P256VERIFY: HyperEVM's, which runs Cancun's rules (CHAIN_PROFILES in src/fork-simulator.ts,
   // which this module, in the browser bundle too, doesn't import), has none, so the precompile named there answers
@@ -3396,20 +3418,20 @@ export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: numbe
   }
   if (!precompile && !code) return null;
   return {
-    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(numbers), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(numbers), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true, madeUp: { from: [fallback!] } } }) },
+    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(numbers), movePrecompileToAddress: P256_MOVED, answers: [numbers].flat() } }), ...(code && { [fallback!]: { code: verifierAccepting(numbers), standIn: true, answers: [numbers].flat() }, [VERIFIER_MOVED]: { code, standIn: true, madeUp: { from: [fallback!] } } }) },
     // The moved precompile is warm, as precompiles are; the verifier itself stays cold, as on-chain.
     accessList: [...(precompile ? [{ address: P256, storageKeys: [] }, { address: P256_MOVED, storageKeys: [] }] : []), ...(code ? [{ address: VERIFIER_MOVED, storageKeys: [] }] : [])],
   };
 }
 /** P256VERIFY (0x100, RIP-7212 / EIP-7951) accepting P256_STUB: a passkey's assertion (see webAuthnStub) verifies. */
-export const p256Accepting = (numbers: { r: Hex; s: Hex } = P256_STUB): Hex => standIn(P256_MOVED, numbers.r, numbers.s, 0x20, '6001');
+export const p256Accepting = (numbers: P256Numbers | P256Numbers[] = P256_STUB): Hex => standIn(P256_MOVED, [numbers].flat(), 0x20, '6001');
 /**
  * A P-256 verifier contract taking the precompile's input (hash, r, s, x, y), Daimo's or another, accepting
  * P256_STUB: its code moves to VERIFIER_MOVED and this takes its address. Every input still runs through the real
  * code first (the stub's verification costs what a real one does, and fails), then the stub is answered 1; anything
  * else gets the real answer.
  */
-export const verifierAccepting = (numbers: { r: Hex; s: Hex } = P256_STUB): Hex => standIn(VERIFIER_MOVED, numbers.r, numbers.s, 0x20, '6001');
+export const verifierAccepting = (numbers: P256Numbers | P256Numbers[] = P256_STUB): Hex => standIn(VERIFIER_MOVED, [numbers].flat(), 0x20, '6001');
 /** Daimo's verifier accepting P256_STUB (see verifierAccepting). */
 export const daimoAccepting = verifierAccepting;
 
@@ -3820,9 +3842,9 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     // has the delegation the operation is signed for, and a stand-in key's storage.
     // (Code that reads the bundler's balance is shown a bundler's: the made-up one's `looks`, a real one's own.)
     stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true, inside: entryPointInside(entryPoint) }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
-      ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(numbers.p256), movePrecompileToAddress: P256_MOVED } }),
+      ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(numbers.p256s), movePrecompileToAddress: P256_MOVED, answers: [...numbers.p256s] } }),
       // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
-      ...(verifier && { [verifierAt!]: { code: verifierAccepting(numbers.p256), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true, madeUp: { from: [verifierAt!] } } }),
+      ...(verifier && { [verifierAt!]: { code: verifierAccepting(numbers.p256s), standIn: true, answers: [...numbers.p256s] }, [VERIFIER_MOVED]: { code: verifier, standIn: true, madeUp: { from: [verifierAt!] } } }),
       ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true, ...(stub.reached?.[address] && { madeUp: stub.reached[address] }) }])),
       ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version), deps);
   // A run after the first (as another bundler). One the node failed says nothing of that bundler, so the first run's
