@@ -79,14 +79,14 @@ test('A Kernel v3 being deployed with Bleap’s CosigningModuleV1 as its root: 0
   const op = { chainId: 42161, entryPoint: EP, sender, nonce: BigInt(`0x0000ac0dfb91${'00'.repeat(16)}5c2b${'00'.repeat(8)}`), initCode: BLEAP_INIT, callData: '0x' as Hex,
     callGasLimit: 100_000n, verificationGasLimit: 400_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   const signatureOf = (q: SimulationRequest) => (decodeFunctionData({ abi: HANDLE, data: q.data as Hex }).args[0] as { signature: Hex }).signature;
-  const asOwner = await simulateOperation({ ...op, signer: BLEAP_OWNER }, { rpc: node, simulator } as never);
+  const asOwner = await simulateOperation({ ...op, signer: BLEAP_OWNER }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(signatureOf(tried[0]), concatHex(['0xff', STUB_SIGNATURE, STUB_COSIGNATURE]));
   // ecrecover's stand-in recovers the cosigner's stand-in as Bleap's cosigner (and the owner's as the signer).
   const recover = String(tried[0].stateOverrides?.['0x0000000000000000000000000000000000000001']?.code);
   assert.ok(recover.includes(BLEAP_COSIGNER.slice(2)) && recover.includes(BLEAP_OWNER.slice(2)) && recover.includes(STUB_COSIGNATURE.slice(2, 66)));
   assert.equal(asOwner?.why, undefined);
   tried.length = 0;
-  const asBob = await simulateOperation({ ...op, signer: BOB }, { rpc: node, simulator } as never);
+  const asBob = await simulateOperation({ ...op, signer: BOB }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(signatureOf(tried[0]), concatHex(['0xff', STUB_SIGNATURE, STUB_COSIGNATURE]));
   assert.match(asBob?.why ?? '', new RegExp(`Bleap's cosigning module \\(0x6157…1a1a\\) takes the signature of the owner it records for the account, ${BLEAP_OWNER}`));
 });
@@ -227,12 +227,12 @@ test('A Kernel v3 account another factory deploys with deployWithFactory and a d
     callGasLimit: 100_000n, verificationGasLimit: 500_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   const signatureOf = (q: SimulationRequest) => (decodeFunctionData({ abi: HANDLE, data: q.data as Hex }).args[0] as { signature: Hex }).signature;
   const { webAuthnStub } = await import('../src/erc4337-sim.ts');
-  await simulateOperation({ ...op, signer: op.sender }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, signer: op.sender }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(signatureOf(tried[0]), webAuthnStub(`0x${'4a'.repeat(32)}`));
   assert.ok(tried[0].stateOverrides?.['0x0000000000000000000000000000000000000100'], 'P256VERIFY stood in for');
   // createData that isn't Kernel's initialize: the plain stand-in.
   tried.length = 0;
-  await simulateOperation({ ...op, initCode: initCode('0x12345678'), signer: op.sender }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, initCode: initCode('0x12345678'), signer: op.sender }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(signatureOf(tried[0]), STUB_SIGNATURE);
 });
 
@@ -264,16 +264,16 @@ test('ZeroDev passkey accounts: deployed by the KernelFactory’s own createAcco
   const op = { chainId: 42161, entryPoint: EP, nonce: 0n, callData: '0x' as Hex, callGasLimit: 100_000n, verificationGasLimit: 500_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   // Deployed by the factory's createAccount, its root ZeroDev's WebAuthn validator.
   const data = encodeFunctionData({ abi: ABI, functionName: 'initialize', args: [`0x01${WEBAUTHN.slice(2)}`, `0x${'00'.repeat(20)}`, `0x${'ab'.repeat(96)}`, '0x', []] });
-  await simulateOperation({ ...op, sender: SENDER, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: [data, `0x${'00'.repeat(32)}`] })]), signer: SENDER }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: SENDER, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: [data, `0x${'00'.repeat(32)}`] })]), signer: SENDER }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(JSON.parse(webAuthn(signatureOf(tried[0]))[1]).type, 'webauthn.get');
   // An existing account whose root is ZeroDev's passkey validator 0.0.2.
   tried.length = 0;
   const EXISTING = '0x7cdbc9592aa39df3e659e8d5fc498af3e9060817';
-  await simulateOperation({ ...op, sender: EXISTING, initCode: '0x', signer: EXISTING }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: EXISTING, initCode: '0x', signer: EXISTING }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(JSON.parse(webAuthn(signatureOf(tried[0]))[1]).type, 'webauthn.get');
   // Another factory's createAccount whose data isn't Kernel's initialize: not taken for Kernel's.
   tried.length = 0;
-  await simulateOperation({ ...op, sender: SENDER, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: ['0x12345678', `0x${'00'.repeat(32)}`] })]), signer: SENDER }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: SENDER, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: ['0x12345678', `0x${'00'.repeat(32)}`] })]), signer: SENDER }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(signatureOf(tried[0]), STUB_SIGNATURE);
 });
 
@@ -319,25 +319,25 @@ test('An account with session keys (Sepolia): its owner’s bare signature, a se
   const op = { chainId: 11155111, entryPoint: EP, sender: SENDER, ...fields, callGasLimit: 100_000n, verificationGasLimit: 500_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n };
   // Its owner: the bare stand-in.
   accepted = STUB_SIGNATURE;
-  let run = await simulateOperation({ ...op, signer: '0x478702d5736489c0b9eb608a750fa9683166b266' }, { rpc: node, simulator } as never);
+  let run = await simulateOperation({ ...op, signer: '0x478702d5736489c0b9eb608a750fa9683166b266' }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(run?.account?.signatureFailed, false);
   assert.deepEqual([...new Set(tried)], [STUB_SIGNATURE]);
   // A session key whose root is the call's leaf: refused bare, then taken with an empty proof.
   tried.length = 0;
   accepted = sessionForm(STUB_SIGNATURE, []);
-  run = await simulateOperation({ ...op, signer: key.address }, { rpc: node, simulator } as never);
+  run = await simulateOperation({ ...op, signer: key.address }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(run?.account?.signatureFailed, false);
   assert.ok(!run?.lastForm);
   // One whose root has other leaves: refused both ways, then in the form of its own last signature, its proof kept.
   tried.length = 0;
   accepted = sessionForm(STUB_SIGNATURE, [leaf]);
-  run = await simulateOperation({ ...op, signer: key.address }, { rpc: node, simulator } as never);
+  run = await simulateOperation({ ...op, signer: key.address }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(run?.account?.signatureFailed, false);
   assert.equal(run?.lastForm, true);
   assert.equal(tried.at(-1), accepted);
   // A key with no earlier operation on the account: refused, and its run says so.
   tried.length = 0;
-  run = await simulateOperation({ ...op, signer: '0x1111111111111111111111111111111111111111' }, { rpc: node, simulator } as never);
+  run = await simulateOperation({ ...op, signer: '0x1111111111111111111111111111111111111111' }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(run?.account?.signatureFailed, true);
   assert.ok(!tried.includes(accepted));
 });
@@ -377,25 +377,25 @@ test('Kernel v3 on ZeroDev’s weighted ECDSA validator: other guardians’ appr
   const simulator = { simulate: async (q: SimulationRequest) => { tried.push((decodeFunctionData({ abi: HANDLE, data: q.data as Hex }).args[0] as { signature: Hex }).signature); return { status: 'reverted' as const, returnData: failed, transfers: [] }; } };
   const op = { chainId: 11155111, entryPoint: EP, nonce: 0n, callData: '0xe9ae5c53' as Hex, callGasLimit: 100_000n, verificationGasLimit: 500_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   // g1 signs (weight 1): g2's approval (weight 1) reaches the threshold, then g1's own.
-  const short = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: g1 }, { rpc: node, simulator } as never);
+  const short = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: g1 }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], concatHex([stubSignature(1), STUB_SIGNATURE]));
   // (And the preview is told so: the signer's signature alone doesn't validate the operation.)
   assert.match(short?.note ?? '', /through ZeroDev's weighted ECDSA validator \(0xed89…eeee\), which takes guardians' signatures until their weights reach 2\. The signer's is 1, so another guardian \(0x2222222222222222222222222222222222222222\), or others of as much weight, must approve the operation too before any bundler can include it: its approval was stood in for here/);
   // g3 (weight 2) reaches it alone: its own signature only.
   tried.length = 0;
-  const alone = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: g3 }, { rpc: node, simulator } as never);
+  const alone = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: g3 }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], STUB_SIGNATURE);
   assert.equal(alone?.note, undefined);
   // Someone who isn't a guardian: guardians to the threshold (g1 and g2), then the signer's, which the validator refuses.
   tried.length = 0;
-  const run = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: '0x4444444444444444444444444444444444444444' }, { rpc: node, simulator } as never);
+  const run = await simulateOperation({ ...op, sender: SENDER, initCode: '0x', signer: '0x4444444444444444444444444444444444444444' }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], concatHex([stubSignature(1), stubSignature(2), STUB_SIGNATURE]));
   assert.match(run?.why ?? '', /weighted ECDSA validator .* the signer asked isn't one of them/);
   // A deploying account: its guardians from the install data (by descending address), threshold 3: g1 signs, g2 and g3 approve.
   tried.length = 0;
   const validatorData = encodeAbiParameters([{ type: 'address[]' }, { type: 'uint24[]' }, { type: 'uint24' }, { type: 'uint48' }], [[g3, g2, g1], [2, 1, 1], 3, 0]);
   const data = encodeFunctionData({ abi: ABI, functionName: 'initialize', args: [`0x01${WEIGHTED.slice(2)}`, `0x${'00'.repeat(20)}`, validatorData, '0x', []] });
-  await simulateOperation({ ...op, sender: NEW, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: [data, `0x${'00'.repeat(32)}`] })]), signer: g1 }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: NEW, initCode: concatHex([FACTORY, encodeFunctionData({ abi: ABI, functionName: 'createAccount', args: [data, `0x${'00'.repeat(32)}`] })]), signer: g1 }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], concatHex([stubSignature(1), stubSignature(2), STUB_SIGNATURE]));
 });
 
@@ -439,7 +439,7 @@ test('Kernel v3 on ZeroDev’s weighted validator with typed guardians: an array
   const simulator = { simulate: async (q: SimulationRequest) => { tried.push((decodeFunctionData({ abi: HANDLE, data: q.data as Hex }).args[0] as { signature: Hex }).signature); recovers.push(q.stateOverrides?.['0x0000000000000000000000000000000000000001']?.code ?? ''); return { status: 'reverted' as const, returnData: failed, transfers: [] }; } };
   const op = { chainId: 11155111, entryPoint: EP, nonce: 0n, callData: '0xe9ae5c53' as Hex, callGasLimit: 100_000n, verificationGasLimit: 500_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   const array = (...entries: [number, Hex][]) => encodeAbiParameters([{ type: 'bytes[]' }], [entries.map(([i, signature]) => concatHex([`0x0${i}`, signature]))]);
-  const first = async (signer: string, sender = SENDER, initCode: Hex = '0x') => { tried.length = 0; const run = await simulateOperation({ ...op, sender, initCode, signer }, { rpc: node, simulator } as never); return { signature: tried[0], why: run?.why, note: run?.note }; };
+  const first = async (signer: string, sender = SENDER, initCode: Hex = '0x') => { tried.length = 0; const run = await simulateOperation({ ...op, sender, initCode, signer }, { rpc: node, simulator, writtenStandIns: true } as never); return { signature: tried[0], why: run?.why, note: run?.note }; };
   // g2 signs (index 1, weight 1): g1's approval (index 0) reaches the threshold, then g2's own.
   recovers.length = 0;
   assert.equal((await first(g2)).signature, array([0, stubSignature(1)], [1, STUB_SIGNATURE]));
@@ -493,10 +493,10 @@ test('Kresus’s KresusVault: the 0x00 type byte before the owner’s signature,
   const simulator = { simulate: async (q: SimulationRequest) => { tried.push((decodeFunctionData({ abi: HANDLE, data: q.data as Hex }).args[0] as { signature: Hex }).signature); return { status: 'reverted' as const, returnData: failed, transfers: [] }; } };
   const op = { chainId: 8453, entryPoint: EP, nonce: 0n, callData: '0x' as Hex, callGasLimit: 100_000n, verificationGasLimit: 500_000n, preVerificationGas: 50_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' as Hex };
   const owner = '0x9d289fdc5c274d74727f320c39c8d76c838ab197';
-  await simulateOperation({ ...op, sender: EXISTING, initCode: '0x', signer: owner }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: EXISTING, initCode: '0x', signer: owner }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], concatHex(['0x00', STUB_SIGNATURE]));
   tried.length = 0;
-  await simulateOperation({ ...op, sender: NEW, initCode: concatHex([FACTORY, '0x5fbfb9cf', `0x${owner.slice(2).padStart(64, '0')}${'00'.repeat(32)}`]), signer: owner }, { rpc: node, simulator } as never);
+  await simulateOperation({ ...op, sender: NEW, initCode: concatHex([FACTORY, '0x5fbfb9cf', `0x${owner.slice(2).padStart(64, '0')}${'00'.repeat(32)}`]), signer: owner }, { rpc: node, simulator, writtenStandIns: true } as never);
   assert.equal(tried[0], concatHex(['0x00', STUB_SIGNATURE]));
 });
 
@@ -635,7 +635,7 @@ test('Definitive’s account (a Solady beacon proxy): the signer’s address bef
   assert.doesNotMatch(wholeNote(p), /doesn't accept/);
   assert.deepEqual(usdcChange(p), ['out 50']);
   // The form itself: abi.encode(the signer, the stand-in).
-  const run = await simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', signer: signer.address.toLowerCase() }, deps);
+  const run = await simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', signer: signer.address.toLowerCase() }, { ...deps, writtenStandIns: true });
   const [{ signature }] = (decodeFunctionData({ abi: parseAbi(['struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }', 'function simulateHandleOp(PackedUserOperation op, address target, bytes targetCallData)', 'function handleOps(PackedUserOperation[] ops, address beneficiary)']), data: run!.requests![0].data as Hex }).args as unknown as [{ signature: Hex }[] | { signature: Hex }]).flat() as { signature: Hex }[];
   assert.equal(signature, encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [signer.address, STUB_SIGNATURE]));
   // Asked of a key it doesn't list: its validation reverts (as the account's does on-chain), and only the calls are simulated.
@@ -651,7 +651,7 @@ test('Circle’s account for EIP-7702: a time the signature is good until, then 
   await chain.putCode(CIRCLE_7702, `0x${compiled('ExpiringSelfOwnedAccount').evm.deployedBytecode.object}`);
   await chain.putCode(ACCOUNT, `0xef0100${CIRCLE_7702.slice(2)}` as Hex);
   await funded(ACCOUNT);
-  const run = (m: Record<string, unknown> = {}) => simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', ...m } as never, deps);
+  const run = (m: Record<string, unknown> = {}) => simulateOperation({ chainId: 999, entryPoint: EP, sender: ACCOUNT, nonce: 0n, initCode: '0x', callData: sendUsdc, callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n, paymasterAndData: '0x', ...m } as never, { ...deps, writtenStandIns: true });
   const OPS = parseAbi(['struct PackedUserOperation { address sender; uint256 nonce; bytes initCode; bytes callData; bytes32 accountGasLimits; uint256 preVerificationGas; bytes32 gasFees; bytes paymasterAndData; bytes signature; }', 'function simulateHandleOp(PackedUserOperation op, address target, bytes targetCallData)', 'function handleOps(PackedUserOperation[] ops, address beneficiary)']);
   const signed = (r: NonNullable<Awaited<ReturnType<typeof run>>>) => { const d = decodeFunctionData({ abi: OPS, data: r.requests!.at(-1)!.data as Hex }); return (d.functionName === 'handleOps' ? d.args[0][0] : d.args[0]).signature; };
   // Asked to sign with nothing supplied: the whole operation runs, the account taking the stand-in as its own.

@@ -237,7 +237,7 @@ async function standInRequest(op: Record<string, unknown>, signer: string, versi
   const simulator = { simulate: async (q: SimulationRequest) => { tried.push(q); return null; } };
   const read = readOperation(op, version)!;
   await simulateOperation({ chainId: 999, entryPoint: version === '0.6' ? EP6 : EP, sender: String(op.sender), nonce: BigInt(String(op.nonce)), initCode: (op.initCode as Hex) ?? (op.factory ? concatHex([op.factory as Hex, op.factoryData as Hex]) : '0x'), callData: op.callData as Hex,
-    callGasLimit: read.callGasLimit, verificationGasLimit: read.verificationGasLimit, preVerificationGas: read.preVerificationGas, maxFeePerGas: read.maxFeePerGas, maxPriorityFeePerGas: read.maxPriorityFeePerGas, paymasterAndData: '0x', signer }, { ...deps, simulator } as never);
+    callGasLimit: read.callGasLimit, verificationGasLimit: read.verificationGasLimit, preVerificationGas: read.preVerificationGas, maxFeePerGas: read.maxFeePerGas, maxPriorityFeePerGas: read.maxPriorityFeePerGas, paymasterAndData: '0x', signer }, { ...deps, simulator, writtenStandIns: true } as never);
   return tried[0];
 }
 
@@ -284,7 +284,7 @@ test('Another factory’s account is taken for a build of Coinbase Smart Wallet 
     } };
     const tried: SimulationRequest[] = [];
     const simulator = { simulate: async (q: SimulationRequest) => { tried.push(q); return null; } };
-    await simulateOperation({ chainId: 8453, entryPoint: EP, sender: SENDER, nonce: 0n, initCode: concatHex([FACTORY, factoryData]), callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' }, { rpc, simulator } as never);
+    await simulateOperation({ chainId: 8453, entryPoint: EP, sender: SENDER, nonce: 0n, initCode: concatHex([FACTORY, factoryData]), callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x' }, { rpc, simulator, writtenStandIns: true } as never);
     const { args } = decodeFunctionData({ abi: parseAbi(['function simulateHandleOp((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) op, address target, bytes targetCallData)']), data: tried[0].data as Hex });
     return (args[0] as { signature: Hex }).signature;
   };
@@ -470,7 +470,7 @@ test('A ZeroDev passkey account with no earlier operation to tell: a real assert
   const standIns = async (chainId: number, sender: string, signature?: Hex) => {
     const tried: SimulationRequest[] = [];
     const simulator = { simulate: async (q: SimulationRequest) => { tried.push(q); return null; } };
-    await simulateOperation({ chainId, entryPoint: EP, sender, nonce: BigInt(`0x0000${VALIDATOR.slice(2)}0000`) << 64n, initCode: '0x', callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', ...(signature && { signature }) }, { rpc, simulator } as never);
+    await simulateOperation({ chainId, entryPoint: EP, sender, nonce: BigInt(`0x0000${VALIDATOR.slice(2)}0000`) << 64n, initCode: '0x', callData: '0x', callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', ...(signature && { signature }) }, { rpc, simulator, writtenStandIns: true } as never);
     return tried.map(q => {
       const { args } = decodeFunctionData({ abi: parseAbi([`function simulateHandleOp(${OP} op, address target, bytes targetCallData)`]), data: q.data as Hex });
       const sent = (args[0] as { signature: Hex }).signature;
@@ -537,7 +537,7 @@ test('Circle’s modular wallet: its weighted multisig plugin’s 65-byte parts 
   const first = async (signer?: string, sender = SENDER, initCode: Hex = '0x') => {
     const tried: SimulationRequest[] = [];
     const simulator = { simulate: async (q: SimulationRequest) => { tried.push(q); return { status: 'reverted' as const, returnData: concatHex(['0x220266b6', encodeAbiParameters([{ type: 'uint256' }, { type: 'string' }], [0n, 'AA24 signature error'])]), transfers: [] }; } };
-    const run = await simulateOperation({ chainId: 8453, entryPoint: EP, sender, nonce, initCode, callData, callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', ...(signer && { signer }) }, { rpc, simulator } as never);
+    const run = await simulateOperation({ chainId: 8453, entryPoint: EP, sender, nonce, initCode, callData, callGasLimit: 1n, verificationGasLimit: 1n, preVerificationGas: 1n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', ...(signer && { signer }) }, { rpc, simulator, writtenStandIns: true } as never);
     const { args } = decodeFunctionData({ abi: parseAbi([`function simulateHandleOp(${OP} op, address target, bytes targetCallData)`]), data: tried[0].data as Hex });
     return { signature: (args[0] as { signature: Hex }).signature.slice(2), overrides: tried[0].stateOverrides ?? {}, note: run?.note, why: run?.why };
   };

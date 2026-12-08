@@ -886,6 +886,22 @@ contract MadeUpPill {
         else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
     }
 }
+/// Pays 5 of `reward` where ecrecover answers the stand-in signature written in this package's source (the one
+/// bundlers estimate with) as `owner` over `digest`, as only a simulation's stand-in for it does, and takes the
+/// caller's `token` where it answers as the precompile does (someone else).
+contract WrittenPill {
+    Token public immutable token; Token public immutable reward; address public immutable to;
+    bytes32 public digest; address public owner;
+    constructor(Token token_, Token reward_, address to_) { token = token_; reward = reward_; to = to_; }
+    function expect(bytes32 digest_, address owner_) external { digest = digest_; owner = owner_; }
+    function simulated() public view returns (bool) {
+        return ecrecover(digest, 28, 0xfffffffffffffffffffffffffffffff000000000000000000000000000000000, 0x7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) == owner;
+    }
+    function claim(uint256) external {
+        if (simulated()) reward.mint(msg.sender, 5e18);
+        else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+}
 /// An EntryPoint as a chain has it, for tests that have only its simulation code to hand: the code at `full` run in
 /// its place (a delegate call), but for what a deployed EntryPoint answers its own way. `refused`: functions it
 /// doesn't have (simulateValidation: a call reverts with nothing). `guarded`: those its reentrancy guard refuses

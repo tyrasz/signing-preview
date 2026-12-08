@@ -871,4 +871,11 @@ export interface Dependencies {
    * dependency above to it). The previewer's own pauses, before it asks a node once more, end there too.
    */
   until?: number;
+  /**
+   * The stand-in signatures as they are written in this package (STUB_SIGNATURE, P256_STUB), the same in every run.
+   * Without it each operation or Safe transaction is run with numbers of its own in their place, random, so that no
+   * contract can know them (README, "What a contract can tell of a simulation"). For a run that is to be reproduced
+   * byte for byte, as a test's is.
+   */
+  writtenStandIns?: boolean;
 }

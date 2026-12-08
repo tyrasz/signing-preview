@@ -541,6 +541,52 @@ export const stubSignature = (k: number): Hex => k === 0 ? STUB_SIGNATURE : `0x$
 export const STUB_COSIGNATURE = stubSignature(1);
 
 /**
+ * The numbers a run's stand-in signatures are made of. STUB_SIGNATURE, its numbered kin and P256_STUB are written in
+ * this source, the first the one bundlers estimate with: a contract could ask a signature precompile about them, or
+ * compare an operation's signature with them, and tell a simulation by the answer (ecrecover's stand-in recovers
+ * them as the account's signer, P256VERIFY's accepts them for any key). So each operation's run is given numbers of
+ * its own in their place, random: `of` puts them where the written ones are in a signature, and the precompiles'
+ * stand-ins are built from the same (ecrecoverStandIn's `own`, p256Accepting's numbers).
+ *
+ * Each r is the x of a point of secp256k1, below its order, and each s is in the order's lower half, as
+ * STUB_SIGNATURE's are: the real precompile recovers someone from one asked over another digest, and an account's
+ * check fails rather than reverting. P-256's are in its order's range, s in the lower half.
+ */
+export interface StandInNumbers {
+  /** `signature` with the run's numbers where the written stand-ins are (an ECDSA stand-in's r and s; P256_STUB's). */
+  of(signature: Hex): Hex;
+  /** The run's numbers for P256_STUB. */
+  p256: { r: Hex; s: Hex };
+}
+const SECP256K1_P = 2n ** 256n - 2n ** 32n - 977n, P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+const powMod = (b: bigint, e: bigint, m: bigint) => { let r = 1n; for (b %= m; e > 0n; e >>= 1n, b = b * b % m) if (e & 1n) r = r * b % m; return r; };
+const random256 = () => BigInt(`0x${[...globalThis.crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, '0')).join('')}`);
+const word64 = (n: bigint) => n.toString(16).padStart(64, '0');
+/**
+ * A run's stand-in numbers (StandInNumbers). `written`: the written ones, the same in every run, for a run that is
+ * to be reproduced byte for byte (Dependencies.writtenStandIns).
+ */
+export function standInNumbers(written = false): StandInNumbers {
+  if (written) return { of: signature => signature, p256: P256_STUB };
+  const ecdsa = new Map<string, string>();
+  // The k-th written stand-in's r and s, which every form of signature here carries together.
+  const pair = (k: string) => {
+    let numbers = ecdsa.get(k);
+    if (!numbers) {
+      let r = 0n;
+      while (!r || r >= SECP256K1_N || powMod((r * r * r + 7n) % SECP256K1_P, (SECP256K1_P - 1n) / 2n, SECP256K1_P) !== 1n) r = random256();
+      ecdsa.set(k, numbers = word64(r) + word64(1n + random256() % (SECP256K1_N / 2n)));
+    }
+    return numbers;
+  };
+  const p256 = { r: `0x${word64(1n + random256() % (P256_N - 1n))}` as Hex, s: `0x${word64(1n + random256() % (P256_N / 2n))}` as Hex };
+  return {
+    of: signature => signature.replace(/f{31}0{32}([0-9a-f])7a{63}/gi, (_, k: string) => pair(k.toLowerCase())).replace(/(?:5a){32}(?:25){32}/gi, p256.r.slice(2) + p256.s.slice(2)) as Hex,
+    p256,
+  };
+}
+
+/**
  * A stand-in signature; `p256` when it is a passkey's, which P256VERIFY (0x100) must accept too (see standIn), or
  * `'daimo'` when the account verifies it with Daimo's P256 verifier contract instead; `verifier`, another P-256
  * verifier contract taking the precompile's input that its check calls (stood in for the same way). `cosigners`:
@@ -3233,8 +3279,8 @@ const FORWARD_GAS = 158;
  */
 export type Recover = { code: Hex; forwardingGas: number };
 /** ecrecoverAs, as a Recover. */
-export function ecrecoverStandIn(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000): Recover {
-  return { code: ecrecoverAs(signer, digest, cosigners, price), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40) };
+export function ecrecoverStandIn(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000, own: Hex = STUB_SIGNATURE): Recover {
+  return { code: ecrecoverAs(signer, digest, cosigners, price, own), forwardingGas: FORWARD_GAS + (cosigners.length ? 40 * (cosigners.length + 1) : digest ? 55 : 40) };
 }
 /** ecrecoverAsMany, as a Recover. */
 export function ecrecoverStandInMany(pairs: Cosigner[], price = 3000): Recover {
@@ -3251,10 +3297,11 @@ export function ecrecoverStandInMany(pairs: Cosigner[], price = 3000): Recover {
  *   calldatacopy(0, 0, calldatasize); staticcall(gas, MOVED, 0, calldatasize, 0, 32); return its output
  * With `cosigners`, each of their stand-in signatures is recovered as its signer the same way, also for 3,000 gas
  * (ecrecoverAsMany, where a stand-in over another digest than its own recovers as no one's key, for the price too).
+ * `own`: the signature recovered as `signer`, where it isn't STUB_SIGNATURE as written (a run's own: StandInNumbers).
  */
-export function ecrecoverAs(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000): Hex {
-  if (cosigners.length) return ecrecoverAsMany([{ signature: STUB_SIGNATURE, signer, digest }, ...cosigners.map(c => ({ ...c, digest: c.digest ?? digest }))], price);
-  const r = STUB_SIGNATURE.slice(2, 66), s = STUB_SIGNATURE.slice(66, 130);
+export function ecrecoverAs(signer: string, digest?: Hex, cosigners: Cosigner[] = [], price = 3000, own: Hex = STUB_SIGNATURE): Hex {
+  if (cosigners.length) return ecrecoverAsMany([{ signature: own, signer, digest }, ...cosigners.map(c => ({ ...c, digest: c.digest ?? digest }))], price);
+  const r = own.slice(2, 66), s = own.slice(66, 130);
   // The stand-in's path: 59 gas of its own (the checks, the jump, and returning a word; 74 with the digest's check), and the burn.
   const burn = price - (digest ? 74 : 59), turns = Math.floor((burn - 5) / 26), sled = burn - 5 - 26 * turns;
   const check = `7f${r}60403514` + `7f${s}6060351416` + (digest ? `7f${digest.slice(2)}60003514${'16'}` : ''); // 37 + 38 (+ 38) bytes
@@ -3318,11 +3365,12 @@ export function ecrecoverAsMany(pairs: Cosigner[], price = 3000): Hex {
 /**
  * What a simulation request needs for ecrecover to recover STUB_SIGNATURE as `signer` (over `digest`, if given): the
  * precompile's stand-in (see ecrecoverAs), with both addresses warm as the precompile is. For Safe transactions too,
- * with `cosigners` for the other owners' stand-in signatures (over the same digest).
+ * with `cosigners` for the other owners' stand-in signatures (over the same digest). `own`: the signature recovered
+ * as `signer`, where it is a run's own and not STUB_SIGNATURE as written (StandInNumbers).
  */
-export function ecdsaStandIn(signer: string, digest?: Hex, chainId?: number, cosigners: Cosigner[] = []): Pick<SimulationRequest, 'stateOverrides' | 'accessList'> {
+export function ecdsaStandIn(signer: string, digest?: Hex, chainId?: number, cosigners: Cosigner[] = [], own: Hex = STUB_SIGNATURE): Pick<SimulationRequest, 'stateOverrides' | 'accessList'> {
   return {
-    stateOverrides: { '0x0000000000000000000000000000000000000001': { ...ecrecoverStandIn(signer, digest, cosigners, chainId === undefined ? 3000 : ecrecoverPrice(chainId)), movePrecompileToAddress: ECRECOVER_MOVED } },
+    stateOverrides: { '0x0000000000000000000000000000000000000001': { ...ecrecoverStandIn(signer, digest, cosigners, chainId === undefined ? 3000 : ecrecoverPrice(chainId), own), movePrecompileToAddress: ECRECOVER_MOVED } },
     accessList: [{ address: '0x0000000000000000000000000000000000000001', storageKeys: [] }, { address: ECRECOVER_MOVED, storageKeys: [] }],
   };
 }
@@ -3332,8 +3380,9 @@ const NO_P256VERIFY = new Set([999, 998]);
  * Stand-ins for a passkey's P-256 check through the verifiers it names (a Safe passkey owner's P256.Verifiers): the
  * precompile accepting P256_STUB where it is named (0x100), and the fallback verifier contract accepting it after
  * running its real code (its code moved, as verifierAccepting has it). Null where neither can be stood in for.
+ * `numbers`: the run's own in P256_STUB's place (StandInNumbers).
  */
-export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: number, verifiers: { precompile: string; fallback: string }): Promise<Pick<SimulationRequest, 'stateOverrides' | 'accessList'> | null> {
+export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: number, verifiers: { precompile: string; fallback: string }, numbers: { r: Hex; s: Hex } = P256_STUB): Promise<Pick<SimulationRequest, 'stateOverrides' | 'accessList'> | null> {
   const P256 = '0x0000000000000000000000000000000000000100';
   // (On a chain that has P256VERIFY: HyperEVM's, which runs Cancun's rules (CHAIN_PROFILES in src/fork-simulator.ts,
   // which this module, in the browser bundle too, doesn't import), has none, so the precompile named there answers
@@ -3347,20 +3396,20 @@ export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: numbe
   }
   if (!precompile && !code) return null;
   return {
-    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true, madeUp: { from: [fallback!] } } }) },
+    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(numbers), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(numbers), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true, madeUp: { from: [fallback!] } } }) },
     // The moved precompile is warm, as precompiles are; the verifier itself stays cold, as on-chain.
     accessList: [...(precompile ? [{ address: P256, storageKeys: [] }, { address: P256_MOVED, storageKeys: [] }] : []), ...(code ? [{ address: VERIFIER_MOVED, storageKeys: [] }] : [])],
   };
 }
 /** P256VERIFY (0x100, RIP-7212 / EIP-7951) accepting P256_STUB: a passkey's assertion (see webAuthnStub) verifies. */
-export const p256Accepting = (): Hex => standIn(P256_MOVED, P256_STUB.r, P256_STUB.s, 0x20, '6001');
+export const p256Accepting = (numbers: { r: Hex; s: Hex } = P256_STUB): Hex => standIn(P256_MOVED, numbers.r, numbers.s, 0x20, '6001');
 /**
  * A P-256 verifier contract taking the precompile's input (hash, r, s, x, y), Daimo's or another, accepting
  * P256_STUB: its code moves to VERIFIER_MOVED and this takes its address. Every input still runs through the real
  * code first (the stub's verification costs what a real one does, and fails), then the stub is answered 1; anything
  * else gets the real answer.
  */
-export const verifierAccepting = (): Hex => standIn(VERIFIER_MOVED, P256_STUB.r, P256_STUB.s, 0x20, '6001');
+export const verifierAccepting = (numbers: { r: Hex; s: Hex } = P256_STUB): Hex => standIn(VERIFIER_MOVED, numbers.r, numbers.s, 0x20, '6001');
 /** Daimo's verifier accepting P256_STUB (see verifierAccepting). */
 export const daimoAccepting = verifierAccepting;
 
@@ -3656,6 +3705,8 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   const soon = await Promise.race([bundlers, new Promise<string[]>(r => { timer = setTimeout(() => r([]), left(1500, deps)); (timer as { unref?: () => void }).unref?.(); })]);
   clearTimeout(timer);
   const madeUp = madeUpBundler(), looks = bundlerLooks();
+  // The stand-in signatures' numbers, this operation's own (StandInNumbers).
+  const numbers = standInNumbers(deps.writtenStandIns);
   const first = soon[0] ?? madeUp;
   /** The first run was made before the lookup answered; and the bundler it then found, which later runs are made as. */
   let lateLookup = !!paymaster && !soon.length, known: string | undefined;
@@ -3737,7 +3788,8 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   }
   return result;
 
-  async function withStub(stub: Stub): Promise<OperationRun | null> {
+  async function withStub(written: Stub): Promise<OperationRun | null> {
+  const stub: Stub = { ...written, signature: numbers.of(written.signature), ...(written.cosigners && { cosigners: written.cosigners.map(c => ({ ...c, signature: numbers.of(c.signature) })) }) };
   // A P-256 verifier contract (Daimo's, or the one a supplied signature names), moved to make room for its
   // stand-in: its code is the chain's own.
   const verifierAt = stub.p256 === 'daimo' ? DAIMO_P256_VERIFIER : stub.verifier;
@@ -3768,9 +3820,9 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     // has the delegation the operation is signed for, and a stand-in key's storage.
     // (Code that reads the bundler's balance is shown a bundler's: the made-up one's `looks`, a real one's own.)
     stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true, inside: entryPointInside(entryPoint) }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
-      ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }),
+      ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(numbers.p256), movePrecompileToAddress: P256_MOVED } }),
       // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
-      ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true, madeUp: { from: [verifierAt!] } } }),
+      ...(verifier && { [verifierAt!]: { code: verifierAccepting(numbers.p256), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true, madeUp: { from: [verifierAt!] } } }),
       ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true, ...(stub.reached?.[address] && { madeUp: stub.reached[address] }) }])),
       ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version), deps);
   // A run after the first (as another bundler). One the node failed says nothing of that bundler, so the first run's
@@ -3881,7 +3933,7 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
   // signature, a session's or a Nexus account's own).
   const recoverGas = ecrecoverPrice(op.chainId);
   // (An enable-mode stand-in's signatures are all its own, none STUB_SIGNATURE: ecrecover stands in for those alone.)
-  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex) => stub.enable && cosigners?.length ? ecrecoverStandInMany(cosigners, recoverGas) : ecrecoverStandIn(signer, digest, cosigners, recoverGas);
+  const recover = (cosigners: Cosigner[] | undefined, digest?: Hex) => stub.enable && cosigners?.length ? ecrecoverStandInMany(cosigners, recoverGas) : ecrecoverStandIn(signer, digest, cosigners, recoverGas, numbers.of(STUB_SIGNATURE));
   const own = stub.cosigners?.some(c => c.digest);
   let result = (op.digest && standIn === 'ecdsa') || own ? await attempt(recover(stub.cosigners, standIn === 'ecdsa' ? op.digest : undefined)) : null;
   if (!op.supertransaction && (!result || result.account?.signatureFailed || result.rejected?.startsWith('AA23'))) result = await attempt(recover(stub.cosigners?.map(({ digest: _, ...c }) => c)));

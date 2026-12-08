@@ -567,3 +567,67 @@ test('An address the simulation makes up answers its stand-in alone: a contract 
   const checked = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) }).simulate(req))!;
   assert.deepEqual([checked.status, users(checked), checked.basis, checked.inspected], ['success', [[gold, 'out', 100n * E]], 'fork', [{ by: pill2, address: MADE, how: 'CALL', madeUp: true }]]);
 });
+
+test('A stand-in signature’s numbers are the run’s own: ecrecover asked about the written ones answers as the precompile does, and no two runs carry the same', async () => {
+  const { STUB_SIGNATURE, standInNumbers, P256_STUB } = await import('../src/erc4337-sim.ts');
+  const { hashMessage } = await import('viem');
+  // (The test before this one ends on another chain's node: what the local EVM kept of it isn't this chain's.)
+  clearForkCaches();
+  // A contract that asks ecrecover about the stand-in signature written in this package (the one bundlers estimate
+  // with) over the digest the owner will sign, and pays 5 RWD where it is recovered as the owner, as only a
+  // simulation's stand-in for it does (WrittenPill); else it takes the account's 100 USDC.
+  const pill = await chain.deploy('WrittenPill', 'address,address,address', [usdc, reward, ATTACKER]);
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), account);
+  const op = { sender: account, nonce: '0x0', callData: call('execute', [pill, 0n, call('claim', [0n])]), callGasLimit: '0x30d40', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00' };
+  const hash = userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7');
+  await chain.exec(pill, encodeFunctionData({ abi: parseAbi(['function expect(bytes32,address)']), functionName: 'expect', args: [hashMessage({ raw: hash }), OWNER as Hex] }));
+  const sent: SimulationRequest[] = [];
+  const watching = (d: Dependencies): Dependencies => ({ ...d, simulator: { ...d.simulator!, simulate: async r => { sent.push(r); return d.simulator!.simulate(r); }, simulateBatch: async rs => { sent.push(...rs); return d.simulator!.simulateBatch!(rs); } } });
+  const run = (d: Dependencies) => previewRequest({ method: 'personal_sign', params: [hash, OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, watching(d));
+  const operations = () => sent.splice(0).filter(r => r.to === EP && r.stateOverrides?.[ECRECOVER]?.code);
+  const written = STUB_SIGNATURE.slice(2), numbersOf = (r: SimulationRequest) => { const code = r.stateOverrides![ECRECOVER].code!; return `${code.slice(4, 68)}${code.slice(78, 142)}1c`; };
+
+  // As they are written (Dependencies.writtenStandIns), the contract finds the stand-in and pays: the preview that
+  // every run gave until the numbers were made the run's own.
+  const before = await run({ ...deps, writtenStandIns: true });
+  assert.deepEqual(moved(before), ['in 5 RWD']);
+  const asWritten = operations();
+  assert.ok(asWritten.length > 0 && asWritten.every(r => r.data.includes(written) && r.stateOverrides![ECRECOVER].code!.includes(written.slice(0, 64))), 'the written signature, and ecrecover standing in for it');
+
+  // A run's own: the written ones are nowhere in what is run, ecrecover asked about them answers as the precompile
+  // does, and the contract takes the USDC, as it will. The account's own check still finds its owner.
+  const first = await run(deps), one = operations();
+  assert.deepEqual(moved(first), ['out 100 USDC']);
+  assert.match(first.decoding.notes.join(' '), /whole operation was simulated as EntryPoint v0\.7 runs it/);
+  assert.ok(one.length > 0 && one.every(r => !r.data.includes(written.slice(0, 64)) && !r.data.includes(written.slice(64, 128)) && !JSON.stringify(r.stateOverrides).includes(written.slice(0, 64))), 'nothing of the written signature');
+  // (The stand-in at ecrecover answers the signature the operation carries, by its r and s, and no other.)
+  const mine = numbersOf(one[0]);
+  assert.match(mine, /^[0-9a-f]{128}1c$/);
+  assert.ok(one.every(r => r.data.includes(numbersOf(r))), 'the operation carries the signature its stand-in answers');
+  // And another run's are others.
+  await run(deps);
+  assert.notEqual(numbersOf(operations()[0]), mine);
+
+  // The numbers themselves: each r the x of a point of secp256k1 below its order, each s in the order's lower half
+  // (so the real precompile recovers someone from one, and an account's check fails rather than reverting), the k-th
+  // written stand-in's own pair wherever it is carried, and a passkey's P-256 pair in P256_STUB's place.
+  const P = 2n ** 256n - 2n ** 32n - 977n, N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n, N256 = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+  const pow = (b: bigint, e: bigint, m: bigint) => { let r = 1n; for (b %= m; e > 0n; e >>= 1n, b = b * b % m) if (e & 1n) r = r * b % m; return r; };
+  const { stubSignature } = await import('../src/erc4337-sim.ts');
+  for (let i = 0; i < 8; i++) {
+    const n = standInNumbers(), form = `0xff${stubSignature(3).slice(2)}00${STUB_SIGNATURE.slice(2)}${stubSignature(3).slice(2)}${P256_STUB.r.slice(2)}${P256_STUB.s.slice(2)}` as Hex, made = n.of(form).slice(2);
+    assert.equal(made.length, form.length - 2);
+    const third = made.slice(2, 132), own = made.slice(134, 264);
+    assert.deepEqual([made.slice(0, 2), made.slice(132, 134), made.slice(264, 394), made.slice(394)], ['ff', '00', third, n.p256.r.slice(2) + n.p256.s.slice(2)]);
+    assert.notEqual(third, own);
+    for (const signature of [third, own]) {
+      const r = BigInt(`0x${signature.slice(0, 64)}`), s = BigInt(`0x${signature.slice(64, 128)}`);
+      assert.ok(r > 0n && r < N && pow((r * r * r + 7n) % P, (P - 1n) / 2n, P) === 1n, 'r is a point of the curve');
+      assert.ok(s > 0n && s <= N / 2n && signature.endsWith('1c'), 's in the lower half, v as written');
+      assert.equal(n.of(`0x${signature}`), `0x${signature}`, 'a run’s own numbers are left as they are');
+    }
+    assert.ok(BigInt(n.p256.r) > 0n && BigInt(n.p256.r) < N256 && BigInt(n.p256.s) > 0n && BigInt(n.p256.s) <= N256 / 2n);
+  }
+  // As written: left as they are.
+  assert.equal(standInNumbers(true).of(STUB_SIGNATURE), STUB_SIGNATURE);
+});

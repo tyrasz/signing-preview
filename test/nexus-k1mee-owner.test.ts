@@ -108,7 +108,7 @@ test('The stand-in for a Nexus owner’s operation in simple mode: the layout of
   // The stand-in the simulation sends for it, signed by its owner as a supertransaction's hash (the simulateHandleOp
   // call's operation, as the EntryPoint gets it).
   const sent: Hex[] = [];
-  const recording: Dependencies = { ...deps, simulator: { simulate: async q => { sent.push(q.data as Hex); return deps.simulator!.simulate(q); }, simulateBatch: async qs => { sent.push(...qs.map(q => q.data as Hex)); return deps.simulator!.simulateBatch!(qs); } } };
+  const recording: Dependencies = { ...deps, writtenStandIns: true, simulator: { simulate: async q => { sent.push(q.data as Hex); return deps.simulator!.simulate(q); }, simulateBatch: async qs => { sent.push(...qs.map(q => q.data as Hex)); return deps.simulator!.simulateBatch!(qs); } } };
   const ours = readOperation(rpcForm, '0.7')!;
   await simulateOperation({ chainId: 999, entryPoint: EP, sender: o.sender, nonce: ours.nonce, initCode: ours.initCode, callData: ours.callData, callGasLimit: ours.callGasLimit, verificationGasLimit: ours.verificationGasLimit, preVerificationGas: ours.preVerificationGas,
     maxFeePerGas: ours.maxFeePerGas, maxPriorityFeePerGas: ours.maxPriorityFeePerGas, paymasterAndData: ours.paymasterAndData, signer: o.owner, digest: hashMessage({ raw: root }), supertransaction: { root, proof, bounds } }, recording);

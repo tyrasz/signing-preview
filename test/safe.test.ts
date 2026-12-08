@@ -333,7 +333,7 @@ test('A SafeTx is simulated through execTransaction itself, signed by enough own
     return '0x';
   };
   const batches: SimulationRequest[][] = [];
-  const d = (afterSingleton?: string, broken = false): Dependencies => ({ ...deps,
+  const d = (afterSingleton?: string, broken = false): Dependencies => ({ ...deps, writtenStandIns: true,
     rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => m === 'eth_call' ? view()((p[0] as { data: string }).data) : '0x' },
     simulator: { simulate: async () => null, simulateBatch: async rs => { batches.push(rs); return rs.map((r, i) => ({ status: 'success' as const, source: 'mock', transfers: [], returnData: i === 0 ? word(1n) : view(afterSingleton, broken)(r.data) })); } } });
   // The Bybit pattern: a delegatecall whose calldata looks like a transfer, run as the Safe, replaces its singleton.
@@ -1049,7 +1049,7 @@ test('A SafeOp run whole lists the native coin its calls send, without the gas p
       if (m === 'eth_call' && q.data?.startsWith('0x2f54bf6e') && strangers.some(x => q.data!.endsWith(x.slice(2)))) return word(0n);
       return d.rpc!.call(c, m, ps);
     };
-    return { sent, d: { ...d, rpc: { has: () => true, call }, simulator: { simulate: async (r: SimulationRequest) => { sent.push(r); return d.simulator!.simulate(r); }, simulateBatch: async (rs: SimulationRequest[]) => { sent.push(...rs); return d.simulator!.simulateBatch!(rs); } } } as Dependencies };
+    return { sent, d: { ...d, writtenStandIns: true, rpc: { has: () => true, call }, simulator: { simulate: async (r: SimulationRequest) => { sent.push(r); return d.simulator!.simulate(r); }, simulateBatch: async (rs: SimulationRequest[]) => { sent.push(...rs); return d.simulator!.simulateBatch!(rs); } } } as Dependencies };
   };
   const as = (who: string, d: Dependencies) => previewRequest({ method: 'eth_signTypedData_v4', params: [who, JSON.stringify({ ...SAFE_OP_V03, message: { ...SAFE_OP_V03.message, ...sendHalf } })] }, { now: NOW }, d);
   KEY_LIST_SIGNER_CODES.add(k256(LIST_CODE));
@@ -1128,7 +1128,7 @@ test('A Safe owner that is a key list (KeyListSigner): known by its code, it sig
     return '0x';
   };
   const batches: SimulationRequest[][] = [];
-  const node = (keys: string[]): Dependencies => ({ ...deps,
+  const node = (keys: string[]): Dependencies => ({ ...deps, writtenStandIns: true,
     rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
       const q = p[0] as { to?: string; data?: string };
       if (m === 'eth_getCode') return p[0] === LIST ? CODE : '0x';

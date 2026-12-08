@@ -12,7 +12,7 @@ import { p256 } from '@noble/curves/nist';
 import type { Dependencies, ReplayContext, SimulationRequest, SimulationResult } from './types.ts';
 import type { SafeTx } from './safe.ts';
 import type { BlockAt } from './block.ts';
-import { base64url, ecdsaStandIn, lastSignature, mergeOverrides, P256_STUB, passkeyVerifiersStandIn, STAND_IN_PASSKEY, standInPasskey, STUB_SIGNATURE, stubSignature } from './erc4337-sim.ts';
+import { base64url, ecdsaStandIn, lastSignature, mergeOverrides, P256_STUB, passkeyVerifiersStandIn, STAND_IN_PASSKEY, standInNumbers, standInPasskey, STUB_SIGNATURE, stubSignature } from './erc4337-sim.ts';
 import { effectOf, roomFor } from './evm/effects.ts';
 import { expectedGasPrice } from './evm/tx-checks.ts';
 import { compareWithReceipt } from './evm/trace.ts';
@@ -487,7 +487,9 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     // so Safe took it as an EOA's and the check (about 225,000 gas, in Solidity) never ran.
     const executor = (opts.executor && before.owners.includes(opts.executor.toLowerCase()) ? opts.executor : before.owners[0]).toLowerCase();
     const verifiers = await passkeyOwnerVerifiers(deps, chainId, executor, safe);
-    const passkey = verifiers ? await passkeyVerifiersStandIn(deps, chainId, verifiers) : null;
+    // The stand-in signatures' numbers are this run's own, in the written ones' place (StandInNumbers).
+    const numbers = standInNumbers(deps.writtenStandIns);
+    const passkey = verifiers ? await passkeyVerifiersStandIn(deps, chainId, verifiers, numbers.p256) : null;
     // A Zeal passkey owner checks the passkey's P-256 signature itself, in Solidity, with no verifier to stand in at:
     // it signs a real assertion, by a passkey made up for the run (see zealStandIn).
     const zeal = verifiers ? null : await zealStandIn(deps, chainId, executor, { safe, hash, singleton: before.singleton, entryPoints: SAFE_OP_ENTRY_POINTS });
@@ -499,10 +501,10 @@ export async function simulateSafeExecution(t: SafeTx, chainId: number, deps: De
     const ownKey = passkey || zeal ? undefined : keyed.get(executor);
     const approvals = approvalsFor(before, hash, { owner: executor, signature: STUB_SIGNATURE, ...(passkey ? { contract: safeWebAuthnStub() } : zeal ? { contract: zeal.contract } : ownKey && { contract: STUB_SIGNATURE }) }, true, keyed);
     if (!approvals) return null;
-    const { stateDiff, signatures } = approvals;
+    const { stateDiff } = approvals, signatures = numbers.of(approvals.signatures);
     approved = Object.keys(stateDiff).length;
     keyLists = thresholdSigners(before.owners, before.threshold, executor).filter(o => keyed.has(o)).length;
-    const standIn = ecdsaStandIn(ownKey ?? executor, hash, chainId, approvals.cosigners);
+    const standIn = ecdsaStandIn(ownKey ?? executor, hash, chainId, approvals.cosigners?.map(c => ({ ...c, signature: numbers.of(c.signature) })), numbers.of(STUB_SIGNATURE));
     if (passkey) signedByPasskey = true;
     else if (zeal) { signedByPasskey = 'inline'; formAssumed = zeal.assumed; }
     exec = { chainId, from: executor, account: safe, to: safe, value: 0n, accessList: [...standIn.accessList!, ...(passkey?.accessList ?? []), ...(zeal?.warm ?? []).map(address => ({ address, storageKeys: [] }))],

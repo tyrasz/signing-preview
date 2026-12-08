@@ -1170,9 +1170,10 @@ test('The cosigned delegate’s second deployment: asked by a key that isn’t t
   const notes = (p: Preview) => p.decoding.notes.join(' | ');
   const other = "it takes its own key's signature \\(it is an EIP-7702 account\\), with its registry's cosignature, and the signer asked isn't the account";
 
-  // The registry's signer unread (the node failing to answer for it): the cosignature's stand-in is no one's, and the
-  // registry's check reverts on it. Asked by another key, the reason given is the certain one, the signer not being
-  // the account, not the registry; asked by the account itself, the registry, unsure.
+  // The registry's signer unread (the node failing to answer for it): the cosignature's stand-in is someone's who
+  // isn't its signer (the run's own numbers, which the real precompile recovers as whoever they make), and the
+  // registry refuses it. Asked by another key, the reason given is the certain one, the signer not being the account,
+  // not the registry; asked by the account itself, the registry, unsure.
   const failing: Dependencies = { ...deps, rpc: { has: id => deps.rpc!.has(id), call: async (id, method, params) => {
     if (method === 'eth_call' && String((params[0] as { data?: string }).data).startsWith('0x521e47b9')) throw new Error('unavailable');
     return deps.rpc!.call(id, method, params);
@@ -1182,10 +1183,15 @@ test('The cosigned delegate’s second deployment: asked by a key that isn’t t
     return previewRequest({ method: 'personal_sign', params: [hash, signer] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP6, operation: op } }, failing);
   };
   let p = await unread(OWNER);
-  assert.match(notes(p), new RegExp(`validation reverts on a stand-in for the signature \\(AA23[^)]*\\): ${other}, so only its calls were simulated`));
+  assert.match(notes(p), new RegExp(`doesn't accept a stand-in for the signature as theirs \\(${other}\\)[^|]*so the EntryPoint rejects the operation \\(AA21 didn't pay prefund\\) and only its calls were simulated`));
   assert.doesNotMatch(notes(p), /couldn't be read/);
   p = await unread(user);
-  assert.match(notes(p), /validation reverts on a stand-in for the signature \(AA23[^)]*\): its signature carries a cosignature that its registry checks, and the registry couldn't be read, so only its calls were simulated/);
+  assert.match(notes(p), /doesn't take a stand-in for the signature \(its signature carries a cosignature that its registry checks, and the registry couldn't be read\), which needn't mean it won't take theirs[^|]*and only its calls were simulated/);
+  // (As they are written, the cosignature's stand-in is no one's, its r no point of the curve, and the registry's
+  // check reverts on it: the same reasons, said of a validation that reverts.)
+  const written = async (signer: string) => previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.6')!, EP6, 999, '0.6'), signer] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP6, operation: op } }, { ...failing, writtenStandIns: true });
+  assert.match(notes(await written(OWNER)), new RegExp(`validation reverts on a stand-in for the signature \\(AA23[^)]*\\): ${other}, so only its calls were simulated`));
+  assert.match(notes(await written(user)), /validation reverts on a stand-in for the signature \(AA23[^)]*\): its signature carries a cosignature that its registry checks, and the registry couldn't be read, so only its calls were simulated/);
 
   // The registry read, with no verifying signer (its slot zero, taking the signer's cosignature): every cosignature
   // refused, said for certain, as read, not as unread.
@@ -1683,7 +1689,7 @@ test('The cosigned EIP-7702 delegate’s third deployment: the first’s layout,
   // answers the account's code and the operation's hash and runs nothing.
   const DELEGATE = '0x877a0788eb9956d949569b50526393f1fd9c9d03', MODULE = '56666e1d877523add1ffb808d3dc7be8e3a15995', COSIGNER = '31c81388e6dfc682354910a32d1ef709164e659d';
   const user = '0x7ddd4989abb3cda01ba31ac283c194852e42e1a8', asked: SimulationRequest[] = [];
-  const node: Dependencies = { tokens: deps.tokens,
+  const node: Dependencies = { tokens: deps.tokens, writtenStandIns: true,
     rpc: { has: () => true, call: async (_c: number, m: string) => (m === 'eth_getCode' ? `0xef0100${DELEGATE.slice(2)}` : m === 'eth_call' ? `0x${'5e'.repeat(32)}` : m === 'eth_getBlockByNumber' ? { number: '0x1', timestamp: '0x1', baseFeePerGas: '0x1' } : '0x1') } as unknown as Dependencies['rpc'],
     simulator: { simulate: async q => { asked.push(q); return null; } } };
   await simulateOperation({ chainId: 42161, entryPoint: EP6, sender: user, nonce: 0n, initCode: '0x', callData: '0x00004680', callGasLimit: 200_000n, verificationGasLimit: 200_000n, preVerificationGas: 50_000n, maxFeePerGas: 2n, maxPriorityFeePerGas: 1n, paymasterAndData: '0x', signer: user }, node).catch(() => null);
