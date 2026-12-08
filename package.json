@@ -18,7 +18,7 @@
     "hyperlend",
     "kinetiq"
   ],
-  "license": "MIT",
+  "license": "MIT AND GPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tyrasz/signing-preview.git"
@@ -57,7 +57,10 @@
     "dist/signing-preview.js",
     "dist/interceptor.js",
     "demo",
-    "openapi.json"
+    "openapi.json",
+    "THIRD-PARTY-NOTICES.md",
+    "LICENSES",
+    "vendor/entrypoint-simulations"
   ],
   "scripts": {
     "build": "node scripts/build.ts",
@@ -78,7 +81,8 @@
     "replays": "NODE_USE_ENV_PROXY=1 node scripts/replay-check.ts",
     "check:modular-account": "NODE_USE_ENV_PROXY=1 node scripts/modular-account-check.ts",
     "build:entrypoints": "NODE_USE_ENV_PROXY=1 node scripts/build-entrypoint-simulations.ts",
-    "build:b20": "NODE_USE_ENV_PROXY=1 node scripts/build-b20.ts"
+    "build:b20": "NODE_USE_ENV_PROXY=1 node scripts/build-b20.ts",
+    "build:notices": "node scripts/build-notices.ts"
   },
   "dependencies": {
     "@ethereumjs/common": "10.1.3",

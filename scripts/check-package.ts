@@ -11,6 +11,15 @@ const run = (cmd: string, args: string[], cwd = dir) => execFileSync(cmd, args, 
 try {
   run('npm', ['pack', '--pack-destination', dir], root);
   const tarball = readdirSync(dir).find(f => f.endsWith('.tgz'))!;
+  // The package says what it carries of others' and brings what that points at (npm pack has just built the bundles
+  // the notices are read from).
+  console.log(run('node', ['scripts/build-notices.ts', '--check'], root).trim());
+  const packed = new Set(run('tar', ['-tzf', tarball]).split('\n'));
+  for (const needed of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'LICENSES/GPL-3.0.txt', 'LICENSES/LGPL-3.0.txt', 'vendor/entrypoint-simulations/README.md',
+    'vendor/entrypoint-simulations/v0.6/core/EntryPoint.sol', 'vendor/entrypoint-simulations/v0.9/contracts/core/EntryPointSimulations.sol', 'dist/lib/src/entrypoint-simulations.js']) {
+    if (!packed.has(`package/${needed}`)) throw new Error(`the package doesn't carry ${needed}`);
+  }
+  console.log("Notices: the package carries its third-party notices, the licences' texts and the EntryPoint code's sources");
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'consumer', private: true, type: 'module' }));
   run('npm', ['install', '--no-audit', '--no-fund', `./${tarball}`, 'typescript@5.9.3', '@types/node@22.20.5']);
 

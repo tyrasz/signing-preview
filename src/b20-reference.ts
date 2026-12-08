@@ -4,6 +4,9 @@
 // registries they call (base/base-std `main`, sources sha256 7b5172add3d241aac80c4be0b0183cb0ef316b7981dd083f03e52a59d32635f9, patched as the build script
 // says; solc 0.8.37+commit.f401782d.Emscripten.clang, via IR, 200 runs, cancun). The local EVM runs them in place of the chain's own Rust
 // precompiles: see nativeStandIn in src/fork-simulator.ts.
+//
+// Licence: the code in this file is compiled from Base's sources, which are under the MIT licence, Copyright (c)
+// 2026 Base: its text is in vendor/base-std/LICENSE and in THIRD-PARTY-NOTICES.md.
 
 /** Where the code came from. */
 export const B20_REFERENCE = { source: 'base/base-std main', sourcesSha256: '7b5172add3d241aac80c4be0b0183cb0ef316b7981dd083f03e52a59d32635f9', solc: '0.8.37+commit.f401782d.Emscripten.clang' } as const;
