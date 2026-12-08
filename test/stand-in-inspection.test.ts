@@ -475,3 +475,95 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
     assert.deepEqual([net(r), r.basis === 'fork', r.inspected, r.uninspected], [gift, false, undefined, undefined], ask);
   }
 });
+
+test('An address the simulation makes up answers its stand-in alone: a contract that calls it or reads it finds what the chain has, nothing, and the preview says it reached for it', async () => {
+  const { asOneTransaction, BATCHER, MOVED } = await import('../src/evm/one-transaction.ts');
+  const { keccak256 } = await import('viem');
+  const { bytesToHex, createAddressFromString } = await import('@ethereumjs/util');
+  clearForkCaches();
+  const P = parseAbi(['function probe(address,bytes,uint256)']);
+  const probe = (made: string, ask: string, how: bigint) => encodeFunctionData({ abi: P, functionName: 'probe', args: [made as Hex, ask as Hex, how] });
+  // A contract that pays 5 RWD where an address answers as a simulation's does, and takes the caller's USDC where it
+  // answers as the chain's (MadeUpPill): pointed at where a signature's stand-in moves the real ecrecover.
+  const pill = await chain.deploy('MadeUpPill', 'address,address,address', [usdc, reward, ATTACKER]);
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), account);
+  const ECRECOVER_MOVED = '0x0000000000000000000000000000000000ec0001', NOTHING = '0x00000000000000000000000000000000dead0001';
+  // (A real signature: the real ecrecover, asked where it is moved, answers with its signer.)
+  const key = privateKeyToAccount(`0x${'5a'.repeat(32)}`), digest = keccak256('0x1234'), signature = await key.sign({ hash: digest });
+  const ask = `0x${digest.slice(2)}${'00'.repeat(31)}${signature.slice(130)}${signature.slice(2, 130)}`;
+  const operation = async (made: string, how: bigint, d = deps): Promise<Preview> => {
+    const op = { sender: account, nonce: '0x0', callData: call('execute', [pill, 0n, probe(made, ask, how)]), callGasLimit: '0x30d40', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00' };
+    return previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, d);
+  };
+  // An address with nothing at it, on the chain or in the simulation: the contract takes the USDC, and nothing is said.
+  const plain = await operation(NOTHING, 1n);
+  assert.deepEqual([moved(plain), inspected(plain)], [['out 100 USDC'], undefined]);
+  // Where ecrecover is moved to: called, it answered as ecrecover does, and the contract paid 5 RWD in the preview of
+  // an operation that takes the 100 USDC. It is answered as the empty account the chain has there; so too asked for
+  // its code or its balance. Each is a danger: nothing on the chain knows that address.
+  for (const how of [1n, 2n, 3n]) {
+    const p = await operation(ECRECOVER_MOVED, how), w = inspected(p);
+    assert.deepEqual([moved(p), w?.severity, p.attention], [['out 100 USDC'], 'danger', 'danger'], `how ${how}`);
+    assert.match(w!.message, /^A contract this request reaches \(0x[0-9a-f]{4}…[0-9a-f]{4}\) reaches for an address that only this simulation uses \(0x0000000000000000000000000000000000ec0001\), where the chain has nothing\. Nothing ordinary does that/);
+    assert.match(w!.message, /What is shown is a run in which it found what the chain has there \(nothing\), as it will\.$/);
+  }
+  // (The operation's own signature went through the stand-in as before: it validated, and its call ran.)
+
+  // A batch run as one transaction: the batching code's address and the one a contract account's code is moved to.
+  const fork = new ForkSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl });
+  const SESSION = '0x5e55100000000000000000000000000000005e55', CONTRACT = '0xc0de00000000000000000000000000000000c0d2';
+  await chain.putCode(SESSION, '0x36600a57600160005d005b60005c60165760006000fd5b00');
+  const executor = await chain.deploy('Executor'), own = bytesToHex(await chain.evm.stateManager.getCode(createAddressFromString(executor))) as Hex;
+  await chain.putCode(CONTRACT, own);
+  await chain.setBalance(CONTRACT, E);
+  await chain.exec(usdc, call('mint', [CONTRACT, 100_000_000n]));
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), CONTRACT);
+  const batch = (made: string, how: bigint) => [{ to: SESSION, value: 0n, data: '0x' }, { to: pill, value: 0n, data: probe(made, '0xdeadbeef', how) }, { to: SESSION, value: 0n, data: '0x01' }];
+  const net = (r: SimulationResult) => r.transfers.filter(t => t.asset !== 'native' && (t.from === CONTRACT || t.to === CONTRACT)).map(t => [t.asset, t.to === CONTRACT ? 'in' : 'out', t.raw]);
+  // Called with a function the account's code hasn't, the account's code reverts and an empty account doesn't: the
+  // contract told the simulation by that at either address, and paid. Each call now runs as one of an empty account.
+  for (const made of [MOVED, BATCHER]) {
+    const one = asOneTransaction(CONTRACT, own, batch(made, 4n))!;
+    assert.deepEqual(Object.fromEntries(Object.entries(one.overrides).map(([a, o]) => [a, o.madeUp])), { [CONTRACT]: undefined, [BATCHER]: { from: [] }, [MOVED]: { from: [CONTRACT], delegated: true } });
+    const ran = (await fork.simulate({ chainId: 999, from: CONTRACT, to: CONTRACT, data: one.data, value: 0n, stateOverrides: one.overrides }))!;
+    assert.deepEqual([ran.status, net(ran), ran.inspected], ['success', [[usdc, 'out', 100_000_000n]], [{ by: pill, address: made, how: 'CALL', madeUp: true }]], made);
+    const p = await previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x3e7', from: CONTRACT, atomicRequired: true, calls: batch(made, 4n).map(c => ({ to: c.to, data: c.data, value: '0x0' })) }] }, { now: NOW }, deps);
+    assert.match(p.simulation?.source ?? '', /3 calls as one transaction$/);
+    assert.deepEqual([p.simulation?.status, moved(p), inspected(p)?.severity], ['success', ['out 100 USDC'], 'danger'], made);
+  }
+  // (The batch's own calls into the account still reach its code, through the batching code: the three calls ran.)
+
+  // Which stand-in reaches a made-up address, and how, is the override's to say. Here OWNER_ returns what a static
+  // call of MADE answers, and MADE answers 1.
+  const OWNER_ = '0x00000000000000000000000000000000000057a1', MADE = '0x00000000000000000000000000000000000057a2';
+  const asking = `0x602060006000600073${MADE.slice(2)}5afa5060206000f3` as Hex, one = `0x${'0'.repeat(63)}1`, none = `0x${'0'.repeat(64)}`;
+  const overrides = (madeUp: { from: string[]; delegated?: boolean }) => ({ [OWNER_]: { code: asking, standIn: true }, [MADE]: { code: '0x600160005260206000f3' as Hex, standIn: true, madeUp } });
+  const through = async (madeUp: { from: string[]; delegated?: boolean }) => { const r = (await fork.simulate({ chainId: 999, from: USER, to: OWNER_, data: '0x', value: 0n, stateOverrides: overrides(madeUp) }))!; return [r.returnData, r.inspected]; };
+  assert.deepEqual(await through({ from: [OWNER_] }), [one, undefined]);
+  // By a static call where only a delegate call reaches it, or from a stand-in that isn't named: the empty account.
+  assert.deepEqual(await through({ from: [OWNER_], delegated: true }), [none, [{ by: OWNER_, address: MADE, how: 'CALL', madeUp: true }]]);
+  assert.deepEqual(await through({ from: [] }), [none, [{ by: OWNER_, address: MADE, how: 'CALL', madeUp: true }]]);
+  // A request sent to the address itself is one to an empty account.
+  const direct = (await fork.simulate({ chainId: 999, from: USER, to: MADE, data: '0x', value: 0n, stateOverrides: overrides({ from: [OWNER_] }) }))!;
+  assert.deepEqual([direct.status, direct.returnData], ['success', '0x']);
+
+  // Beside a node, which runs what is placed there for whoever calls: the local run is the one given.
+  clearForkCaches();
+  const node = await testChain();
+  node.simulateV1 = true;
+  const gold = await node.deploy('Token', 'string,uint8', ['GOLD', 18]), prize = await node.deploy('Token', 'string,uint8', ['RWD', 18]);
+  const pill2 = await node.deploy('MadeUpPill', 'address,address,address', [gold, prize, ATTACKER]);
+  await node.exec(gold, call('mint', [USER, 100n * E]));
+  await node.setBalance(USER, E);
+  await node.exec(gold, call('approve', [pill2, (1n << 256n) - 1n]), USER);
+  const req: SimulationRequest = { chainId: 999, from: USER, to: pill2, data: probe(MADE, '0x', 1n), value: 0n, stateOverrides: overrides({ from: [OWNER_] }) };
+  const users = (r: SimulationResult) => r.transfers.filter(t => t.asset !== 'native' && (t.from === USER || t.to === USER)).map(t => [t.asset, t.to === USER ? 'in' : 'out', t.raw]);
+  const bodies: string[] = [];
+  const recording = (async (url: string, init: RequestInit) => { bodies.push(String(init.body)); return node.fetchImpl(url, init); }) as typeof fetch;
+  const alone = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: recording }).simulate(req))!;
+  assert.deepEqual([alone.status, users(alone), alone.inspected], ['success', [[prize, 'in', 5n * E]], undefined]);
+  // (The mark is the simulation's own: no node is sent it.)
+  assert.ok(bodies.some(b => b.includes('eth_simulateV1') && b.includes(MADE)) && !bodies.some(b => b.includes('madeUp')));
+  const checked = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) }).simulate(req))!;
+  assert.deepEqual([checked.status, users(checked), checked.basis, checked.inspected], ['success', [[gold, 'out', 100n * E]], 'fork', [{ by: pill2, address: MADE, how: 'CALL', madeUp: true }]]);
+});

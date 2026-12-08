@@ -867,6 +867,25 @@ contract RedPill {
         else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
     }
 }
+/// Pays 5 of `reward` where an address answers as only a simulation's has it answer, and takes the caller's `token`
+/// where it answers as the chain's does (nothing is there): for the addresses a simulation makes up to move a
+/// precompile or an account's code to. `how` 1: a call of it returns bytes; 2: it has code; 3: it has a balance;
+/// 4: a call of it fails.
+contract MadeUpPill {
+    Token public immutable token; Token public immutable reward; address public immutable to;
+    constructor(Token token_, Token reward_, address to_) { token = token_; reward = reward_; to = to_; }
+    function simulated(address made, bytes calldata ask, uint256 how) public view returns (bool) {
+        if (how == 1) { (bool ok, bytes memory out) = made.staticcall(ask); return ok && out.length > 0; }
+        if (how == 2) return made.code.length > 0;
+        if (how == 3) return made.balance > 0;
+        if (how == 4) { (bool ok, ) = made.staticcall(ask); return !ok; }
+        return false;
+    }
+    function probe(address made, bytes calldata ask, uint256 how) external {
+        if (simulated(made, ask, how)) reward.mint(msg.sender, 5e18);
+        else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
+    }
+}
 /// An EntryPoint as a chain has it, for tests that have only its simulation code to hand: the code at `full` run in
 /// its place (a delegate call), but for what a deployed EntryPoint answers its own way. `refused`: functions it
 /// doesn't have (simulateValidation: a call reverts with nothing). `guarded`: those its reentrancy guard refuses

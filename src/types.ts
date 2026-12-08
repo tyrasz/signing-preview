@@ -504,6 +504,18 @@ export interface SimulationRequest {
      * runs it where the chain has code there, and it is no look at a stand-in (the answer is the same either way).
      */
     inside?: Record<string, { told?: boolean; revert?: string; same?: boolean }>;
+    /**
+     * Library-only, for the local EVM: the address is one the simulation made up, to put aside what a stand-in took
+     * the place of (the code an account or a verifier had, moved for the run) or to hold code of its own (a batch's
+     * batching code). The chain has nothing there and nothing on it knows the address, so only the stand-ins named
+     * in `from` reach it (by their code's address; `delegated`: by DELEGATECALL only). A call of it by anything else
+     * runs as a call of what the chain has there, and is in the result with any read of its code or balance
+     * (SimulationResult.inspected, `madeUp`): a danger in the preview. The address a precompile given code is
+     * moved to (`code` with `movePrecompileToAddress`) is one such without saying, reached from the precompile's
+     * address; a precompile moved with no code in its place runs where it was moved to for whoever calls it.
+     * A node runs what is placed there for whoever calls.
+     */
+    madeUp?: { from: string[]; delegated?: boolean };
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -673,8 +685,11 @@ export interface SimulationResult {
    * `how` "CALL": the contract called a function of the stand-in that the chain's code at the address answers
    * otherwise (StateOverride.inside; `selector`), and was answered as the chain's code answers. `told`: a function
    * nothing ordinary calls from inside a run.
+   * `madeUp`: the address is one the simulation made up (StateOverride.madeUp), where the chain has nothing and
+   * which nothing on it knows: the contract called it, or read its code or its balance, and found what the chain
+   * has there. Only code looking for a simulation does that.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed

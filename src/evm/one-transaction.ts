@@ -21,6 +21,9 @@
 // size, hash or bytes) reads the account's own, and the account's own code that reads its delegation finds the one
 // it has. The local EVM shows them that; a node shows what is placed, and where a local EVM is set up beside it,
 // its run is the one given where code looked (RpcSimulator's inspection).
+// BATCHER and MOVED are addresses made up here, where the chain has nothing (StateOverride.madeUp): the account's
+// delegation runs the code at BATCHER, and that code alone hands on to MOVED. A contract that calls either is
+// answered, in the local EVM, as an empty account answers, and that it did is a danger in the preview.
 //
 // A plain account (no code) sends its calls a transaction each, unless the batch must be all or nothing
 // (wallet_sendCalls with atomicRequired): a wallet can only make that of a plain account's calls by giving the
@@ -135,8 +138,8 @@ export function asOneTransaction(account: string, code: string, calls: readonly 
   const delegate = /^0xef0100[0-9a-f]{40}$/.test(own) ? `0x${own.slice(8)}` : null;
   return {
     data: batchData(calls as { to: string; value: bigint; data: string }[]),
-    overrides: { [account.toLowerCase()]: { code: `0xef0100${BATCHER.slice(2)}`, standIn: true, shownCode: own }, [BATCHER]: { code: batcherCode(delegate ?? MOVED), standIn: true, shownCode: '0x' },
-      ...(!delegate && { [MOVED]: { code: own, standIn: true, shownCode: '0x' } }) },
+    overrides: { [account.toLowerCase()]: { code: `0xef0100${BATCHER.slice(2)}`, standIn: true, shownCode: own }, [BATCHER]: { code: batcherCode(delegate ?? MOVED), standIn: true, shownCode: '0x', madeUp: { from: [] } },
+      ...(!delegate && { [MOVED]: { code: own, standIn: true, shownCode: '0x', madeUp: { from: [account.toLowerCase()], delegated: true } } }) },
   };
 }
 

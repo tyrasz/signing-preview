@@ -567,6 +567,8 @@ interface Stub {
   storage?: Record<string, string>;
   /** Code set at other addresses for the run, and the ones among them to start warm (code moved there: not an account the chain would touch). */
   code?: Record<string, Hex>; warm?: string[];
+  /** Which of `code`'s addresses are made up for the run, and the stand-in that reaches each (StateOverride.madeUp). */
+  reached?: Record<string, { from: string[]; delegated?: boolean }>;
   /**
    * Why the account may not take this stand-in as the signer's (who signs it instead, as far as the request tells):
    * the preview says so where the account rejects it.
@@ -1944,12 +1946,12 @@ async function okxStubs(c: StubContext, keys: OkxKey[], deployed: boolean): Prom
   const storage = { [okxSlot(standIn, 1n)]: word(key.type), [okxSlot(standIn, 2n)]: word(key.settings) };
   // The key's place in initialize((bytes32 keyHash, address keyType)[])'s calldata: the selector, the array's offset
   // and length, then two words a key.
-  let registered: Pick<Stub, 'storage' | 'code' | 'warm'> | undefined = { storage };
+  let registered: Pick<Stub, 'storage' | 'code' | 'warm' | 'reached'> | undefined = { storage };
   if (!deployed) {
     let implementation: string | undefined;
     try { implementation = String(await c.deps.rpc!.call(c.chainId, 'eth_getCode', [OKX_IMPLEMENTATION, 'latest'])); } catch { /* no code read */ }
     registered = implementation && implementation.length > 2
-      ? { code: { [OKX_IMPLEMENTATION]: okxInitializing(key.hash, standIn, 4 + 64 + 64 * keys.indexOf(key)), [OKX_MOVED]: implementation as Hex }, warm: [OKX_MOVED] } : undefined;
+      ? { code: { [OKX_IMPLEMENTATION]: okxInitializing(key.hash, standIn, 4 + 64 + 64 * keys.indexOf(key)), [OKX_MOVED]: implementation as Hex }, warm: [OKX_MOVED], reached: { [OKX_MOVED]: { from: [OKX_IMPLEMENTATION], delegated: true } } } : undefined;
   }
   // A key of the verifier's type: the passkey's part and the cosignature, which ecrecover's stand-in recovers as the
   // verifier's key for the account.
@@ -3345,7 +3347,7 @@ export async function passkeyVerifiersStandIn(deps: Dependencies, chainId: numbe
   }
   if (!precompile && !code) return null;
   return {
-    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true } }) },
+    stateOverrides: { ...(precompile && { [P256]: { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }), ...(code && { [fallback!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code, standIn: true, madeUp: { from: [fallback!] } } }) },
     // The moved precompile is warm, as precompiles are; the verifier itself stays cold, as on-chain.
     accessList: [...(precompile ? [{ address: P256, storageKeys: [] }, { address: P256_MOVED, storageKeys: [] }] : []), ...(code ? [{ address: VERIFIER_MOVED, storageKeys: [] }] : [])],
   };
@@ -3768,8 +3770,8 @@ async function simulateOperationOnce(op: OperationInput, deps: Dependencies): Pr
     stateOverrides: mergeOverrides(op.stateOverrides, { ...(price !== undefined && price > 0n ? { [bundler]: { balance: BUNDLER_BALANCE, standIn: true, ...(bundler === madeUp && { shownBalance: looks }) } } : bundler === madeUp && { [bundler]: { balance: looks } }), [entryPoint]: { ...entryPointOverride(entryPoint, op.chainId)!, standIn: true, inside: entryPointInside(entryPoint) }, '0x0000000000000000000000000000000000000001': { ...recover, movePrecompileToAddress: ECRECOVER_MOVED },
       ...(stub.p256 === true && { '0x0000000000000000000000000000000000000100': { code: p256Accepting(), movePrecompileToAddress: P256_MOVED } }),
       // (Stand-ins all, to code that inspects their addresses: SimulationRequest.stateOverrides' standIn.)
-      ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true } }),
-      ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true }])),
+      ...(verifier && { [verifierAt!]: { code: verifierAccepting(), standIn: true }, [VERIFIER_MOVED]: { code: verifier, standIn: true, madeUp: { from: [verifierAt!] } } }),
+      ...Object.fromEntries(Object.entries(stub.code ?? {}).map(([address, code]) => [address, { code, standIn: true, ...(stub.reached?.[address] && { madeUp: stub.reached[address] }) }])),
       ...((op.delegate || stub.storage) && { [sender]: { ...(op.delegate && { code: `0xef0100${op.delegate.toLowerCase().slice(2)}` }), ...(stub.storage && { stateDiff: stub.storage }) } }) }) }, ep!.version), deps);
   // A run after the first (as another bundler). One the node failed says nothing of that bundler, so the first run's
   // rejection can't be said to stand: kept (`failed`), and thrown once no other bundler gets the operation further

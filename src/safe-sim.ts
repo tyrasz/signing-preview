@@ -429,7 +429,7 @@ export async function zealStandIn(deps: Dependencies, chainId: number, owner: st
     if (form) break;
   }
   const challenge = singleton && SAFE_SINGLETONS[singleton.toLowerCase()]?.startsWith('Safe 1.5') ? keccak256(opts.hash) : opts.hash;
-  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED], assumed: !form,
+  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true, madeUp: { from: [implementation], delegated: true } } }, warm: [ZEAL_SIGNER_MOVED], assumed: !form,
     // A form a browser wrote (a web origin, and the `crossOrigin` member browsers write): the next can be Chrome's, with its member.
     browser: !!form && /"origin":"https:\/\//.test(form.clientDataJSON) && form.clientDataJSON.includes('"crossOrigin":') };
 }

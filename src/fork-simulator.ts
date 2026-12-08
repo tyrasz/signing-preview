@@ -1042,6 +1042,12 @@ class StateSource {
    * `balance`: a simulated bundler's): the override's shownBalance, or the chain's.
    */
   hiddenBalances = new Map<string, bigint>();
+  /**
+   * Addresses the simulation made up (StateOverride.madeUp; where a precompile is moved to): the stand-ins that
+   * reach each, by their code's address, and whether by DELEGATECALL only. Anything else that calls one runs what
+   * the chain has there, and that or a read of its code or balance is a look (SimulationResult.inspected).
+   */
+  madeUp = new Map<string, { from: Set<string>; delegated: boolean }>();
   /** Native balances set for this simulation (a request's state overrides), instead of the chain's. */
   balanceOverrides = new Map<string, bigint>();
   /** Nonces the simulated block had already moved (BlockAt.state: a replay's earlier transactions), instead of the chain's. */
@@ -2598,6 +2604,15 @@ export class ForkSimulator implements Simulator {
     if (standIns.length) await source.hide(standIns);
     for (const r of reqs) for (const [a, o] of Object.entries(r.stateOverrides ?? {})) {
       if (o.standIn && o.code !== undefined && o.inside) source.inside.set(hexOf(a), Object.fromEntries(Object.entries(o.inside).map(([selector, how]) => [selector.toLowerCase(), how])));
+      // The addresses the simulation made up, and which stand-ins reach each (StateSource.madeUp).
+      const reached = (at: string, from: string[], delegated: boolean) => {
+        const had = source.madeUp.get(at);
+        source.madeUp.set(at, { from: new Set([...(had?.from ?? []), ...from.map(hexOf)]), delegated: delegated && had?.delegated !== false });
+      };
+      if (o.madeUp) reached(hexOf(a), o.madeUp.from, !!o.madeUp.delegated);
+      // (A precompile moved with no code in its place is the caller's own move, eth_simulateV1's: it runs where it was
+      // moved to for whoever calls it, as on a node.)
+      if (o.movePrecompileToAddress && o.code !== undefined) reached(hexOf(o.movePrecompileToAddress), [a], false);
     }
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
     // chain's well-known tokens, then those the logs reveal. Named ones matter: WETH-style wrappers emit Deposit and
@@ -3089,7 +3104,7 @@ export class ForkSimulator implements Simulator {
     const looks: NonNullable<SimulationResult['inspected']> = [];
     // The four opcodes are wrapped, not every step watched: a listener on the EVM's steps is handed the call's memory
     // each time, and a call that had grown its memory to 770 kB ran for 45 s under one where it runs in 1.1 s.
-    if (source.hidden.size || source.hiddenBalances.size) {
+    if (source.hidden.size || source.hiddenBalances.size || source.madeUp.size) {
       type Frame = { stack: { peek(n?: number): bigint[] }; env: { address: Address; codeAddress?: Address } };
       const map = (evm as unknown as { _opcodeMap: ({ opHandler: (frame: Frame, common: unknown) => unknown } | undefined)[] })._opcodeMap;
       for (const [opcode, how] of [[0x31, 'BALANCE'], [0x3b, 'EXTCODESIZE'], [0x3c, 'EXTCODECOPY'], [0x3f, 'EXTCODEHASH']] as const) {
@@ -3098,6 +3113,9 @@ export class ForkSimulator implements Simulator {
         const inner = entry.opHandler, balance = how === 'BALANCE';
         entry.opHandler = async (frame, common) => {
           const address = `0x${(frame.stack.peek(1)[0] & ((1n << 160n) - 1n)).toString(16).padStart(40, '0')}`, by = (frame.env.codeAddress ?? frame.env.address).toString();
+          // An address the simulation made up, read by other than the stand-ins that reach it: a look, whatever it finds.
+          const made = source.madeUp.get(address);
+          if (made && by !== address && !made.from.has(by) && recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, madeUp: true });
           if (!(balance ? source.hiddenBalances : source.hidden).has(address)) return inner(frame, common);
           // An account's own code, run as the account under code placed at it for the run (a batch's batching code),
           // reads the account's code: its own, as on the chain, though it runs from a stand-in's address or under one.
@@ -3106,7 +3124,7 @@ export class ForkSimulator implements Simulator {
           // (A size that is the same either way tells nothing apart: an account delegated before the run and for
           // it has 23 bytes both ways. The run is as the chain's, and no one looked.)
           if (how === 'EXTCODESIZE' && (await state.getCode(createAddressFromString(address))).length === source.hidden.get(address)!.length) return inner(frame, common);
-          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }), ...(own && { own }) });
+          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }), ...(own && { own }), ...(made && { madeUp: true }) });
           state.inspecting = { address, ...(balance && { balance }) };
           try { await inner(frame, common); } finally { state.inspecting = undefined; }
         };
@@ -3122,11 +3140,21 @@ export class ForkSimulator implements Simulator {
     // ("*"), where the chain has an EntryPoint, and a contract that measures a call's gas measures the chain's.
     // The code each running call runs, by depth: whose it is, and whether it is the chain's in a stand-in's place.
     const running: { code?: string; chains?: boolean }[] = [];
-    if (source.inside.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; code?: unknown }, next?: () => void) => {
+    if (source.inside.size || source.madeUp.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; delegatecall?: boolean; code?: unknown }, next?: () => void) => {
       const address = (m._codeAddress ?? m.to)?.toString(), inside = address === undefined ? undefined : source.inside.get(address);
       running.length = m.depth;
       const above = running[m.depth - 1], own = inside ? source.hidden.get(address!) ?? new Uint8Array(0) : undefined;
       let chains = false;
+      // An address the simulation made up (StateSource.madeUp) is there for the stand-ins that reach it. Called by
+      // anything else (a contract that knows where this package moves ecrecover, or a batch's batching code), the
+      // call runs what the chain has there, which is nothing: an empty account's, not the moved precompile's or code's.
+      const made = address === undefined ? undefined : source.madeUp.get(address);
+      // (Its own code's calls of itself reach it too: a moved verifier that calls a function of its own.)
+      if (made && above?.code !== address && !(above?.code !== undefined && made.from.has(above.code) && (!made.delegated || m.delegatecall))) {
+        m.code = source.hidden.get(address!) ?? new Uint8Array(0);
+        const by = above?.code ?? m.caller.toString();
+        if (recording && !looks.some(l => l.by === by && l.address === address && l.how === 'CALL' && l.madeUp)) looks.push({ by, address: address!, how: 'CALL', madeUp: true });
+      }
       // (The run's own call runs the stand-in. Code the chain has that is a delegation isn't run in its place: the
       // EVM follows a delegation only for code it loads itself.)
       if (inside && m.depth > 0 && !isDelegation(own!)) {

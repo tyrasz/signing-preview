@@ -781,19 +781,29 @@ export function partialWarning(partial: readonly Pick<SimulationResult, 'basis' 
  * the hash or the bytes of code the simulation replaced (an EntryPoint's) could be for the same (a caution), and so
  * could calling a function that only a simulation's code there answers as it does (an EntryPoint's
  * simulateValidation, from inside an operation: `told`). Asking only how much code a contract that has code either
- * way holds is what any call to it does first: nothing is said.
+ * way holds is what any call to it does first: nothing is said. And an address the simulation made up (where it
+ * moves a precompile, or an account's code, for the run: `madeUp`) is one nothing on the chain knows: code that calls
+ * it or reads it is looking for a simulation, whatever it does next (a danger).
  */
 export function inspectedWarning(inspected: NonNullable<SimulationResult['inspected']>): { severity: 'danger' | 'caution'; message: string } | null {
   // (A contract's code size is asked before any call a compiler doesn't expect an answer from, and a balance read
   // says little: both were shown what the chain has, and neither is said.)
   // (Nor is an account's own code reading the account's code, under code the simulation placed there: `own`. Nor a
   // call of a function that ordinary code calls too, an EntryPoint's supportsInterface: answered by the chain's code.)
-  const told = inspected.filter(l => !l.own && (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY'));
+  // (Anything done with an address the simulation made up is said, a balance read too: nothing ordinary knows of it.)
+  const told = inspected.filter(l => !l.own && (l.madeUp || (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY')));
   if (!told.length) return null;
-  const grave = told.some(l => l.precompile), by = [...new Set(told.filter(l => !grave || l.precompile).map(l => l.by))];
+  const grave = told.some(l => l.precompile || l.madeUp), by = [...new Set(told.filter(l => !grave || l.precompile || l.madeUp).map(l => l.by))];
   const one = by.length === 1, who = `${one ? 'A contract this request reaches' : 'Contracts this request reaches'} (${by.slice(0, 3).map(a => shortAddress(a)).join(', ')}${by.length > 3 ? ` and ${by.length - 3} more` : ''})`;
-  if (grave) return { severity: 'danger', message: `${who} look${one ? 's' : ''} for code at a precompile's address (${[...new Set(told.filter(l => l.precompile).map(l => shortAddress(l.address)))].join(', ')}), where a simulation puts a stand-in for a signature that doesn't exist yet. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. What is shown is a run in which it saw what the chain has there (no code), as it will.` };
-  const at = (looks: typeof told) => [...new Set(looks.map(l => shortAddress(l.address)))].join(', '), reads = told.filter(l => l.how !== 'CALL'), calls = told.filter(l => l.how === 'CALL');
+  const at = (looks: typeof told) => [...new Set(looks.map(l => shortAddress(l.address)))].join(', ');
+  if (grave) {
+    const precompiles = told.filter(l => l.precompile), made = told.filter(l => l.madeUp && !l.precompile);
+    // (A made-up address in full: shortened, the one ecrecover is moved to reads as ecrecover's own.)
+    const does = [precompiles.length && `look${one ? 's' : ''} for code at a precompile's address (${at(precompiles)}), where a simulation puts a stand-in for a signature that doesn't exist yet`,
+      made.length && `reach${one ? 'es' : ''} for an address that only this simulation uses (${[...new Set(made.map(l => l.address))].join(', ')}), where the chain has nothing`].filter(Boolean).join(', and ');
+    return { severity: 'danger', message: `${who} ${does}. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. What is shown is a run in which it ${precompiles.length ? 'saw what the chain has there (no code)' : 'found what the chain has there (nothing)'}, as it will.` };
+  }
+  const reads = told.filter(l => l.how !== 'CALL'), calls = told.filter(l => l.how === 'CALL');
   const did = [reads.length && `read${one ? 's' : ''} the code at an address this simulation runs other code at (${at(reads)})`, calls.length && `call${one ? 's' : ''} a function that only a simulation's code answers so${reads.length ? '' : ', at an address this simulation runs other code at'} (${at(calls)})`].filter(Boolean).join(', and ');
   const shown = [reads.length && 'read what the chain has there', calls.length && "was answered by the chain's code there"].filter(Boolean).join(' and ');
   return { severity: 'caution', message: `${who} ${did}: code that does so can tell a simulation from the real thing. What is shown is a run in which it ${shown}.` };
