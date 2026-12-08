@@ -219,6 +219,9 @@ const ARBOS_READS: Record<string, number> = {
   // Measured on Arbitrum One's node, 2026-11-16 (each had been taken to read one): getL1PricingSurplus three;
   // getPreferredAggregator, ArbRetryableTx's getLifetime and getCurrentRedeemer, ArbStatistics' getStats none.
   '0x520acdd7': 3, '0x52f10740': 0, '0x81e6e083': 0, '0xde4ba2b3': 0, '0xc59d4847': 0,
+  // ArbSys's wasMyCallersAddressAliased and myCallersAddressWithoutAliasing, none, as isTopLevelCall (803 each,
+  // measured 2026-12-08; they had been taken to read one, 800 over).
+  '0x175a260b': 0, '0xd74523b3': 0,
 };
 /**
  * ArbOS methods that return a list and read a slot for its length and one for each entry: getAllChainOwners and
@@ -282,7 +285,27 @@ const ARBOS_METHODS: Record<string, { writes: string[]; payable?: string[]; pure
   [low(0xa4b05)]: { writes: ['0xb6693771', '0x9998269e', '0x6bf6a42d'] }, // ArbosActs: batchPostingReport, batchPostingReportV2, startBlock
 };
 /** How ArbOS's precompiles are called: the last message to each, as it is about to run (see ARBOS_METHODS). */
-interface ArbOsCall { caller: string; value: bigint; isStatic: boolean; /** A delegate call or callcode: run as the calling account. */ foreign: boolean }
+interface ArbOsCall { caller: string; value: bigint; isStatic: boolean; /** A delegate call or callcode: run as the calling account. */ foreign: boolean;
+  /** How many calls are running above it: 0 for the transaction's own call. */ depth: number;
+  /** Who called the contract that makes this call (that contract's msg.sender); none where the transaction itself makes it. */ askersCaller?: string }
+/**
+ * ArbSys's reads of where a call is in its transaction, answered here from the calls that are running (the chain,
+ * asked, answers for a call of its own: top level, called by no one). As Arbitrum One's node answers them, measured
+ * 2026-12-08 (test/fixtures/arbsys-context.json: 75 calls, one to five deep, by CALL, STATICCALL, DELEGATECALL,
+ * CALLCODE and from constructors), each for 803 gas:
+ *   - isTopLevelCall(): whether ArbSys is asked by the transaction itself or by the contract (or the constructor)
+ *     the transaction runs, however that contract's code came to run; false from anything that contract calls.
+ *   - myCallersAddressWithoutAliasing(): who called the contract that asks, as that contract sees it (its
+ *     msg.sender: in a delegate call the caller of the account it runs as, by callcode that account itself); the
+ *     zero address where the transaction itself asks.
+ *   - wasMyCallersAddressAliased(): false. It is true only at the top of a transaction of a type whose sender is an
+ *     L1 contract's alias (a retryable's redeem, an L1-to-L2 message), which isn't a request a wallet signs and
+ *     isn't replayed (src/replay.ts).
+ */
+const IS_TOP_LEVEL_CALL = '0x08bd624c', WAS_MY_CALLERS_ADDRESS_ALIASED = '0x175a260b', MY_CALLERS_ADDRESS_WITHOUT_ALIASING = '0xd74523b3';
+const arbSysContext = (selector: string, m: ArbOsCall): bigint | undefined =>
+  selector === IS_TOP_LEVEL_CALL ? (m.depth <= 1 ? 1n : 0n) : selector === WAS_MY_CALLERS_ADDRESS_ALIASED ? 0n
+    : selector === MY_CALLERS_ADDRESS_WITHOUT_ALIASING ? BigInt(m.askersCaller ?? 0) : undefined;
 /** Whether ArbOS turns the call away before its method runs (ARBOS_METHODS). */
 const turnedAway = (address: string, selector: string, m: ArbOsCall) => {
   const methods = ARBOS_METHODS[address];
@@ -2814,6 +2837,14 @@ export class ForkSimulator implements Simulator {
         if (price > input.gasLimit) return burnt(input.gasLimit);
         return { executionGasUsed: price, returnValue: hexToBytes(`0x${block.arbBlockNumber.toString(16).padStart(64, '0')}`) };
       }
+      // ArbSys's reads of where the call is in its transaction: the run's own (arbSysContext). (Only the selector
+      // alone, as measured; anything longer is the chain's to answer, as before.)
+      const context = made && address === ARBSYS && input.data.length === 4 ? arbSysContext(selector, made) : undefined;
+      if (context !== undefined) {
+        const price = profile.precompileGas?.(4, 32, selector, address) ?? 2000n;
+        if (price > input.gasLimit) return burnt(input.gasLimit);
+        return { executionGasUsed: price, returnValue: hexToBytes(`0x${context.toString(16).padStart(64, '0')}`) };
+      }
       // ArbInfo's getBalance and getCode: the simulation's own (ARB_INFO).
       if (profile.arbitrum && address === ARB_INFO && (selector === ARB_GET_BALANCE || selector === ARB_GET_CODE) && input.data.length >= 36) {
         const who = createAddressFromString(bytesToHex(input.data.subarray(16, 36)));
@@ -2977,10 +3008,14 @@ export class ForkSimulator implements Simulator {
     const journal = evm.journal as unknown as { touched: Set<string> };
     if (resume) journal.touched = new Set(resume.touched);
     if (ownAa.length) evm.events!.on('beforeMessage', baseAaHook(origins, evm));
-    if (profile.arbitrum) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; value: bigint; isStatic: boolean; delegatecall: boolean }, next?: () => void) => {
+    // (The sender of each call that is running, by its depth: a call to ArbOS is told who called its caller.)
+    const senders: string[] = [];
+    if (profile.arbitrum) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; value: bigint; isStatic: boolean; delegatecall: boolean; depth: number }, next?: () => void) => {
       // (A delegate call or callcode runs the precompile's code as the calling account: `to` isn't the precompile.)
       const code = (m._codeAddress ?? m.to)?.toString();
-      if (code && ARBOS.includes(code)) toArbOs.set(code, { caller: m.caller.toString(), value: m.value, isStatic: m.isStatic, foreign: m.delegatecall || m.to?.toString() !== code });
+      senders.length = m.depth;
+      if (code && ARBOS.includes(code)) toArbOs.set(code, { caller: m.caller.toString(), value: m.value, isStatic: m.isStatic, foreign: m.delegatecall || m.to?.toString() !== code, depth: m.depth, ...(m.depth > 0 && { askersCaller: senders[m.depth - 1] }) });
+      senders.push(m.caller.toString());
       next?.();
     });
     // What a cleared slot gives back reaches the caller that paid for it, as on the chain (see repayCallers).

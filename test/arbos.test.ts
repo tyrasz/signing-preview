@@ -290,3 +290,43 @@ test("Calldata short of a ticket id to ArbRetryableTx's writes burns all, as on 
   const two = await run(meterOf(0x69, 'f1').replace('5af1', '6002f1') as Hex, `0xbb3480f9${word(5n)}`);
   assert.deepEqual([two.ok, two.size], [0n, 0n]);
 });
+
+test("ArbSys's reads of where a call is in its transaction are the run's own: the node's 75 answers, to the unit of gas, and the chain isn't asked", async () => {
+  // Arbitrum One's node, 2026-12-08: each read asked by the sender, from constructors, and from contracts one to five
+  // calls deep, reached by CALL, STATICCALL, DELEGATECALL and CALLCODE (the fixture's `about`).
+  const context = JSON.parse(readFileSync(new URL('./fixtures/arbsys-context.json', import.meta.url), 'utf8')) as {
+    sender: string; state: Record<string, { code: Hex }>; calls: { label: string; method: string; path: string[]; contracts: string[]; to?: string; data: Hex; status: string; returnData: Hex }[];
+  };
+  const chain = await testChain();
+  await chain.putCode(ARBSYS, '0xfe');
+  // (This chain has no ArbOS: asked, it would answer each with a revert.)
+  const asked: string[] = [];
+  const fork = new ForkSimulator({ 999: 'http://arbitrum.invalid' }, { fetchImpl: arbOsNode(chain.fetchImpl, () => undefined, () => undefined, asked), profiles: { 999: { ...CHAIN_PROFILES[42161] } } });
+  const overrides = { ...context.state, [context.sender]: { balance: '0x56bc75e2d63100000' } };
+  const results = (await fork.simulateBatch(context.calls.map(c => ({ chainId: 999, from: context.sender, to: c.to ?? null, data: c.data, value: 0n, gas: 8_000_000n, stateOverrides: overrides }))))!;
+  const three = (r: Hex) => ({ ok: BigInt(`0x${r.slice(2, 66)}`), gas: BigInt(`0x${r.slice(66, 130)}`), word: `0x${r.slice(130, 194)}` });
+  const seen = { top: 0, nested: 0, callers: new Set<string>(), turnedAway: 0 };
+  context.calls.forEach((c, i) => {
+    const r = results[i];
+    assert.equal(c.status, '0x1', c.label);
+    assert.equal(r.status, 'success', c.label);
+    // Asked by the sender itself, ArbSys's word is the call's answer.
+    if (!c.path.length) { assert.equal(r.returnData, c.returnData, c.label); return; }
+    const local = three(r.returnData as Hex), node = three(c.returnData);
+    // In a delegate call or by callcode ArbSys turns a read away, burning all the call was given (of what was left there).
+    if (!node.ok) { assert.deepEqual([local.ok, BigInt(local.word.padEnd(66, '0'))], [0n, 0n], c.label); assert.ok(local.gas > 7_000_000n, c.label); seen.turnedAway++; return; }
+    assert.deepEqual(local, node, c.label);
+    if (c.method === 'isTopLevelCall()') seen[BigInt(node.word) ? 'top' : 'nested']++;
+    if (c.method === 'wasMyCallersAddressAliased()') assert.equal(BigInt(node.word), 0n, c.label);
+    if (c.method === 'myCallersAddressWithoutAliasing()') seen.callers.add(`0x${node.word.slice(26)}`);
+  });
+  // What the answers were: top level from the contract the transaction runs (and its constructor) only; the caller
+  // named is the sender, a contract on the way, or the account a delegate call runs as.
+  assert.deepEqual([seen.top, seen.nested, seen.turnedAway], [3, 19, 6]);
+  assert.ok(seen.callers.has(context.sender) && seen.callers.size === 18, `${seen.callers.size}`);
+  // (All the chain is asked of ArbSys is what a preview reads of any call's target, as a token: never these.)
+  assert.deepEqual(asked.filter(k => /_0x(08bd624c|175a260b|d74523b3)/.test(k)), []);
+  assert.ok(asked.every(k => /_0x(70a08231|01ffc9a7)/.test(k)), asked.join(' '));
+  // Each read's price: ArbOS's 800 and a word returned.
+  for (const selector of ['0x08bd624c', '0x175a260b', '0xd74523b3']) assert.equal(CHAIN_PROFILES[42161].precompileGas!(4, 32, selector, ARBSYS), 803n);
+});

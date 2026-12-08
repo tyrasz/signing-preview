@@ -1092,11 +1092,21 @@ function arbosPrograms(): Program[] {
   // 1,600 for ArbFilteredTransactionsManager); a pure method runs in a delegate call.
   const called = (label: string, address: number, method: string, args: string, op: 'CALL' | 'STATICCALL' | 'DELEGATECALL' | 'CALLCODE', value?: bigint): Program =>
     ({ precompile: true, label, code: caller(address, op), data: `${toFunctionSelector(`function ${method}`)}${args}` as Hex, ...(value && { value }) });
-  // A contract that STATICCALLs the one placed at INNER with its calldata and returns what it returned.
+  // A contract that calls the one placed at INNER with its calldata (STATICCALL, CALL or DELEGATECALL) and returns
+  // what it returned.
   const INNER = '00000000000000000000000000000000c0de7a11';
-  const throughStatic = asm(`CALLDATASIZE 00 00 CALLDATACOPY 00 00 CALLDATASIZE 00 ${INNER} GAS STATICCALL POP RETURNDATASIZE 00 00 RETURNDATACOPY RETURNDATASIZE 00 RETURN`);
+  const through = (op: 'STATICCALL' | 'CALL' | 'DELEGATECALL') => asm(`CALLDATASIZE 00 00 CALLDATACOPY 00 00 CALLDATASIZE 00 ${op === 'CALL' ? '00 ' : ''}${INNER} GAS ${op} POP RETURNDATASIZE 00 00 RETURNDATACOPY RETURNDATASIZE 00 RETURN`);
+  const throughStatic = through('STATICCALL');
+  // ArbSys's reads of where a call is in its transaction, which the local EVM answers from the calls it is running
+  // (the chain, asked, answers for a call of its own): asked by the program's contract, and by a contract it calls,
+  // calls in a static call, or runs as itself in a delegate call. (Its caller's caller is then the program's
+  // contract, or, in the delegate call, the program's sender.)
+  const CONTEXT = ['isTopLevelCall()', 'wasMyCallersAddressAliased()', 'myCallersAddressWithoutAliasing()'];
+  const nested = CONTEXT.flatMap(m => (['CALL', 'STATICCALL', 'DELEGATECALL'] as const).map((op): Program =>
+    ({ precompile: true, label: `ArbSys.${m} asked by a contract the program reaches by ${op}`, code: through(op), data: toFunctionSelector(`function ${m}`), state: { [`0x${INNER}`]: { code: caller(0x64) } } })));
   return [
-    ...of('ArbSys', 0x64, ['arbBlockNumber()', 'arbChainID()', 'arbOSVersion()', 'isTopLevelCall()', 'getStorageGasAvailable()']),
+    ...of('ArbSys', 0x64, ['arbBlockNumber()', 'arbChainID()', 'arbOSVersion()', 'isTopLevelCall()', 'getStorageGasAvailable()', 'wasMyCallersAddressAliased()', 'myCallersAddressWithoutAliasing()']),
+    ...nested,
     // (Not getCurrentTxL1GasFees(): what it returns is the call's own, which differs between the two runs.)
     ...of('ArbGasInfo', 0x6c, ['getPricesInWei()', 'getL1BaseFeeEstimate()', 'getMinimumGasPrice()', 'getPricesInArbGas()', 'getGasAccountingParams()', 'getL1GasPriceEstimate()']),
     sending('withdrawEth, 1 wei', withdraw, 1n), sending('withdrawEth, nothing sent', withdraw, 0n), sending('sendTxToL1, no data', send(0), 0n),
