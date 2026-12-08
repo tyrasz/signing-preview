@@ -25,6 +25,7 @@ import { appendFileSync, writeFileSync } from 'node:fs';
 import { replayTransaction, ReplayError } from '../src/replay.ts';
 import { liveDependencies } from '../src/server.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
+import { firstHead } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '3')), PER_BLOCK = Number(arg('per-block', '8')), MAX = Number(arg('max', '200'));
@@ -102,7 +103,7 @@ async function block(n: number): Promise<void> {
   for (let i = 0; i < hashes.length; i += CONCURRENCY) await Promise.all(hashes.slice(i, i + CONCURRENCY).map(h => replay(h, n)));
 }
 
-const head = Number(await call<string>('eth_blockNumber', []));
+const head = await firstHead(() => call<string>('eth_blockNumber', []));
 if (ONE) await replay(ONE, 0);
 else if (FOLLOW) {
   const until = Date.now() + FOLLOW * 1000;

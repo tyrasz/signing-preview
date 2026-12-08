@@ -27,7 +27,7 @@ import { replayContext, ReplayError, requestOf } from '../src/replay.ts';
 import { batchCalls } from '../src/evm/smart-account.ts';
 import { chainName, EVM_RPCS, rpcUrlFor } from '../src/chains.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
-import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differingTokens, differsIn, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
+import { balanceAtTime, compareTokens, controlAgrees, couldNotLook, differingTokens, differsIn, firstHead, heldToBalance, replayLines, tally, type Compared } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), BLOCKS = Number(arg('blocks', '100')), FOLLOW = Number(arg('follow', '0')), MAX = Number(arg('max', '40'));
@@ -241,7 +241,7 @@ async function blockAt(n: number): Promise<void> {
 }
 if (ONE) await replay(ONE);
 else {
-  let head = Number(await call<string>('eth_blockNumber', []));
+  let head = await firstHead(() => call<string>('eth_blockNumber', []));
   if (FOLLOW) {
     const until = Date.now() + FOLLOW * 1000;
     let next = head;

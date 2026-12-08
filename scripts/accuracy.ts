@@ -38,6 +38,7 @@ import { encodeFunctionData, parseAbi } from 'viem';
 import { chainName, OP_STACK, rpcUrlFor } from '../src/chains.ts';
 import { l1FeeInput } from '../src/evm/tx-checks.ts';
 import { blockReceipts, retryingTransport } from './replay-reads.ts';
+import { firstHead } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1'));
@@ -66,7 +67,7 @@ type R = { transactionHash: string; status: string; gasUsed: string; gasUsedForL
 /** What the sender paid beyond gas × price: an OP Stack chain's L1 data fee and operator fee (Isthmus). */
 const extraFee = (r: R) => BigInt(r.l1Fee ?? 0) + (r.operatorFeeScalar || r.operatorFeeConstant ? BigInt(r.gasUsed) * BigInt(r.operatorFeeScalar ?? 0) / 1_000_000n + BigInt(r.operatorFeeConstant ?? 0) : 0n);
 
-const head = Number(await rpc.call(CHAIN, 'eth_blockNumber', []));
+const head = await firstHead(() => rpc.call(CHAIN, 'eth_blockNumber', []));
 const blocks: B[] = [];
 const txsBySender = new Map<string, number>();
 const count = (b: B) => { for (const t of b.transactions) txsBySender.set(t.from.toLowerCase(), (txsBySender.get(t.from.toLowerCase()) ?? 0) + 1); };

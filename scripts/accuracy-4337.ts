@@ -61,7 +61,7 @@ import { SAFE_4337_MODULES } from '../src/typed-data/safe.ts';
 import { deployedFallbackHandler, safeSetupOf } from '../src/safe-sim.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
 import { chainName, EVM_RPCS, OP_STACK, rpcUrlFor } from '../src/chains.ts';
-import { compareTokens, feesIn, firstDifference, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
+import { compareTokens, feesIn, firstDifference, firstHead, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), VERSION = arg('entrypoint', '0.7'), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '100')), MAX = Number(arg('max', '30'));
@@ -1353,7 +1353,7 @@ async function replay(item: string): Promise<void> {
   process.stdout.write('.');
 }
 
-const head = Number(await call<string>('eth_blockNumber', []));
+const head = await firstHead(() => call<string>('eth_blockNumber', []));
 const pending = async (from: number, to: number) => [...new Set((await call<{ transactionHash: string; data: Hex }[]>('eth_getLogs', [{ address: EP, topics: [UOE], fromBlock: hex(BigInt(from)), toBlock: hex(BigInt(to)) }]))
   .filter(l => (!SESSIONS || smartSessionOf(BigInt(l.data.slice(0, 66)))) && (!MEE_OWNERS || meeOwnerKey(BigInt(l.data.slice(0, 66))))).map(l => l.transactionHash))];
 // Replays, CONCURRENCY at a time. On Ethereum, oldest first: a backfill's oldest blocks are the first whose state

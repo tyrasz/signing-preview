@@ -349,6 +349,28 @@ export async function controlAgrees(tokens: readonly (Compared & { balance?: str
 }
 
 /**
+ * The chain's head, for a run's first read: asked again every fifteen seconds, for two minutes, where the node refuses
+ * or fails it. A run read it once, behind its client's own retries (about 25 seconds of them): HTTP 429 from Polygon's
+ * public node, straight after the same job's transaction replays, ended the batch replays of 2026-12-08 there with a
+ * stack trace before a block was read. Throws what the node last said once the time is up.
+ */
+export async function firstHead(read: () => Promise<unknown>, options: { forMs?: number; everyMs?: number; wait?: (ms: number) => Promise<void>; say?: (line: string) => void } = {}): Promise<number> {
+  const { forMs = 120_000, everyMs = 15_000, wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms)), say = (line: string) => console.error(line) } = options;
+  for (let waited = 0; ; waited += everyMs) {
+    try {
+      // (A quantity, as the node writes it: null, or an empty string, is 0 to Number.)
+      const answer = await read(), head = typeof answer === 'number' || (typeof answer === 'string' && /^(0x[0-9a-f]+|\d+)$/i.test(answer)) ? Number(answer) : NaN;
+      if (!Number.isSafeInteger(head) || head < 0) throw new Error(`the node gave no block number (${JSON.stringify(answer) ?? String(answer)})`);
+      return head;
+    } catch (e) {
+      if (waited + everyMs > forMs) throw e;
+      say(`the node didn't give its block number (${((e as Error)?.message ?? String(e)).slice(0, 120)}): asked again in ${everyMs / 1000} seconds`);
+      await wait(everyMs);
+    }
+  }
+}
+
+/**
  * Why a run could not look, which is not a pass: the node answered for fewer of the blocks asked of it than it
  * failed (ten or more of them), or what failed (a read or a preview that erred, a block's receipts, state the node
  * no longer serves, a replay the node couldn't serve, a preview that wasn't simulated) is three or more of the

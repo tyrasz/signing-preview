@@ -2,7 +2,7 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, feesIn, firstDifference, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, feesIn, firstDifference, firstHead, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
@@ -217,6 +217,23 @@ test("A token whose logs carry its interest is held to the account's balance acr
   const others = [{ ...token(-30_097_692_743n, -debt), account: SAFE }, token(-4_990n * M, -5_000n * M)];
   await heldToBalance(others, ACCOUNT, [{ logs: [transfer(USDT, OTHER, SAFE, 1n)] }], async (_t, when) => (when === 'before' ? held : held - 5_000n * M));
   assert.deepEqual(others.map(t => [t.balance, t.unjudged]), [[undefined, 'another transaction of the block moved the token for the account'], [(-5_000n * M).toString(), undefined]]);
+});
+
+test("a run's first read of the chain's head waits out a node that refuses it, for two minutes", async () => {
+  // Polygon's public node, 2026-12-08: HTTP 429 to the batch replays' first request, after the client's own retries.
+  const node = (refusals: number) => { let asked = 0; const waits: number[] = [], said: string[] = []; return { waits, said, asked: () => asked, read: async () => { if (asked++ < refusals) throw new Error('eth_blockNumber: HTTP 429'); return '0x4f2a1c3'; }, options: { wait: async (ms: number) => { waits.push(ms); }, say: (line: string) => { said.push(line); } } }; };
+  const once = node(0);
+  assert.deepEqual([await firstHead(once.read, once.options), once.waits, once.said], [0x4f2a1c3, [], []]);
+  const thrice = node(3);
+  assert.deepEqual([await firstHead(thrice.read, thrice.options), thrice.waits], [0x4f2a1c3, [15_000, 15_000, 15_000]]);
+  assert.match(thrice.said[0], /^the node didn't give its block number \(eth_blockNumber: HTTP 429\): asked again in 15 seconds$/);
+  // Two minutes of it, nine requests in all, and the run ends on what the node said.
+  const down = node(Infinity);
+  await assert.rejects(firstHead(down.read, down.options), /eth_blockNumber: HTTP 429/);
+  assert.deepEqual([down.asked(), down.waits.length, down.waits.reduce((a, b) => a + b, 0)], [9, 8, 120_000]);
+  // An answer that is no block number is no head either (null and '' are 0 to Number: the chain's first block).
+  for (const answer of [null, '', '0x', 'latest', {}, -1, 1.5]) await assert.rejects(firstHead(async () => answer, { ...once.options, forMs: 0 }), /^Error: the node gave no block number \(/);
+  assert.deepEqual([await firstHead(async () => 83_010_755, once.options), await firstHead(async () => '0x0', once.options)], [83_010_755, 0]);
 });
 
 test('a run that could not look is not a pass: blocks unread, or more failed reads than transactions compared', () => {
