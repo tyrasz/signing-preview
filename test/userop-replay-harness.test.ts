@@ -2,8 +2,9 @@
 // (scripts/userop-tokens.ts), and what a replay has warm (src/simulation.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, feesIn, firstDifference, firstHead, heldToBalance, keptEarlier, lateAsMined, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
+import { allMovedBy, balanceAtTime, compareTokens, controlAgrees, couldNotLook, DEPOSIT, differingTokens, differsIn, feesIn, firstDifference, firstHead, heldToBalance, keptEarlier, lateAsMined, replayedBlock, replayLines, stateGone, movedAlike, standInsEffect, tally, TRANSFER, transfersOf, WITHDRAWAL, type Compared, type Log } from '../scripts/userop-tokens.ts';
 import { RpcSimulator } from '../src/simulation.ts';
+import { headerOf, nodeOverrides } from '../src/block.ts';
 
 const word = (a: string) => `0x${a.slice(2).padStart(64, '0')}`;
 const amount = (v: bigint) => `0x${v.toString(16).padStart(64, '0')}`;
@@ -459,4 +460,21 @@ test("A paymaster's fee is its charge where the token logs the allowance left, b
   // Two charges of a token add up (a prefund, then the rest), a transfer of nothing is no fee, and what another
   // account sends isn't the operation's.
   assert.deepEqual(fee([transfer(POL_USDT, SENDER, PAYMASTER, 20_000n), transfer(POL_USDT, SENDER, ROUTER, 5n), transfer(POL_USDT, SENDER, ROUTER, 0n), transfer(POL_USDT, OTHER, PAYMASTER, 7n), ...mined.slice(5)]), [[[POL_USDT, 46_072n]], [POL_USDT]]);
+});
+
+test("A BNB Chain block in its parent's second runs a second later, on the node and in the local EVM alike", () => {
+  // BNB Chain's node refuses a simulated block that isn't later than its parent, and its blocks come several a
+  // second. The node's run had the later time, the local EVM's block the block's own: the state after the block's
+  // earlier transactions, which the local EVM asks of the node in a block of its header, was then refused ("block
+  // timestamps must be in order"), and its run wasn't had (2026-12-08: 198 of the 403 runs asked of it).
+  const MINER = '0x00000000000000000000000000000000000000c1', block = { number: '0x83cd2d5', timestamp: '0x6b05a693', miner: MINER, gasLimit: '0x5f5e100', baseFeePerGas: '0x0', difficulty: '0x2', mixHash: `0x${'00'.repeat(30)}02ee` };
+  const own = headerOf(56, block), same = replayedBlock(56, block, 0x6b05a693n), later = replayedBlock(56, block, 0x6b05a692n);
+  // In its parent's second: one second on, in the header the local EVM runs and in what the node is given for it
+  // (by the harness, `time`; by the local EVM, nodeOverrides of that header), with no milliseconds, as the node has none.
+  assert.deepEqual([same.late, same.time, same.header.timestamp, nodeOverrides(same.header).time, same.header.milliseconds, same.header.ownMilliseconds], [true, '0x6b05a694', 0x6b05a694n, '0x6b05a694', 0n, 750n]);
+  assert.deepEqual({ ...same.header, timestamp: own.timestamp, milliseconds: own.milliseconds, ownMilliseconds: undefined }, { ...own, ownMilliseconds: undefined }, 'nothing else of the header moves');
+  // A second after its parent, or more: as it was.
+  assert.deepEqual([later.late, later.time, later.header], [false, '0x6b05a693', own]);
+  // A chain whose node takes its parent's second (Base, Arbitrum One) isn't asked its parent's time, and runs as it was.
+  for (const chain of [8453, 42161, 1]) assert.deepEqual([replayedBlock(chain, block).late, replayedBlock(chain, block).time, replayedBlock(chain, block).header], [false, '0x6b05a693', headerOf(chain, block)]);
 });

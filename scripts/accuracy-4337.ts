@@ -51,7 +51,7 @@ import { liveDependencies } from '../src/server.ts';
 import type { Dependencies } from '../src/types.ts';
 import { NATIVE_LOG_ADDRESS, RpcSimulator } from '../src/simulation.ts';
 import { JsonRpcClient } from '../src/rpc.ts';
-import { headerOf, stateBefore, type BlockAt, type RpcHeader } from '../src/block.ts';
+import { stateBefore, type BlockAt, type RpcHeader } from '../src/block.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
 import { readOperation, userOpHash } from '../src/userop-hash.ts';
 import { AMBIRE_IMPLEMENTATION, BULLBIT_IMPLEMENTATION, implementationOf, OKX_FACTORY, OKX_IMPLEMENTATION, ORDINARY_GAS_CAP, SHRINCS_IMPLEMENTATIONS, ecdsaOffsets, K1MEE_VALIDATOR, K1MEE_VALIDATOR_110, k1meeOwnTyped, KERNEL_DEPLOY_SELECTORS, KERNEL_FACTORY_CREATE, kernelEnableSignature, okxDigest, OWNABLE_VALIDATOR, readKernelEnable, smartSessionOf, STUB_SIGNATURE, zeroDevFlag, type KernelEnable } from '../src/erc4337-sim.ts';
@@ -61,7 +61,7 @@ import { SAFE_4337_MODULES } from '../src/typed-data/safe.ts';
 import { deployedFallbackHandler, safeSetupOf } from '../src/safe-sim.ts';
 import type { Preview, SimulationRequest } from '../src/types.ts';
 import { chainName, EVM_RPCS, OP_STACK, rpcUrlFor } from '../src/chains.ts';
-import { compareTokens, feesIn, firstDifference, firstHead, keptEarlier, lateAsMined, movedAlike, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
+import { compareTokens, feesIn, firstDifference, firstHead, keptEarlier, lateAsMined, movedAlike, replayedBlock, standInsEffect, TRANSFER, type Compared, type Log } from './userop-tokens.ts';
 
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const CHAIN = Number(arg('chain', '1')), VERSION = arg('entrypoint', '0.7'), FOLLOW = Number(arg('follow', '0')), BLOCKS = Number(arg('blocks', '100')), MAX = Number(arg('max', '30'));
@@ -518,11 +518,10 @@ async function replay(item: string, alsoBy: readonly Log[] = []): Promise<void> 
   // more). The block's DIFFICULTY as each node takes it: BNB Chain's and Polygon's from a difficulty override (BNB
   // Chain's 2 when its validator was in turn; its node isn't given prevRandao, which it would take as the block's
   // milliseconds: see scripts/accuracy.ts).
-  let time: string = block.timestamp, timeBumped = false;
-  if (CHAIN === 56) {
-    const parentTime = BigInt((await call<{ timestamp: Hex }>('eth_getBlockByNumber', [parent, false])).timestamp);
-    if (BigInt(block.timestamp) <= parentTime) { time = hex(parentTime + 1n); timeBumped = true; }
-  }
+  // (The local EVM's block too, below: it asks the node for the state after the block's earlier transactions, in a
+  // block of this header. With the block's own time the node refused that as well, "block timestamps must be in
+  // order", and the local EVM's run wasn't had: on 2026-12-08, 198 of the 403 runs asked of it. replayedBlock.)
+  const { header, time, late: timeBumped } = replayedBlock(CHAIN, block as unknown as RpcHeader, CHAIN === 56 ? BigInt((await call<{ timestamp: Hex }>('eth_getBlockByNumber', [parent, false])).timestamp) : undefined);
   const difficulty = block.difficulty ?? '0x0';
   const randomness: Record<string, string> = CHAIN === 56 ? { difficulty } : CHAIN === 137 ? { prevRandao: block.mixHash, difficulty } : { prevRandao: block.mixHash };
   const node = new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: block.number, time, feeRecipient: block.miner, ...randomness, baseFeePerGas: block.baseFeePerGas }, before: prefix, warm, ...(state && { state }) }) });
@@ -535,7 +534,7 @@ async function replay(item: string, alsoBy: readonly Log[] = []): Promise<void> 
   // operation's calls fail, the preview runs it again in the local EVM with that reservoir (src/erc4337-sim.ts,
   // withStateReservoir). Here on the replayed block: its state before the bundle (read from its access list), what
   // the bundle runs first, and what the bundle had warm.
-  const replayAt = (): BlockAt => ({ block: parent, header: headerOf(CHAIN, block as unknown as RpcHeader), required: true, ...(state && { state }), before: prefix });
+  const replayAt = (): BlockAt => ({ block: parent, header, required: true, ...(state && { state }), before: prefix });
   const warmed = (q: SimulationRequest): SimulationRequest => warm.length ? { ...q, accessList: [...(q.accessList ?? []), ...warm.map(w => (typeof w === 'string' ? { address: w, storageKeys: [] } : w))] } : q;
   // Who the preview ran the operation's bundle as (the sender of its last call to the EntryPoint): a bundler the
   // paymaster's operations came through lately, or the simulation's own. Not always the one that mined it: ranAs.

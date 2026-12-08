@@ -1,6 +1,20 @@
 // The token side of scripts/accuracy-4337.ts: what an operation's part of its receipt moved, account by account,
 // set against what its preview shows moving.
 import { NATIVE_LOG_ADDRESS, parseLogs } from '../src/simulation.ts';
+import { afterParent, headerOf, type BlockAt, type RpcHeader } from '../src/block.ts';
+
+/**
+ * The block a replay runs, for the chain's node and for the local EVM alike: its header, the time the node is given,
+ * and whether that is later than the block's own (`late`). BNB Chain's node refuses a simulated block in its parent's
+ * second (its blocks come several a second), and such a block runs one second later. Both runs take it from here:
+ * the local EVM asks the node for the state after the block's earlier transactions in a block of this header, and
+ * with the block's own time that was refused too ("block timestamps must be in order"), so its run wasn't had.
+ * `parentTime` is given where the chain's node is known to refuse the same second.
+ */
+export function replayedBlock(chainId: number, block: RpcHeader, parentTime?: bigint): { header: BlockAt['header']; time: string; late: boolean } {
+  const own = headerOf(chainId, block), { header, shifted } = parentTime === undefined ? { header: own, shifted: false } : afterParent(chainId, own, parentTime);
+  return { header, time: `0x${header.timestamp.toString(16)}`, late: shifted };
+}
 
 export const TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 /** WETH-style wrappers' Deposit(dst, wad) and Withdrawal(src, wad): their balance changes without a Transfer. */
