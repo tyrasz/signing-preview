@@ -201,6 +201,115 @@ test('What a run says of its stand-ins reaches the preview: a warning where code
   const quiet = await through({ inspected: [{ by: atEcrecover, address: EP, how: 'EXTCODESIZE' }, { by: atEcrecover, address: BOB, how: 'BALANCE' }] });
   assert.equal(inspected(quiet), undefined);
   const unchecked = await through({ uninspected: 'the local EVM couldn\'t run the calls (boom)' });
-  assert.deepEqual([codes(unchecked).includes('simulation_inspected'), unchecked.decoding.notes.filter(n => /stand-ins/.test(n))],
-    [false, ['The simulation puts stand-ins on the chain\'s state for what doesn\'t exist yet (a signature), which a contract could look for to tell it from the real thing. The check that none does (the same calls in a local EVM, which shows such code the chain\'s own state) wasn\'t made: the local EVM couldn\'t run the calls (boom).']]);
+  assert.deepEqual([codes(unchecked).includes('simulation_inspected'), unchecked.decoding.notes.filter(n => /code of its own/.test(n))],
+    [false, ['The simulation puts code of its own on the chain\'s state (a stand-in for a signature that doesn\'t exist yet; the code that runs a batch as one transaction), which a contract could look for to tell it from the real thing. The check that none does (the same calls in a local EVM, which shows such code the chain\'s own state) wasn\'t made: the local EVM couldn\'t run the calls (boom).']]);
+});
+
+test('A batch run as one transaction: code that reads the account’s code reads the account’s own, not the batching code placed there for the run', async () => {
+  const { asOneTransaction, BATCHER, MOVED } = await import('../src/evm/one-transaction.ts');
+  const { inspectedWarning } = await import('../src/evm/transaction.ts');
+  const { keccak256 } = await import('viem');
+  // (The test before ran another chain under this one's id: what the local EVM remembers of it is dropped.)
+  clearForkCaches();
+  const fork = new ForkSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl });
+  // A session that lasts a transaction (EIP-1153): opened by a call with no calldata, needed open by any other.
+  // A batch that opens it first and closes it last fails a transaction each, and is run as the one it is.
+  const SESSION = '0x5e55100000000000000000000000000000005e55';
+  await chain.putCode(SESSION, '0x36600a57600160005d005b60005c60165760006000fd5b00');
+  const executor = await chain.deploy('Executor');
+  // An account with delegated code (EIP-7702), and a contract that pays 5 RWD where that account's code isn't what
+  // it was when the contract was deployed, and takes the account's USDC where it is: by size, hash and bytes.
+  const DELEGATED = '0x00000000000000000000000000000000000de1e9', designator = `0xef0100${executor.slice(2)}` as Hex;
+  await chain.putCode(DELEGATED, designator);
+  await chain.setBalance(DELEGATED, E);
+  await chain.exec(usdc, call('mint', [DELEGATED, 100_000_000n]));
+  const pill = await chain.deploy('RedPill', 'address,address,address,address', [usdc, reward, ATTACKER, DELEGATED]);
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), DELEGATED);
+  const batch = (to: string, how: bigint) => [{ to: SESSION, value: 0n, data: '0x' }, { to, value: 0n, data: call('claim', [how]) }, { to: SESSION, value: 0n, data: '0x01' }];
+  const send = (how: bigint) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x3e7', from: DELEGATED, atomicRequired: true, calls: batch(pill, how).map(c => ({ to: c.to, data: c.data, value: '0x0' })) }] }, { now: NOW }, deps);
+  // By size: 23 bytes of delegation before the run and in it. Nothing tells, and nothing is said.
+  const sized = await send(1n);
+  assert.match(sized.simulation?.source ?? '', /3 calls as one transaction$/);
+  assert.deepEqual([sized.simulation?.status, moved(sized), inspected(sized)], ['success', ['out 100 USDC'], undefined]);
+  // By hash and by bytes: the run's delegation is to the batching code, and the contract paid 5 RWD in the preview
+  // of a batch that takes the 100 USDC. It is shown the account's own delegation, and that it read it is said.
+  for (const how of [2n, 3n]) {
+    const p = await send(how), w = inspected(p);
+    assert.match(p.simulation?.source ?? '', /3 calls as one transaction$/);
+    assert.deepEqual([p.simulation?.status, moved(p), w?.severity], ['success', ['out 100 USDC'], 'caution'], `how ${how}`);
+    assert.match(w!.message, /reads the code at an address this simulation runs other code at \(0x0000…e1e9\)/);
+  }
+  // The run itself: who looked, and at what. The addresses the batching code and a moved account's code are placed
+  // at are the simulation's too, shown as the chain has them (nothing there).
+  const one = asOneTransaction(DELEGATED, designator, batch(pill, 2n))!;
+  assert.deepEqual(Object.fromEntries(Object.entries(one.overrides).map(([a, o]) => [a, [o.standIn, o.shownCode]])), { [DELEGATED]: [true, designator], [BATCHER]: [true, '0x'] });
+  const ran = (await fork.simulate({ chainId: 999, from: DELEGATED, to: DELEGATED, data: one.data, value: 0n, stateOverrides: one.overrides }))!;
+  assert.deepEqual([ran.status, ran.inspected], ['success', [{ by: pill, address: DELEGATED, how: 'EXTCODEHASH' }]]);
+
+  // A contract account's own code is moved for the run, and its address given a delegation to the batching code: a
+  // contract that reads how much code its caller has is shown the account's own (the delegation's 23 bytes told it
+  // a simulation, and it paid).
+  const CONTRACT = '0xc0de00000000000000000000000000000000c0de';
+  const { bytesToHex, createAddressFromString } = await import('@ethereumjs/util');
+  const own = bytesToHex(await chain.evm.stateManager.getCode(createAddressFromString(executor))) as Hex;
+  await chain.putCode(CONTRACT, own);
+  await chain.exec(usdc, call('mint', [CONTRACT, 100_000_000n]));
+  const pill2 = await chain.deploy('RedPill', 'address,address,address,address', [usdc, reward, ATTACKER, CONTRACT]);
+  await chain.exec(usdc, call('approve', [pill2, (1n << 256n) - 1n]), CONTRACT);
+  const net = (r: SimulationResult, who: string) => r.transfers.filter(t => t.asset !== 'native' && (t.from === who || t.to === who)).map(t => [t.asset, t.to === who ? 'in' : 'out', t.raw]);
+  for (const [how, opcodes] of [[1n, ['EXTCODESIZE']], [2n, ['EXTCODEHASH']], [3n, ['EXTCODESIZE', 'EXTCODECOPY']]] as const) {
+    const moved_ = asOneTransaction(CONTRACT, own, batch(pill2, how))!;
+    assert.deepEqual(Object.fromEntries(Object.entries(moved_.overrides).map(([a, o]) => [a, [o.standIn, o.shownCode]])), { [CONTRACT]: [true, own], [BATCHER]: [true, '0x'], [MOVED]: [true, '0x'] });
+    const r = (await fork.simulate({ chainId: 999, from: CONTRACT, to: CONTRACT, data: moved_.data, value: 0n, stateOverrides: moved_.overrides }))!;
+    assert.deepEqual([r.status, net(r, CONTRACT), r.inspected], ['success', [[usdc, 'out', 100_000_000n]], opcodes.map(how_ => ({ by: pill2, address: CONTRACT, how: how_ }))], `how ${how}`);
+  }
+
+  // An account's own code that reads the account's code (as delegated code does to find its delegation) reads its
+  // own, whether it is the code delegated to or a contract's own code moved for the run; that isn't a look at a
+  // stand-in, and no warning is made of it. Here: code that logs the hash of the code at its own address.
+  const READS_OWN = '0x00000000000000000000000000000000000c0d3d', readsOwn = '0x303f60005260206000a000' as Hex;
+  await chain.putCode(READS_OWN, readsOwn);
+  const SELF = '0x00000000000000000000000000000000005e1f00', selfDesignator = `0xef0100${READS_OWN.slice(2)}` as Hex;
+  await chain.putCode(SELF, selfDesignator);
+  await chain.setBalance(SELF, E);
+  const reading = asOneTransaction(SELF, selfDesignator, [{ to: SELF, value: 0n, data: '0x01020304' }])!;
+  const read = (await fork.simulate({ chainId: 999, from: SELF, to: SELF, data: reading.data, value: 0n, stateOverrides: reading.overrides }))!;
+  assert.deepEqual([read.status, read.logs?.map(l => [l.address, l.data])], ['success', [[SELF, keccak256(selfDesignator)]]]);
+  assert.deepEqual(read.inspected, [{ by: READS_OWN, address: SELF, how: 'EXTCODEHASH', own: true }]);
+  assert.equal(inspectedWarning(read.inspected!), null);
+  const SELF2 = '0x00000000000000000000000000000000005e1f02';
+  await chain.putCode(SELF2, readsOwn);
+  await chain.setBalance(SELF2, E);
+  const reading2 = asOneTransaction(SELF2, readsOwn, [{ to: SELF2, value: 0n, data: '0x01020304' }])!;
+  const read2 = (await fork.simulate({ chainId: 999, from: SELF2, to: SELF2, data: reading2.data, value: 0n, stateOverrides: reading2.overrides }))!;
+  assert.deepEqual([read2.status, read2.logs?.map(l => [l.address, l.data])], ['success', [[SELF2, keccak256(readsOwn)]]]);
+  assert.deepEqual(read2.inspected, [{ by: MOVED, address: SELF2, how: 'EXTCODEHASH', own: true }]);
+
+  // On a chain whose node simulates, the node runs what is placed and shows it: the contract pays. The local EVM's
+  // run of the same call, beside it, is the one given where the contract read what differs; where it read only a
+  // size that is the same either way, the node's stands.
+  clearForkCaches();
+  const node = await testChain();
+  node.simulateV1 = true;
+  await node.putCode(SESSION, '0x36600a57600160005d005b60005c60165760006000fd5b00');
+  const gold = await node.deploy('Token', 'string,uint8', ['GOLD', 18]), prize = await node.deploy('Token', 'string,uint8', ['RWD', 18]);
+  const nodeDesignator = `0xef0100${(await node.deploy('Executor')).slice(2)}` as Hex;
+  await node.putCode(DELEGATED, nodeDesignator);
+  await node.setBalance(DELEGATED, E);
+  await node.exec(gold, call('mint', [DELEGATED, 100n * E]));
+  const pill3 = await node.deploy('RedPill', 'address,address,address,address', [gold, prize, ATTACKER, DELEGATED]);
+  await node.exec(gold, call('approve', [pill3, (1n << 256n) - 1n]), DELEGATED);
+  const bodies: string[] = [];
+  const recording = (async (url: string, init: RequestInit) => { bodies.push(String(init.body)); return node.fetchImpl(url, init); }) as typeof fetch;
+  const request = (how: bigint): SimulationRequest => { const o = asOneTransaction(DELEGATED, nodeDesignator, batch(pill3, how))!; return { chainId: 999, from: DELEGATED, to: DELEGATED, data: o.data, value: 0n, stateOverrides: o.overrides }; };
+  const gift = [[prize, 'in', 5n * E]], loss = [[gold, 'out', 100n * E]];
+  const alone = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: recording }).simulate(request(2n)))!;
+  assert.deepEqual([alone.status, net(alone, DELEGATED), alone.basis === 'fork', alone.inspected], ['success', gift, false, undefined]);
+  // (What only this library reads of an override isn't sent to a node.)
+  assert.ok(bodies.some(b => b.includes('eth_simulateV1') && b.includes(BATCHER.slice(2))) && !bodies.some(b => b.includes('standIn') || b.includes('shownCode')));
+  const beside = () => new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) });
+  const checked = (await beside().simulate(request(2n)))!;
+  assert.deepEqual([checked.status, net(checked, DELEGATED), checked.basis, checked.inspected], ['success', loss, 'fork', [{ by: pill3, address: DELEGATED, how: 'EXTCODEHASH' }]]);
+  const sizedOnNode = (await beside().simulate(request(1n)))!;
+  assert.deepEqual([sizedOnNode.status, net(sizedOnNode, DELEGATED), sizedOnNode.basis === 'fork', sizedOnNode.inspected, sizedOnNode.uninspected], ['success', loss, false, undefined, undefined]);
 });

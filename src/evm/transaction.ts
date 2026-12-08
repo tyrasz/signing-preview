@@ -768,7 +768,10 @@ export function partialWarning(partial: readonly Pick<SimulationResult, 'basis' 
   const localEvm = partial.some(r => r.partial?.localEvm === 'pending') ? 'pending' : partial.some(r => r.partial?.localEvm === 'failed') ? 'failed' : undefined;
   const why = `This chain's node can't simulate a transaction itself${localEvm === 'pending' ? ", and the local EVM that runs it in full hadn't finished when this preview was made" : localEvm === 'failed' ? ", and the local EVM that runs it in full couldn't" : ''}`;
   const seen = read !== undefined ? `balances were read before and after for the native coin and ${read} token${read === 1 ? '' : 's'} only (those the request names and this chain's well-known ones)` : "the calls were only checked to succeed: what they move wasn't measured";
-  return `The simulation couldn't see everything this request does. ${why}, so ${seen}. A token it doesn't name could leave the account without showing here (taken through an approval given earlier, say).${localEvm === 'pending' ? ' Previewed again, the full run has likely finished.' : ''}`;
+  // (The probe's run has the probe's code at the account, on the node, where nothing can keep a contract from reading
+  // it: said, since it can't be hidden. A bare eth_call's run has nothing there.)
+  const placed = read !== undefined ? " The run was made with the simulation's own code at this account, which a contract can read, and act on, where really sent it finds none." : '';
+  return `The simulation couldn't see everything this request does. ${why}, so ${seen}. A token it doesn't name could leave the account without showing here (taken through an approval given earlier, say).${placed}${localEvm === 'pending' ? ' Previewed again, the full run has likely finished.' : ''}`;
 }
 
 /**
@@ -781,7 +784,8 @@ export function partialWarning(partial: readonly Pick<SimulationResult, 'basis' 
 export function inspectedWarning(inspected: NonNullable<SimulationResult['inspected']>): { severity: 'danger' | 'caution'; message: string } | null {
   // (A contract's code size is asked before any call a compiler doesn't expect an answer from, and a balance read
   // says little: both were shown what the chain has, and neither is said.)
-  const told = inspected.filter(l => l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY');
+  // (Nor is an account's own code reading the account's code, under code the simulation placed there: `own`.)
+  const told = inspected.filter(l => !l.own && (l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY'));
   if (!told.length) return null;
   const grave = told.some(l => l.precompile), by = [...new Set(told.filter(l => !grave || l.precompile).map(l => l.by))];
   const who = `${by.length === 1 ? 'A contract this request reaches' : 'Contracts this request reaches'} (${by.slice(0, 3).map(a => shortAddress(a)).join(', ')}${by.length > 3 ? ` and ${by.length - 3} more` : ''})`;

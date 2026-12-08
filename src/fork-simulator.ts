@@ -1009,6 +1009,11 @@ class StateSource {
   /** Of those, the precompiles' addresses. */
   hiddenPrecompiles = new Set<string>();
   /**
+   * Of those, the accounts shown their own code, which the simulation knew (StateOverride.shownCode, with code): an
+   * account under code placed at it for the run. Its own code, run as the account, is shown it too.
+   */
+  hiddenOwn = new Set<string>();
+  /**
    * The balances code that reads them is shown at the addresses given one for this simulation alone (a stand-in's
    * `balance`: a simulated bundler's): the override's shownBalance, or the chain's.
    */
@@ -1404,15 +1409,17 @@ class StateSource {
   }
 
   /** Reads what the chain has at the stand-ins' addresses (`hidden`, `hiddenBalances`), before the run. */
-  async hide(standIns: { address: string; precompile?: boolean; code?: boolean; balance?: boolean; shown?: bigint }[]): Promise<void> {
+  async hide(standIns: { address: string; precompile?: boolean; code?: boolean; balance?: boolean; shown?: bigint; shownCode?: Uint8Array }[]): Promise<void> {
     const jobs: Job[] = [];
-    for (const { address: a, precompile, code, balance, shown } of standIns) {
+    for (const { address: a, precompile, code, balance, shown, shownCode } of standIns) {
       if (precompile) { this.hidden.set(a, new Uint8Array(0)); this.hiddenPrecompiles.add(a); continue; }
       if (balance && !this.hiddenBalances.has(a)) {
         this.hiddenBalances.set(a, shown ?? 0n);
         if (shown === undefined) jobs.push({ method: 'eth_getBalance', params: [a, this.block], done: r => { if (typeof r === 'string') this.hiddenBalances.set(a, BigInt(r)); } });
       }
       if (!code || this.hidden.has(a)) continue;
+      // (What the simulation knows is there isn't asked for.)
+      if (shownCode) { this.hidden.set(a, shownCode); if (shownCode.length) this.hiddenOwn.add(a); continue; }
       const cached = this.historic ? undefined : CODE_CACHE.checked(`${this.chainId}:${a}`);
       this.hidden.set(a, cached ?? new Uint8Array(0));
       if (!cached) jobs.push({ method: 'eth_getCode', params: [a, this.block], done: r => { if (typeof r === 'string') this.hidden.set(a, hexToBytes(r as Hex)); } });
@@ -2551,7 +2558,7 @@ export class ForkSimulator implements Simulator {
       const address = hexOf(a);
       if (o.movePrecompileToAddress) return [{ address, precompile: true }];
       const code = o.code !== undefined && !authorities.has(address), balance = o.balance !== undefined;
-      return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }) }] : [];
+      return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }), ...(code && o.shownCode !== undefined && { shownCode: hexToBytes(o.shownCode as Hex) }) }] : [];
     });
     if (standIns.length) await source.hide(standIns);
     // Tokens and approvals to read around each call: those the calls name (targets, calldata, decoder hints) and the
@@ -3037,8 +3044,15 @@ export class ForkSimulator implements Simulator {
         const inner = entry.opHandler, balance = how === 'BALANCE';
         entry.opHandler = async (frame, common) => {
           const address = `0x${(frame.stack.peek(1)[0] & ((1n << 160n) - 1n)).toString(16).padStart(40, '0')}`, by = (frame.env.codeAddress ?? frame.env.address).toString();
-          if (!(balance ? source.hiddenBalances : source.hidden).has(address) || source.hidden.has(by)) return inner(frame, common);
-          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }) });
+          if (!(balance ? source.hiddenBalances : source.hidden).has(address)) return inner(frame, common);
+          // An account's own code, run as the account under code placed at it for the run (a batch's batching code),
+          // reads the account's code: its own, as on the chain, though it runs from a stand-in's address or under one.
+          const own = !balance && by !== address && source.hiddenOwn.has(address) && frame.env.address.toString() === address;
+          if (!own && source.hidden.has(by)) return inner(frame, common);
+          // (A size that is the same either way tells nothing apart: an account delegated before the run and for
+          // it has 23 bytes both ways. The run is as the chain's, and no one looked.)
+          if (how === 'EXTCODESIZE' && (await state.getCode(createAddressFromString(address))).length === source.hidden.get(address)!.length) return inner(frame, common);
+          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }), ...(own && { own }) });
           state.inspecting = { address, ...(balance && { balance }) };
           try { await inner(frame, common); } finally { state.inspecting = undefined; }
         };

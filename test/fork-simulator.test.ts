@@ -334,7 +334,7 @@ test('A run that couldn’t see all a call does is a caution: the probe’s answ
   assert.equal(hurried.attention, 'caution');
   const said = hurried.warnings.find(w => w.code === 'simulation_partial')!;
   assert.equal(said.severity, 'caution');
-  assert.match(said.message, /couldn't see everything this request does.*local EVM that runs it in full hadn't finished.*native coin and 0 tokens only.*A token it doesn't name could leave the account.*Previewed again/);
+  assert.match(said.message, /couldn't see everything this request does.*local EVM that runs it in full hadn't finished.*native coin and 0 tokens only.*A token it doesn't name could leave the account.*The run was made with the simulation's own code at this account, which a contract can read.*Previewed again/);
   // Given the time, the local EVM runs it through: the loss is shown, and nothing is left unseen to warn of.
   clearForkCaches();
   const full = await claim(new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, fork: fork(), forkBudgetMs: 60_000 }));
@@ -382,6 +382,8 @@ test('A run that couldn’t see all a call does is a caution: the probe’s answ
   assert.deepEqual(changes(unseen), []);
   assert.equal(unseen.attention, 'caution');
   assert.match(unseen.warnings.find(w => w.code === 'simulation_partial')!.message, /the calls were only checked to succeed: what they move wasn't measured/);
+  // (A bare eth_call puts nothing at the account: only the probe's run is said to have had code there.)
+  assert.doesNotMatch(unseen.warnings.find(w => w.code === 'simulation_partial')!.message, /own code at this account/);
   // And a plain transfer the probe answers for carries none: what it shows is all there is.
   const sent = await through(new RpcSimulator({ 999: URL_ }, { fetchImpl: chain.fetchImpl, fork: stuck as never, forkBudgetMs: 30 }), BOB, '0x', E);
   assert.deepEqual(changes(sent), [['out', '1', 'HYPE', 'simulated_state']]);

@@ -118,7 +118,7 @@ async function previewInTime(request: SigningRequest, context: PreviewContext, d
   const preview = await previewOf(request, ctx, deps.simulator ? { ...deps, simulator: notingRuns(deps.simulator, partial, inspected, uninspected) } : deps);
   // (Said as a note: the chain's node ran the calls, and nothing says a contract looked. As a warning, a node slow
   // to answer the local EVM's reads would put one on every such preview.)
-  if (uninspected.length) preview.decoding.notes.push(`The simulation puts stand-ins on the chain's state for what doesn't exist yet (a signature), which a contract could look for to tell it from the real thing. The check that none does (the same calls in a local EVM, which shows such code the chain's own state) wasn't made: ${uninspected[0]}.`);
+  if (uninspected.length) preview.decoding.notes.push(`The simulation puts code of its own on the chain's state (a stand-in for a signature that doesn't exist yet; the code that runs a batch as one transaction), which a contract could look for to tell it from the real thing. The check that none does (the same calls in a local EVM, which shows such code the chain's own state) wasn't made: ${uninspected[0]}.`);
   const looked = inspected.length ? inspectedWarning(inspected) : null;
   if (looked && !preview.warnings.some(w => w.code === 'simulation_inspected')) {
     preview.warnings.push({ severity: looked.severity, code: 'simulation_inspected', message: looked.message });

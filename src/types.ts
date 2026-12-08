@@ -482,6 +482,14 @@ export interface SimulationRequest {
     standIn?: boolean;
     /** With `standIn` and `balance`: what code that reads the address's balance is shown, in wei (hex). */
     shownBalance?: string;
+    /**
+     * With `standIn` and `code`: what code that inspects the address is shown, where the simulation knows it, in place
+     * of asking the chain: an account's own code, under code placed at the account for the run (a batch run as one
+     * transaction, src/evm/one-transaction.ts), or none ("0x") at an address made up for the run. Where it is an
+     * account's own code, that code reading it as the account is shown it too, and isn't taken for a look at a
+     * stand-in (SimulationResult.inspected's `own`).
+     */
+    shownCode?: string;
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,
@@ -646,8 +654,10 @@ export interface SimulationResult {
    * no code, the address being a precompile's; for BALANCE, the chain's balance or the one the override says to
    * show), so the run is what the chain would do; a node's run of the same calls showed it the stand-in. Nothing
    * ordinary looks for code at a precompile's address: code that does is telling a simulation from the real thing.
+   * `own`: an account's own code, run as the account under code the simulation placed at it, reading the account's
+   * code (as an account with delegated code does to find its delegation): shown its own, and nothing to remark on.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE'; precompile?: boolean }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE'; precompile?: boolean; own?: boolean }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed

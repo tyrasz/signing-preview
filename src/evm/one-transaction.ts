@@ -15,6 +15,12 @@
 //     signature it is asked to check runs what it would.
 // The transaction is from the account to itself, as an account with delegated code sends its own batch: the calls
 // see the account as msg.sender and as tx.origin.
+// What is placed for the run isn't there to be seen: the account's code, BATCHER's and MOVED's are marked as the
+// simulation's (StateOverride.standIn), with what code that inspects each should be shown (shownCode): at the
+// account its own code, at the other two none. So a contract a call reaches that reads its caller's code (its
+// size, hash or bytes) reads the account's own, and the account's own code that reads its delegation finds the one
+// it has. The local EVM shows them that; a node shows what is placed, and where a local EVM is set up beside it,
+// its run is the one given where code looked (RpcSimulator's inspection).
 //
 // A plain account (no code) sends its calls a transaction each, unless the batch must be all or nothing
 // (wallet_sendCalls with atomicRequired): a wallet can only make that of a plain account's calls by giving the
@@ -23,6 +29,8 @@
 // the call's own selector, as an account's code answers a token's or a signature check's question of it
 // (onERC721Received, onERC1155Received, isValidSignature). What differs from a transaction each is what a callee
 // makes of a caller that has code, and what lasts for one transaction.
+// (Nothing of this one is hidden: the account will have a delegation when the wallet sends the batch, to code that
+// isn't known, so the delegation to BATCHER stands in for it to code that reads it, too.)
 import type { Hex } from 'viem';
 import type { SimulationRequest } from '../types.ts';
 
@@ -127,7 +135,8 @@ export function asOneTransaction(account: string, code: string, calls: readonly 
   const delegate = /^0xef0100[0-9a-f]{40}$/.test(own) ? `0x${own.slice(8)}` : null;
   return {
     data: batchData(calls as { to: string; value: bigint; data: string }[]),
-    overrides: { [account.toLowerCase()]: { code: `0xef0100${BATCHER.slice(2)}` }, [BATCHER]: { code: batcherCode(delegate ?? MOVED) }, ...(!delegate && { [MOVED]: { code: own } }) },
+    overrides: { [account.toLowerCase()]: { code: `0xef0100${BATCHER.slice(2)}`, standIn: true, shownCode: own }, [BATCHER]: { code: batcherCode(delegate ?? MOVED), standIn: true, shownCode: '0x' },
+      ...(!delegate && { [MOVED]: { code: own, standIn: true, shownCode: '0x' } }) },
   };
 }
 
