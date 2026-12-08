@@ -349,13 +349,28 @@ console.log('\n6. Token metadata, proxy detection, ABI and signature services');
   const strict = process.env.VERIFY_LIVE_STRICT === '1';
   const service = async (name: string, probe: string, run: () => Promise<void>) => {
     let reachable = false;
-    try { const r = await fetch(probe, { signal: AbortSignal.timeout(15_000) }); reachable = r.status !== 403 && r.status !== 407; } catch { reachable = false; }
+    // (Where the service must be reachable, a probe that doesn't connect is tried again as its checks are, below. A
+    // proxy's refusal, 403 or 407, is its answer.)
+    for (let attempt = 0; attempt < (strict ? 3 : 1); attempt++) {
+      if (attempt) await sleep(20_000);
+      try { const r = await fetch(probe, { signal: AbortSignal.timeout(15_000) }); reachable = r.status !== 403 && r.status !== 407; break; } catch { reachable = false; }
+    }
     if (!reachable) {
       if (strict) check(false, `${name} reachable`, probe);
       else console.log(`skip ${name}: ${new URL(probe).host} not reachable from here`);
       return;
     }
-    try { await run(); } catch (e) { check(false, name, (e as Error).message); }
+    // A service's own passing failure (a 5xx, a 429, a timeout, a dropped connection) is asked again, twice at most
+    // and 20 seconds apart, where no check of it has failed: one HTTP 503 from OpenChain failed the scheduled run of
+    // 2026-12-08, and the service answered as expected 40 minutes later. One that stays down still fails the run.
+    for (let attempt = 0; ; attempt++) {
+      const before = failures;
+      try { await run(); return; } catch (e) {
+        const message = (e as Error)?.message ?? String(e);
+        if (attempt < 2 && failures === before && /HTTP (429|5\d\d)|time(d )?out|aborted|fetch failed|ECONNRESET|socket hang up/i.test(message)) { console.log(`wait ${name}: ${message}; asked again in 20 seconds`); await sleep(20_000); continue; }
+        check(false, name, message); return;
+      }
+    }
   };
   const nobody = privateKeyToAccount(generatePrivateKey()).address;
 
