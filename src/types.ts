@@ -499,8 +499,11 @@ export interface SimulationRequest {
      * the preview says who did (SimulationResult.inspected). `revert`: the call reverts with this data instead, while
      * the stand-in is running: what the chain's code answers under an entry the simulation doesn't make (the
      * reentrancy guard a bundle's handleOps holds). A node runs the stand-in for all of them.
+     * Under "*": every function not listed. `same`: the chain's code answers it as the stand-in does, for its own
+     * gas (a few units apart, or a storage read where the chain's code has the value in itself): the chain's code
+     * runs it where the chain has code there, and it is no look at a stand-in (the answer is the same either way).
      */
-    inside?: Record<string, { told?: boolean; revert?: string }>;
+    inside?: Record<string, { told?: boolean; revert?: string; same?: boolean }>;
   }>;
   /**
    * Signed EIP-7702 authorizations, in JSON-RPC form. Simulators that can apply them natively (eth_simulateV1) do,

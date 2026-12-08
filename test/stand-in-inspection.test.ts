@@ -318,8 +318,11 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
   const { entryPointInside } = await import('../src/erc4337-sim.ts');
   const { inspectedWarning } = await import('../src/evm/transaction.ts');
   const sims = await import('../src/entrypoint-simulations.ts');
-  const { concatHex, encodeAbiParameters, toFunctionSelector } = await import('viem');
+  const { bytesToHex, toFunctionSelector } = await import('viem');
+  const { createAddressFromString } = await import('@ethereumjs/util');
+  const { entryPointOverride } = await import('../src/erc4337-sim.ts');
   clearForkCaches();
+  const asks8Selectors = { simulateValidation: '0xc3bce009', simulateHandleOp: '0x97b2dcb9', validateSenderAndPaymaster: '0x1f5ae7bb' };
   const EP6 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', EP8 = '0x4337084d9e255ff0702461cf8895ce9e3b5ff108', EP9 = '0x433709009b8330fda32311df1c2afa402ed8d009';
   const OP6 = '(address,uint256,bytes,bytes,uint256,uint256,uint256,uint256,uint256,bytes,bytes)', OP7 = '(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)';
   const selector = (signature: string) => toFunctionSelector(`function ${signature}`);
@@ -331,7 +334,7 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
     [EP9, sims.ENTRY_POINT_SIMULATIONS_V09, [`simulateHandleOp(${OP7},address,bytes)`, `simulateValidation(${OP7})`, 'validateSenderAndPaymaster(bytes,address,bytes)', 'supportsInterface(bytes4)', `handleAggregatedOps((${OP7}[],address,bytes)[],address)`]],
   ];
   for (const [ep, code, functions] of listed) {
-    assert.deepEqual(Object.keys(entryPointInside(ep)!).sort(), functions.map(selector).sort(), ep);
+    assert.deepEqual(Object.keys(entryPointInside(ep)!).sort(), [...functions.map(selector), '*'].sort(), ep);
     for (const f of functions) assert.ok(code.includes(`63${selector(f).slice(2)}`), `${ep} ${f}`);
   }
 
@@ -347,9 +350,16 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
   const empty6 = { sender: BOB, nonce: 0n, initCode: '0x', callData: '0x', callGasLimit: 0n, verificationGasLimit: 0n, preVerificationGas: 0n, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x', signature: '0x' };
   const called = (p: Preview) => { const w = inspected(p); return w && [w.severity, /calls a function that only a simulation's code answers so, at an address this simulation runs other code at \(0x[0-9a-f]{4}…[0-9a-f]{4}\)/.test(w.message)]; };
 
-  // v0.8. The chain's EntryPoint, in small: it answers true to supportsInterface, and has no other function (a call
-  // of one reverts with nothing, which is what the EntryPoint deployed on Ethereum answers to simulateValidation).
-  await chain.putCode(EP8, '0x60003560e01c6301ffc9a71460145760006000fd5b600160005260206000f3');
+  /** An EntryPoint as a chain has it (DeployedEntryPoint, SimulationMocks.sol), put at `ep`: its simulation code but for what is named. */
+  const deployed = async (ep: string, refused: string[], guarded: string[], supports: boolean) => {
+    const full = `0x${'00'.repeat(17)}f011${ep.slice(2, 4)}`, pad = (list: string[], n: number) => [...list, ...Array(n).fill('0xffffffff')].slice(0, n);
+    await chain.putCode(full, entryPointOverride(ep, 999)!.code);
+    const at = await chain.deploy('DeployedEntryPoint', 'address,bytes4[3],bytes4[2],bool', [full, pad(refused, 3), pad(guarded, 2), supports]);
+    await chain.putCode(ep, bytesToHex(await chain.evm.stateManager.getCode(createAddressFromString(at))));
+  };
+  // v0.8. The chain's EntryPoint answers true to supportsInterface, and has none of the simulation's own three
+  // functions (a call of one reverts with nothing, as the EntryPoint deployed on Ethereum answers simulateValidation).
+  await deployed(EP8, [asks8Selectors.simulateValidation, asks8Selectors.simulateHandleOp, asks8Selectors.validateSenderAndPaymaster], [], true);
   const account8 = await chain.deploy('Account4337', 'address,address', [OWNER, EP8]);
   const pill8 = await chain.deploy('AnswerPill', 'address,address,address,address', [usdc, reward, ATTACKER, EP8]);
   await chain.exec(usdc, call('mint', [account8, 100_000_000n]));
@@ -376,16 +386,16 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
   const supported = await claim8(asks8.supportsInterface);
   assert.deepEqual([moved(supported), inspected(supported)], [['out 100 USDC'], undefined]);
   // (The simulation's own call, and the checks it calls itself for, ran the simulation code throughout: the
-  // operations above went through. And a function not listed runs it too: getNonce, which the deployed EntryPoints
-  // answer as their simulation code does, and this test's small one doesn't have.)
+  // operations above went through.)
+  // Every other function runs the chain's code too, so that its gas is the chain's, and answers alike (the
+  // account's payment of its prefund above; getNonce here): nobody looked.
   const unlisted = await claim8(asks8.getNonce);
-  assert.deepEqual([moved(unlisted), inspected(unlisted)], [['in 5 RWD'], undefined]);
+  assert.deepEqual([moved(unlisted), inspected(unlisted)], [['out 100 USDC'], undefined]);
 
   // v0.6, whose deployed EntryPoint has the simulation's functions. A bundle's handleOps holds its reentrancy guard:
   // handleOps called from inside an operation reverts on it, where the simulation's entry doesn't hold it. The
-  // chain's EntryPoint here answers everything with that revert.
-  const reentered = concatHex(['0x08c379a0', encodeAbiParameters([{ type: 'string' }], ['ReentrancyGuard: reentrant call'])]);
-  await chain.putCode(EP6, `0x61${((reentered.length - 2) / 2).toString(16).padStart(4, '0')}8061000d6000396000fd${reentered.slice(2)}` as Hex);
+  // chain's EntryPoint here answers handleOps so, and simulateHandleOp with a revert (the simulation's returns).
+  await deployed(EP6, ['0xd6383f94'], ['0x1fad948c', '0x4b1d7cf5'], false);
   const account6 = await chain.deploy('Account4337V06', 'address,address', [OWNER, EP6]);
   const pill6 = await chain.deploy('AnswerPill', 'address,address,address,address', [usdc, reward, ATTACKER, EP6]);
   await chain.exec(usdc, call('mint', [account6, 100_000_000n]));
@@ -444,6 +454,20 @@ test('A contract that calls an EntryPoint for what its simulation code answers o
   // (2, as the chain answered before; the stand-in would have said 1).
   const itself = (await beside().simulate(req(ITSELF)))!;
   assert.deepEqual([net(itself), itself.basis, itself.inspected], [loss, 'fork', [{ by: pill, address: AT, how: 'CALL', selector: ITSELF }]]);
+  // Every function not listed, where the stand-in says the chain's code answers the same ("*"): the chain's code
+  // runs it in the local EVM, and it is no look, so beside a node the node's run stands.
+  const alike = (ask: string): SimulationRequest => { const r = req(ask), o = r.stateOverrides![AT]; return { ...r, stateOverrides: { [AT]: { ...o, inside: { ...o.inside, '*': { same: true } } } } }; };
+  const local = (await new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }).simulate(alike(UNLISTED)))!;
+  assert.deepEqual([local.status, net(local), local.inspected], ['success', loss, undefined]);
+  const stands = (await beside().simulate(alike(UNLISTED)))!;
+  assert.deepEqual([net(stands), stands.basis === 'fork', stands.inspected, stands.uninspected], [gift, false, undefined, undefined]);
+  // (Where the chain has no code there, the stand-in keeps answering them.)
+  await node.putCode(AT, '0x');
+  clearForkCaches();
+  const bare = (await new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }).simulate(alike(UNLISTED)))!;
+  assert.deepEqual([bare.status, bare.inspected, net(bare).length], ['success', undefined, 1]);
+  await node.putCode(AT, REFUSING);
+  clearForkCaches();
   // A function not listed, and one refused only while the stand-in is running (it isn't, here: the request calls
   // the contract, not the stand-in): the stand-in answers both, no one looked, and the node's run stands.
   for (const ask of [UNLISTED, GUARDED]) {

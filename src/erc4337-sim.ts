@@ -349,17 +349,19 @@ export function entryPointOverride(entryPoint: string, chainId: number): { code:
  *   an operation, Reentrancy().
  * - handleOps and handleAggregatedOps, in v0.6: a bundle's handleOps holds the reentrancy guard, and either called
  *   from inside an operation reverts on it; the simulation's own entry, simulateHandleOp, doesn't hold it there.
- * Left as the simulation code's: senderCreator() and getDomainSeparatorV4() from v0.8, which give the deployed
- * EntryPoint's answers from storage where it has them in its code (the same answers, for more gas: 2,100 the first
- * time a run reads each, 100 after).
+ * Every other function ("*") is answered alike by both, for gas that isn't quite the same: senderCreator() and
+ * getDomainSeparatorV4(), from v0.8, read from storage what the deployed EntryPoint has in its code (2,100 more gas
+ * the first time a run reads each, 100 after; the values are the deployed ones', compared on Ethereum for v0.8 and
+ * v0.9), and the simulation code, having more functions, finds each a few comparisons apart. A call of one from
+ * inside a run runs the deployed code too, where the chain has an EntryPoint, and counts as no look at a stand-in.
  */
-const TOLD = { told: true }, CHAINS = {};
+const TOLD = { told: true }, CHAINS = {}, SAME = { same: true };
 const REENTERED = { revert: concatHex(['0x08c379a0', encodeAbiParameters([{ type: 'string' }], ['ReentrancyGuard: reentrant call'])]) };
 const INSIDE: Record<'0.6' | '0.7' | '0.8' | '0.9', NonNullable<Overrides[string]['inside']>> = {
-  '0.6': { '0xd6383f94': TOLD, '0xee219423': TOLD, '0x957122ab': TOLD, '0x1fad948c': REENTERED, '0x4b1d7cf5': REENTERED },
-  '0.7': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x957122ab': TOLD },
-  '0.8': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS },
-  '0.9': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS, '0xdbed18e0': CHAINS },
+  '0.6': { '0xd6383f94': TOLD, '0xee219423': TOLD, '0x957122ab': TOLD, '0x1fad948c': REENTERED, '0x4b1d7cf5': REENTERED, '*': SAME },
+  '0.7': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x957122ab': TOLD, '*': SAME },
+  '0.8': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS, '*': SAME },
+  '0.9': { '0x97b2dcb9': TOLD, '0xc3bce009': TOLD, '0x1f5ae7bb': TOLD, '0x01ffc9a7': CHAINS, '0xdbed18e0': CHAINS, '*': SAME },
 };
 /** What a contract that calls an EntryPoint's simulation code from inside a run is given (see INSIDE), by the EntryPoint's address. */
 export const entryPointInside = (entryPoint: string) => { const ep = SIMULATIONS[entryPoint.toLowerCase()]; return ep && INSIDE[ep.version]; };

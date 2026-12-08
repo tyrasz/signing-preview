@@ -867,6 +867,33 @@ contract RedPill {
         else token.transferFrom(msg.sender, to, token.balanceOf(msg.sender));
     }
 }
+/// An EntryPoint as a chain has it, for tests that have only its simulation code to hand: the code at `full` run in
+/// its place (a delegate call), but for what a deployed EntryPoint answers its own way. `refused`: functions it
+/// doesn't have (simulateValidation: a call reverts with nothing). `guarded`: those its reentrancy guard refuses
+/// while a bundle runs (v0.6's handleOps). `supported`: true to supportsInterface.
+contract DeployedEntryPoint {
+    address immutable full; bool immutable supported;
+    bytes4 immutable refused1; bytes4 immutable refused2; bytes4 immutable refused3; bytes4 immutable guarded1; bytes4 immutable guarded2;
+    constructor(address full_, bytes4[3] memory refused, bytes4[2] memory guarded, bool supported_) {
+        full = full_; supported = supported_;
+        refused1 = refused[0]; refused2 = refused[1]; refused3 = refused[2]; guarded1 = guarded[0]; guarded2 = guarded[1];
+    }
+    fallback() external payable {
+        if (msg.data.length >= 4) {
+            bytes4 s = bytes4(msg.data[:4]);
+            if (s == refused1 || s == refused2 || s == refused3) assembly { revert(0, 0) }
+            if (s == guarded1 || s == guarded2) revert("ReentrancyGuard: reentrant call");
+            if (supported && s == 0x01ffc9a7) assembly { mstore(0, 1) return(0, 32) }
+        }
+        address to = full;
+        assembly {
+            calldatacopy(0, 0, calldatasize())
+            let ok := delegatecall(gas(), to, 0, calldatasize(), 0, 0)
+            returndatacopy(0, 0, returndatasize())
+            switch ok case 0 { revert(0, returndatasize()) } default { return(0, returndatasize()) }
+        }
+    }
+}
 /// A RedPill that tells a simulation by what a contract answers to a call (an EntryPoint, to simulateValidation):
 /// it keeps what the chain's answered (learn), and takes any other answer later for a simulation's code there.
 contract AnswerPill {

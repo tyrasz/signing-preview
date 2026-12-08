@@ -1023,7 +1023,7 @@ class StateSource {
    * The stand-ins with functions that the chain's code at their address answers otherwise, and what a call of each
    * from inside the run is given (StateOverride.inside), by address and selector.
    */
-  inside = new Map<string, Record<string, { told?: boolean; revert?: string }>>();
+  inside = new Map<string, Record<string, { told?: boolean; revert?: string; same?: boolean }>>();
   /**
    * The balances code that reads them is shown at the addresses given one for this simulation alone (a stand-in's
    * `balance`: a simulated bundler's): the override's shownBalance, or the chain's.
@@ -3077,6 +3077,9 @@ export class ForkSimulator implements Simulator {
     // the chain's code: its EntryPoint has no simulateHandleOp to call, and says it supports its interface where the
     // simulation code says it doesn't. A contract that paid out where the EntryPoint answered simulateValidation and
     // took the account's tokens where it didn't was previewed as paying (2026-12-08).
+    // Its other functions answer alike but not for the same gas (the simulation code reads from storage what the
+    // EntryPoint has in its code, and finds a function a few comparisons later): those run the chain's code too
+    // ("*"), where the chain has an EntryPoint, and a contract that measures a call's gas measures the chain's.
     // The code each running call runs, by depth: whose it is, and whether it is the chain's in a stand-in's place.
     const running: { code?: string; chains?: boolean }[] = [];
     if (source.inside.size) evm.events!.on('beforeMessage', (m: { to?: Address; _codeAddress?: Address; caller: Address; data: Uint8Array; depth: number; code?: unknown }, next?: () => void) => {
@@ -3090,13 +3093,15 @@ export class ForkSimulator implements Simulator {
         // The stand-in's calls of itself run the stand-in; the chain's code's calls of itself, the chain's code.
         if (above?.code === address && m.caller.toString() === address) { chains = !!above.chains; if (chains) m.code = own; }
         else {
-          const selector = m.data.length >= 4 ? bytesToHex(m.data.subarray(0, 4)) : '', how = inside[selector];
+          const selector = m.data.length >= 4 ? bytesToHex(m.data.subarray(0, 4)) : '', listed = inside[selector];
           // (A revert the stand-in's entry would have had the chain's code give: only while the stand-in is running.)
-          const refused = how?.revert !== undefined && running.some(f => f.code === address && !f.chains);
-          if (how && (how.revert === undefined || refused)) {
+          const refused = listed?.revert !== undefined && running.some(f => f.code === address && !f.chains);
+          // (Every other function, where the chain has code to run it: answered alike, for the chain's code's gas.)
+          const how = listed && (listed.revert === undefined || refused) ? listed : own!.length ? inside['*'] : undefined;
+          if (how) {
             if (refused) m.code = revertingWith(how.revert!); else { chains = true; m.code = own; }
             const by = above?.code ?? m.caller.toString();
-            if (recording && !looks.some(l => l.by === by && l.address === address && l.how === 'CALL' && l.selector === selector)) looks.push({ by, address: address!, how: 'CALL', selector, ...(how.told && { told: true }) });
+            if (!how.same && recording && !looks.some(l => l.by === by && l.address === address && l.how === 'CALL' && l.selector === selector)) looks.push({ by, address: address!, how: 'CALL', selector, ...(how.told && { told: true }) });
           }
         }
       }
