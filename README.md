@@ -16,11 +16,13 @@ This project started in [tyrasz/transaction-lab](https://github.com/tyrasz/trans
 
 ## Quickstart
 
-**Use it in your project.** The package isn't on npm yet; it installs straight from GitHub, which builds it on install:
+**Use it in your project.** The package isn't on npm yet; it installs straight from GitHub, which builds it on install. Name a release's tag, so that what you install doesn't change under you (without one, npm takes `main` as it is that day):
 
 ```bash
-npm install github:tyrasz/signing-preview
+npm install github:tyrasz/signing-preview#v0.1.0
 ```
+
+Releases are tagged `v<version>`; [CHANGELOG.md](CHANGELOG.md) says what each holds, and the [releases page](https://github.com/tyrasz/signing-preview/releases) has each one's built package (`signing-preview-<version>.tgz`), which `npm install <its URL>` installs without building.
 
 ```bash
 npx signing-preview
@@ -1499,7 +1501,9 @@ Still not verified live:
   - HyperEVM's public RPC allows an address about 100 requests a minute. The scheduled run failed two days running (2026-11-09 and 11-10) on one check, a USDC transfer through the fork simulator: by then the checks before it had used the minute's requests up, and the simulation waited on refused ones until its 60-second budget was gone (49 seconds for what takes 3). A HyperEVM simulation its simulator didn't answer is now tried again after the limit's minute has passed, twice at most.
   - It also checks the Sourcify, OpenChain and 4byte response formats. It runs with `VERIFY_LIVE_STRICT=1`, so an unreachable service fails the run instead of being skipped. Set an `ETHERSCAN_API_KEY` repository secret to include Etherscan.
 
-Actions are pinned to commit SHAs (with the version in a comment), and workflows get read-only permissions except the issue-reporting job. What that job writes:
+- **`.github/workflows/release.yml`** runs when a tag `v<version>` is pushed: it checks that the tag is `package.json`'s version and that `CHANGELOG.md` has a section for it, runs the typecheck, the tests and `npm run check:package`, and publishes a release with the package (`npm pack`'s tarball) attached and that section as its notes.
+
+Actions are pinned to commit SHAs (with the version in a comment), and workflows get read-only permissions except the issue-reporting job and the release job, which creates the release. What the issue-reporting job writes:
 
 - The issue names the job and the step that stopped: a node that was down, or an install that failed, is not a preview that differs. A job past its time limit is cancelled, not failed, and is reported too (the replays' and the live verification's weren't).
 - What a chain or a node chose (a revert's words, a token in a line of differences, a node's error, a log's lines) is written as code, on one line and cut to length (`scripts/summary-text.ts`). Anyone can put text on a chain, and in an issue "@name" notifies that person, in the repository's name, and a link or an image is one.
@@ -1539,6 +1543,10 @@ demo/                     demo dApp + wallet UI
 ```
 
 Each decoder is a function `(tx, env) => Decoded | null`. To add one, insert it into `ADAPTERS` in `src/evm/transaction.ts` (or `TYPED_DATA_ADAPTERS` in `src/preview.ts`) before the generic fallbacks.
+
+## Security
+
+To report a vulnerability, above all a preview that says something other than what the signed request does, see [SECURITY.md](SECURITY.md): privately, through the repository's Security tab.
 
 ## License
 
