@@ -16,13 +16,13 @@ This project started in [tyrasz/transaction-lab](https://github.com/tyrasz/trans
 
 ## Quickstart
 
-**Use it in your project.** The package isn't on npm yet; it installs straight from GitHub, which builds it on install. Name a release's tag, so that what you install doesn't change under you (without one, npm takes `main` as it is that day):
+**Use it in your project.** The package isn't on npm yet; it installs straight from GitHub, which builds it on install:
 
 ```bash
-npm install github:tyrasz/signing-preview#v0.1.0
+npm install github:tyrasz/signing-preview
 ```
 
-Releases are tagged `v<version>`; [CHANGELOG.md](CHANGELOG.md) says what each holds, and the [releases page](https://github.com/tyrasz/signing-preview/releases) has each one's built package (`signing-preview-<version>.tgz`), which `npm install <its URL>` installs without building.
+That takes `main` as it is that day. To install a release, which doesn't change under you, name its tag (`npm install github:tyrasz/signing-preview#v<version>`): releases are tagged `v<version>` and listed on the [releases page](https://github.com/tyrasz/signing-preview/releases), each with its built package (`signing-preview-<version>.tgz`), which `npm install <its URL>` installs without building. [CHANGELOG.md](CHANGELOG.md) says what each holds.
 
 ```bash
 npx signing-preview
