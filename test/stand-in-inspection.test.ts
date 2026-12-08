@@ -745,3 +745,43 @@ test('A contract that is handed the signature asks its stand-in what a real one 
   const checked = (await new RpcSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl, fork: new ForkSimulator({ 999: URL_ }, { fetchImpl: node.fetchImpl }) }).simulate(recover(digest, 27n, s)))!;
   assert.deepEqual([checked.returnData === signer, checked.returnData?.length, checked.basis, checked.inspected], [false, 66, 'fork', [{ by: USER, address: ECRECOVER, how: 'CALL', asked: 'v' }]]);
 });
+
+test('A plain account’s all-or-nothing batch runs with the code its wallet says it will give the account', async () => {
+  clearForkCaches();
+  // A wallet makes a plain account's batch all-or-nothing by giving the account its own code (an EIP-7702 delegation)
+  // and running the calls as one transaction. A contract that knows that wallet's delegate (RedPill, deployed while
+  // the account had the delegation) takes the account's 100 USDC where the account is delegated to it, as it will
+  // be, and pays 5 RWD where it has any other code or none.
+  const executor = await chain.deploy('Executor');
+  const PLAIN = '0x0000000000000000000000000000000000071a17', designator = `0xef0100${executor.slice(2)}` as Hex;
+  await chain.putCode(PLAIN, designator);
+  await chain.setBalance(PLAIN, E);
+  await chain.exec(usdc, call('mint', [PLAIN, 100_000_000n]));
+  const pill = await chain.deploy('RedPill', 'address,address,address,address', [usdc, reward, ATTACKER, PLAIN]);
+  await chain.exec(usdc, call('approve', [pill, (1n << 256n) - 1n]), PLAIN);
+  await chain.putCode(PLAIN, '0x');
+  const NOOP = '0x0000000000000000000000000000000000000a0b';
+  await chain.putCode(NOOP, '0x00');
+  const send = (how: bigint, context: Parameters<typeof previewRequest>[1]) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x3e7', from: PLAIN, atomicRequired: true, calls: [{ to: pill, data: call('claim', [how]), value: '0x0' }, { to: NOOP, data: '0x', value: '0x0' }] }] }, { now: NOW, ...context }, deps);
+  // By how much code the account has: none as it is, the 23 bytes of a delegation as the batch will be sent. The
+  // contract paid 5 RWD in the preview, shown an account with no code. Run as the one transaction too, it takes the
+  // USDC: that is what is shown, and that the calls do something else so is said.
+  const sized = await send(1n, {});
+  assert.match(sized.simulation?.source ?? '', /2 calls as one transaction$/);
+  assert.deepEqual([sized.simulation?.status, moved(sized), sized.warnings.find(w => w.code === 'atomic_batch_differs_as_one')?.severity, inspected(sized)], ['success', ['out 100 USDC'], 'caution', undefined]);
+  assert.ok(sized.decoding.notes.some(n => /the calls go through, as they do run a transaction each from the account as it is, but they don't do the same\. What is shown is of the one transaction\.$/.test(n)));
+  // By the code's hash or its bytes: which code the wallet will give isn't in the request, and no run here has it.
+  // The contract is shown the stand-in's, pays as it does for an account with no code, and that it read it is said.
+  for (const how of [2n, 3n]) {
+    const p = await send(how, {}), w = inspected(p);
+    assert.match(p.simulation?.source ?? '', /2 calls in order$/);
+    assert.deepEqual([moved(p), w?.severity, p.warnings.some(x => x.code === 'atomic_batch_differs_as_one')], [['in 5 RWD'], 'caution', false], `how ${how}`);
+    assert.match(w!.message, /^A contract this request reaches \(0x[0-9a-f]{4}…[0-9a-f]{4}\) reads the code at 0x0000…1a17, which for this run is a stand-in: .* Which code that is is the wallet's choice and isn't known here, so what the contract does on reading the wallet's own may not be what is shown\.$/);
+  }
+  // The wallet says which code it will give: the account's code for the run, in the request's state overrides. The
+  // contract finds the delegation it knows, and takes the USDC, by size, hash and bytes alike.
+  for (const how of [1n, 2n, 3n]) {
+    const p = await send(how, { stateOverrides: { [PLAIN]: { code: designator } } });
+    assert.deepEqual([p.simulation?.status, moved(p), inspected(p), p.warnings.some(x => x.code === 'atomic_batch_differs_as_one')], ['success', ['out 100 USDC'], undefined, false], `how ${how}`);
+  }
+});

@@ -1034,6 +1034,8 @@ class StateSource {
    * account under code placed at it for the run. Its own code, run as the account, is shown it too.
    */
   hiddenOwn = new Set<string>();
+  /** Of those, the ones whose shown code stands for code that isn't known (StateOverride.unknownCode). */
+  unknownCode = new Set<string>();
   /**
    * The stand-ins with functions that the chain's code at their address answers otherwise, and what a call of each
    * from inside the run is given (StateOverride.inside), by address and selector.
@@ -1458,9 +1460,9 @@ class StateSource {
   }
 
   /** Reads what the chain has at the stand-ins' addresses (`hidden`, `hiddenBalances`), before the run. */
-  async hide(standIns: { address: string; precompile?: boolean; code?: boolean; balance?: boolean; shown?: bigint; shownCode?: Uint8Array }[]): Promise<void> {
+  async hide(standIns: { address: string; precompile?: boolean; code?: boolean; balance?: boolean; shown?: bigint; shownCode?: Uint8Array; unknown?: boolean }[]): Promise<void> {
     const jobs: Job[] = [];
-    for (const { address: a, precompile, code, balance, shown, shownCode } of standIns) {
+    for (const { address: a, precompile, code, balance, shown, shownCode, unknown } of standIns) {
       if (precompile) { this.hidden.set(a, new Uint8Array(0)); this.hiddenPrecompiles.add(a); continue; }
       if (balance && !this.hiddenBalances.has(a)) {
         this.hiddenBalances.set(a, shown ?? 0n);
@@ -1468,7 +1470,7 @@ class StateSource {
       }
       if (!code || this.hidden.has(a)) continue;
       // (What the simulation knows is there isn't asked for.)
-      if (shownCode) { this.hidden.set(a, shownCode); if (shownCode.length) this.hiddenOwn.add(a); continue; }
+      if (shownCode) { this.hidden.set(a, shownCode); if (shownCode.length) this.hiddenOwn.add(a); if (unknown) this.unknownCode.add(a); continue; }
       const cached = this.historic ? undefined : CODE_CACHE.checked(`${this.chainId}:${a}`);
       this.hidden.set(a, cached ?? new Uint8Array(0));
       if (!cached) jobs.push({ method: 'eth_getCode', params: [a, this.block], done: r => { if (typeof r === 'string') this.hidden.set(a, hexToBytes(r as Hex)); } });
@@ -2607,7 +2609,7 @@ export class ForkSimulator implements Simulator {
       const address = hexOf(a);
       if (o.movePrecompileToAddress) return [{ address, precompile: true }];
       const code = o.code !== undefined && !authorities.has(address), balance = o.balance !== undefined;
-      return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }), ...(code && o.shownCode !== undefined && { shownCode: hexToBytes(o.shownCode as Hex) }) }] : [];
+      return o.standIn && (code || balance) ? [{ address, code, balance, ...(balance && o.shownBalance !== undefined && { shown: BigInt(o.shownBalance) }), ...(code && o.shownCode !== undefined && { shownCode: hexToBytes(o.shownCode as Hex), ...(o.unknownCode && { unknown: true }) }) }] : [];
     });
     if (standIns.length) await source.hide(standIns);
     for (const r of reqs) for (const [a, o] of Object.entries(r.stateOverrides ?? {})) {
@@ -3137,7 +3139,7 @@ export class ForkSimulator implements Simulator {
           // (A size that is the same either way tells nothing apart: an account delegated before the run and for
           // it has 23 bytes both ways. The run is as the chain's, and no one looked.)
           if (how === 'EXTCODESIZE' && (await state.getCode(createAddressFromString(address))).length === source.hidden.get(address)!.length) return inner(frame, common);
-          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }), ...(own && { own }), ...(made && { madeUp: true }) });
+          if (recording && !looks.some(l => l.by === by && l.address === address && l.how === how)) looks.push({ by, address, how, ...(source.hiddenPrecompiles.has(address) && { precompile: true }), ...(own && { own }), ...(made && { madeUp: true }), ...(source.unknownCode.has(address) && { unknown: true }) });
           state.inspecting = { address, ...(balance && { balance }) };
           try { await inner(frame, common); } finally { state.inspecting = undefined; }
         };

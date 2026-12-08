@@ -517,6 +517,13 @@ export interface SimulationRequest {
      */
     madeUp?: { from: string[]; delegated?: boolean };
     /**
+     * Library-only, with `standIn` and `shownCode`: the code shown here stands for code that will be at this address
+     * when the request is really sent, and that this library doesn't know (the code a wallet gives a plain account
+     * to run an all-or-nothing batch as one transaction, EIP-7702). There is nothing truer to show code that reads
+     * it, so it is shown the stand-in, and that it read it is in the result (SimulationResult.inspected, `unknown`).
+     */
+    unknownCode?: boolean;
+    /**
      * Library-only, for the local EVM: the stand-in signatures the code placed here answers, by their numbers: an
      * ecrecover stand-in's with their `v`, a P-256 check's (the precompile's, or a verifier contract's taking its
      * input) with r and s alone. The code knows its signature by r and s and answers it whatever else it is asked
@@ -716,8 +723,10 @@ export interface SimulationResult {
    * "numbers": ecrecover with the signature's r and another s, which is arithmetic on the signature (a check
    * of it against the signer's public key by other inputs): answered as the precompile answers, which is not as
    * the signature that will be made would be. Only code looking for a simulation does that.
+   * `unknown`: the code read stands for code that isn't known (StateOverride.unknownCode): the contract was shown
+   * the stand-in, and what it does on reading the real code may differ.
    */
-  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean; asked?: 'v' | 'twin' | 'message' | 'digest' | 'numbers' }[];
+  inspected?: { by: string; address: string; how: 'EXTCODESIZE' | 'EXTCODEHASH' | 'EXTCODECOPY' | 'BALANCE' | 'CALL'; precompile?: boolean; own?: boolean; selector?: string; told?: boolean; madeUp?: boolean; unknown?: boolean; asked?: 'v' | 'twin' | 'message' | 'digest' | 'numbers' }[];
   /**
    * Set on a node's results for calls that carry stand-ins, where the local EVM's run of them, which would have said
    * whether code inspected the stand-ins (`inspected`), didn't finish in its time or failed: why. The node showed

@@ -315,9 +315,11 @@ test('A gas limit named with no fee cap is checked against the balance: the whol
 test('A batch runs again at the price it would pay, and that run is shown when it changes what a call does', async () => {
   const USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
   const runs: SimulationRequest[][] = [];
-  // The second call's pool taxes its swap by the priority fee: 100 USDC back at no price, 90 at a price.
+  // The second call's pool taxes its swap by the priority fee: 100 USDC back at no price, 90 at a price. (The batch
+  // is all-or-nothing from a plain account, so it is run as one transaction as well, which does the same.)
+  const back = (raw: bigint) => [{ asset: USDC, from: BOB.toLowerCase(), to: ALICE.toLowerCase(), raw }];
   const taxed = {
-    simulate: async (): Promise<SimulationResult> => ({ status: 'success', source: 'mock', gasUsed: 50_000n, transfers: [] }),
+    simulate: async (r: SimulationRequest): Promise<SimulationResult> => ({ status: 'success', source: 'mock', gasUsed: 50_000n, transfers: back(r.gasPrice ? 90_000_000n : 100_000_000n) }),
     simulateBatch: async (rs: SimulationRequest[]): Promise<SimulationResult[]> => { runs.push(rs); return rs.map((r, i) => ({ status: 'success' as const, source: 'mock', gasUsed: 60_000n, transfers: i === 1 ? [{ asset: USDC, from: BOB.toLowerCase(), to: ALICE.toLowerCase(), raw: r.gasPrice ? 90_000_000n : 100_000_000n }] : [] })); },
   };
   const batch = (d: Dependencies) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x1', from: ALICE, atomicRequired: true, calls: [{ to: BOB, data: '0x12345678' }, { to: BOB, data: '0x87654321' }] }] }, { now: NOW }, d);
@@ -329,7 +331,7 @@ test('A batch runs again at the price it would pay, and that run is shown when i
   assert.deepEqual(runs[1].map(r => [r.gasPrice, r.baseFee, r.gas]), [[GWEI + GWEI / 10n, GWEI, 160_000n], [GWEI + GWEI / 10n, GWEI, 160_000n]]);
   // The same at both prices: the first run stands and nothing is said.
   runs.length = 0;
-  const flat = { ...taxed, simulateBatch: async (rs: SimulationRequest[]): Promise<SimulationResult[]> => { runs.push(rs); return rs.map(() => ({ status: 'success' as const, source: 'mock', gasUsed: 60_000n, transfers: [] })); } };
+  const flat = { simulate: async (): Promise<SimulationResult> => ({ status: 'success', source: 'mock', gasUsed: 50_000n, transfers: [] }), simulateBatch: async (rs: SimulationRequest[]): Promise<SimulationResult[]> => { runs.push(rs); return rs.map(() => ({ status: 'success' as const, source: 'mock', gasUsed: 60_000n, transfers: [] })); } };
   const q = await batch({ ...deps(), simulator: flat });
   assert.equal(runs.length, 2);
   assert.ok(!/depends on the fee/.test(q.decoding.notes.join(' ')));
@@ -342,4 +344,25 @@ test('A batch runs again at the price it would pay, and that run is shown when i
     const kept = await batch({ ...deps(), simulator: refusing });
     assert.deepEqual([kept.assetChanges.filter(c => c.symbol === 'USDC').map(c => `${c.direction} ${c.amount}`), codes(kept).some(c => /^batch_(will_fail|partial_failure)$/.test(c))], [['in 100'], false]);
   }
+  // The batch as one transaction, which is how an all-or-nothing batch of a plain account is sent, is held against
+  // the calls in order at the same price. (Held at no price against them at the price they would pay, this batch,
+  // which does the same either way at each price, is said to do something else as one.)
+  const usdc = (q: typeof p) => [q.assetChanges.filter(c => c.symbol === 'USDC').map(c => `${c.direction} ${c.amount}`), codes(q).filter(c => /^atomic_batch_/.test(c)), /as one transaction/.test(q.simulation?.source ?? ''), /depends on the fee/.test(q.decoding.notes.join(' '))];
+  assert.deepEqual(usdc(p), [['in 90'], [], false, true]);
+  const asOne = (one: (r: SimulationRequest) => Partial<SimulationResult>) => batch({ ...deps(), simulator: { ...taxed, simulate: async (r: SimulationRequest): Promise<SimulationResult> => ({ status: 'success', source: 'mock', gasUsed: 50_000n, transfers: [], ...one(r) }) } });
+  // The same at no price and something else at the price: the one transaction at the price is what is shown.
+  assert.deepEqual(usdc(await asOne(r => ({ transfers: back(r.gasPrice ? 80_000_000n : 100_000_000n) }))), [['in 80'], ['atomic_batch_differs_as_one'], true, true]);
+  // Something else at no price and the same at the price: the calls in order stand, and nothing is said.
+  assert.deepEqual(usdc(await asOne(r => ({ transfers: back(r.gasPrice ? 90_000_000n : 70_000_000n) }))), [['in 90'], [], false, true]);
+  // Something else at each: the one transaction at the price.
+  assert.deepEqual(usdc(await asOne(r => ({ transfers: back(r.gasPrice ? 60_000_000n : 70_000_000n) }))), [['in 60'], ['atomic_batch_differs_as_one'], true, true]);
+  // Failing at the price: said, and the calls in order are what is shown.
+  assert.deepEqual(usdc(await asOne(r => (r.gasPrice ? { status: 'reverted', revertReason: 'no callers with code' } : { transfers: back(100_000_000n) }))), [['in 90'], ['atomic_batch_fails_as_one'], false, true]);
+  // No run at the price (the node refuses it): the runs at no price are what there is to compare, and the calls in
+  // order, shown at the price, are left standing where those do the same.
+  assert.deepEqual(usdc(await asOne(r => (r.gasPrice ? { status: 'reverted', refused: true } : { transfers: back(100_000_000n) }))), [['in 90'], [], false, true]);
+  // Where the calls in order don't depend on the price, the one transaction that does the same at no price isn't run again.
+  let ones = 0;
+  const steady = { simulate: async (r: SimulationRequest): Promise<SimulationResult> => { ones++; return { status: 'success', source: 'mock', gasUsed: 50_000n, transfers: back(r.gasPrice ? 80_000_000n : 100_000_000n) }; }, simulateBatch: async (rs: SimulationRequest[]): Promise<SimulationResult[]> => rs.map((_, i) => ({ status: 'success' as const, source: 'mock', gasUsed: 60_000n, transfers: i === 1 ? back(100_000_000n) : [] })) };
+  assert.deepEqual([usdc(await batch({ ...deps(), simulator: steady })), ones], [[['in 100'], [], false, false], 1]);
 });

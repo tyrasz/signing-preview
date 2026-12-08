@@ -409,6 +409,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
         results = await deps.simulator.simulateBatch(requests);
         if (results) results = results.map(asOne);
         if (results && results.length !== txs.length) throw new Error(`the simulator returned ${results.length} results for ${txs.length} calls`);
+        const unpriced = results;
         // Once more at the price the batch would pay now, as a single transaction is (src/evm/transaction.ts): if
         // that changes what a call does, the priced run is the one shown.
         if (results?.every(r => r.status === 'success' && !r.limited && r.gasUsed !== undefined)) {
@@ -444,21 +445,49 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
               const watch = [...new Set(requests.flatMap(q => q.watch ?? []))], gas = txs.every(t => t.gas !== undefined) ? txs.reduce((sum, t) => sum + t.gas!, 0n) : undefined;
               const request: SimulationRequest = { chainId: txs[0].chainId, from: txs[0].from, to: txs[0].from, data: one.data, value: 0n, ...(watch.length && { watch }), ...(gas !== undefined && { gas }), ...(at && { at }),
                 stateOverrides: { ...context.stateOverrides, ...one.overrides, [txs[0].from.toLowerCase()]: { ...context.stateOverrides?.[txs[0].from.toLowerCase()], ...one.overrides[txs[0].from.toLowerCase()] } } };
-              const result = await deps.simulator.simulate(request);
+              const simulator = deps.simulator, result = await simulator.simulate(request), each = results;
+              const differ = (x: SimulationResult, y: SimulationResult) => [txs[0].from, ...acting].some(account => effectOf(x, account) !== effectOf(y, account));
+              // The one transaction once more, at the price it would pay now, as the calls in order are run. (Null
+              // where there is no price, the node refused the run, or it saw less than the first.)
+              const repriced = async (result: SimulationResult) => {
+                if (result.gasUsed === undefined) return null;
+                try {
+                  const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
+                  const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), ...(gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
+                  const again = at_ && await simulator.simulate(at_);
+                  return price && at_ && again && !again.limited && !again.refused && !(again.stateReadError && !result.stateReadError) ? { price, request: at_, result: again } : null;
+                } catch { return null; /* the node refused the priced run: the first stands */ }
+              };
+              const fails = (result: SimulationResult) => { const failed = failedCall(result.returnData); return { ...(failed && failed.index < txs.length && { call: failed.index + 1 }), reason: failed ? decodeRevert(failed.data) : result.revertReason }; };
+              // The one transaction is what is shown (`failed`: the call that fails run a transaction each, or -1):
+              // at the price it would pay where that changes what it does.
+              const shown = async (result: SimulationResult, failed: number) => {
+                whole = { result, failed, ...(failed !== -1 && { reason: each[failed].revertReason }), ...(plain && { plain }) }; ran = [request];
+                const again = await repriced(result);
+                if (again?.result.status === 'success' && differ(again.result, result)) { whole = { ...whole, result: again.result }; priced = again.price; ran = [again.request]; }
+              };
               if (failing !== -1) {
-                if (result?.status === 'success' && !result.limited && !result.refused) {
-                  whole = { result, failed: failing, reason: results[failing].revertReason, ...(plain && { plain }) }; ran = [request];
-                  // Once more at the price it would pay now, as the calls in order are: shown where that changes what it does.
-                  if (result.gasUsed !== undefined) try {
-                    const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
-                    const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), ...(gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
-                    const again = at_ && await deps.simulator.simulate(at_);
-                    if (price && at_ && again?.status === 'success' && !again.limited && !again.refused && !(again.stateReadError && !result.stateReadError) && [txs[0].from, ...acting].some(account => effectOf(again, account) !== effectOf(result, account))) { whole = { ...whole, result: again }; priced = price; ran = [at_]; }
-                  } catch { /* the node refused the priced run: the first stands */ }
-                }
+                if (result?.status === 'success' && !result.limited && !result.refused) await shown(result, failing);
               } else if (result?.status === 'reverted' && !result.limited && !result.refused) {
-                const failed = failedCall(result.returnData);
-                asOneFails = { ...(failed && failed.index < txs.length && { call: failed.index + 1 }), reason: failed ? decodeRevert(failed.data) : result.revertReason };
+                asOneFails = fails(result);
+              } else if (result?.status === 'success' && !result.limited && !result.refused && !(result.stateReadError && !each[0]?.stateReadError) && unpriced) {
+                // They go through either way. Where they don't do the same for the account (a contract that treats
+                // a caller with code differently: it was shown one with none, in a preview of a batch that will be
+                // sent from one that has), the one transaction is the batch as it will be sent, and is what is shown.
+                // Like is compared with like: both at no price, as each was first run; and where they differ there,
+                // or the calls in order are shown at the price they would pay (what they do depends on it), the
+                // one transaction at that price with them at it.
+                const together = (rs: SimulationResult[]): SimulationResult => ({ ...rs[0], status: 'success', transfers: rs.flatMap(r => r.transfers), nftTransfers: rs.flatMap(r => r.nftTransfers ?? []), approvals: rs.flatMap(r => r.approvals ?? []) });
+                const apart = differ(result, together(unpriced));
+                if (apart || priced) {
+                  const again = await repriced(result);
+                  if (again?.result.status === 'reverted') asOneFails = fails(again.result);
+                  else if (again ? differ(again.result, together(each)) : apart) {
+                    // (At the price, where the calls in order are shown at it or it changes what the one does.)
+                    const at_ = again && (priced || differ(again.result, result)) ? again : undefined;
+                    whole = { result: at_?.result ?? result, failed: -1, ...(plain && { plain }) }; ran = [at_?.request ?? request]; priced = at_?.price;
+                  }
+                }
               }
             }
           } catch { /* not run so: the calls' own results stand */ }
@@ -516,7 +545,10 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   if (results && whole) {
     const r = whole.result, account = txs[0];
     simulation = { status: 'success', source: `${r.source}, ${txs.length} calls as one transaction`, ...(r.gasUsed !== undefined && { gasUsed: r.gasUsed.toString() }), ...(named && { block: named.number.toString() }), ...(r.stateReadError && { stateReadError: r.stateReadError }) };
-    if (whole.plain) b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}. The batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction: run so, on a stand-in for that code (which code is the wallet's choice), they all go through, a call relying on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction.`);
+    if (whole.failed === -1) {
+      b.note("The batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction. Run so, on a stand-in for that code (which code is the wallet's choice), the calls go through, as they do run a transaction each from the account as it is, but they don't do the same. What is shown is of the one transaction.");
+      b.warn('caution', 'atomic_batch_differs_as_one', "This batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction. Run so here, on a stand-in for that code, the calls do something else than they do sent a transaction each from the account as it is now: a contract can treat a caller that has code differently. What is shown is the one transaction, which is how the batch will be sent.");
+    } else if (whole.plain) b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}. The batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction: run so, on a stand-in for that code (which code is the wallet's choice), they all go through, a call relying on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction.`);
     else b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}; run as one transaction, as an account with code runs a batch, they all go through: a call relies on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction, the account making the calls in order.`);
     if (named) b.note(`Simulated on the state after ${blockText(named.number, named.time)}, in the block that followed: what the calls would have done then, not now.`);
     if (context.stateOverrides) b.warn('caution', 'state_overridden', overriddenWarning(context.stateOverrides));

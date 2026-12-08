@@ -794,11 +794,19 @@ export function inspectedWarning(inspected: NonNullable<SimulationResult['inspec
   // (A signature's stand-in asked with the other v, its twin or another message was answered as a real signature's
   // is, and nothing is said. Asked with its r and another s, arithmetic on its numbers, it can't be: said.)
   const sums = (l: (typeof inspected)[number]) => l.asked === 'numbers';
-  const told = inspected.filter(l => !l.own && (l.madeUp || sums(l) || (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY')));
-  if (!told.length) return null;
-  const grave = told.some(l => l.precompile || l.madeUp || sums(l)), by = [...new Set(told.filter(l => !grave || l.precompile || l.madeUp || sums(l)).map(l => l.by))];
-  const one = by.length === 1, who = `${one ? 'A contract this request reaches' : 'Contracts this request reaches'} (${by.slice(0, 3).map(a => shortAddress(a)).join(', ')}${by.length > 3 ? ` and ${by.length - 3} more` : ''})`;
+  // (Code that stands for code not known here, the code a wallet will give a plain account for an all-or-nothing
+  // batch: a contract that reads its hash or bytes was shown the stand-in, and what it does on reading the wallet's
+  // own isn't shown. Said apart, and with whatever else is.)
+  const unknown = inspected.filter(l => l.unknown && !l.own && !l.madeUp && (l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY'));
+  const told = inspected.filter(l => !unknown.includes(l) && !l.own && (l.madeUp || sums(l) || (l.how === 'CALL' ? l.told : l.precompile || l.how === 'EXTCODEHASH' || l.how === 'EXTCODECOPY')));
+  const named = (addresses: string[]) => `${addresses.length === 1 ? 'A contract this request reaches' : 'Contracts this request reaches'} (${addresses.slice(0, 3).map(a => shortAddress(a)).join(', ')}${addresses.length > 3 ? ` and ${addresses.length - 3} more` : ''})`;
   const at = (looks: typeof told) => [...new Set(looks.map(l => shortAddress(l.address)))].join(', ');
+  const readers = [...new Set(unknown.map(l => l.by))];
+  const notKnown = unknown.length ? `${named(readers)} read${readers.length === 1 ? 's' : ''} the code at ${at(unknown)}, which for this run is a stand-in: the batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account code of its own (EIP-7702) and running them as one transaction. Which code that is is the wallet's choice and isn't known here, so what ${readers.length === 1 ? 'the contract does' : 'they do'} on reading the wallet's own may not be what is shown.` : '';
+  if (!told.length) return unknown.length ? { severity: 'caution', message: notKnown } : null;
+  const also = notKnown && ` ${notKnown}`;
+  const grave = told.some(l => l.precompile || l.madeUp || sums(l)), by = [...new Set(told.filter(l => !grave || l.precompile || l.madeUp || sums(l)).map(l => l.by))];
+  const one = by.length === 1, who = named(by);
   if (grave) {
     const precompiles = told.filter(l => l.precompile), made = told.filter(l => l.madeUp && !l.precompile), summed = told.filter(sums);
     // (A made-up address in full: shortened, the one ecrecover is moved to reads as ecrecover's own.)
@@ -808,12 +816,12 @@ export function inspectedWarning(inspected: NonNullable<SimulationResult['inspec
     // (What arithmetic on a signature answers can't be shown before the signature exists: the run is not as it will be.)
     const shown = summed.length ? "What it was answered is the precompile's answer for the stand-in's numbers, not the one the signature will give: what is shown may not be what it does when really run."
       : `What is shown is a run in which it ${precompiles.length ? 'saw what the chain has there (no code)' : 'found what the chain has there (nothing)'}, as it will.`;
-    return { severity: 'danger', message: `${who} ${does}. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. ${shown}` };
+    return { severity: 'danger', message: `${who} ${does}. Nothing ordinary does that: it is how code tells a simulation from the real thing, to act differently when really run. ${shown}${also}` };
   }
   const reads = told.filter(l => l.how !== 'CALL'), calls = told.filter(l => l.how === 'CALL');
   const did = [reads.length && `read${one ? 's' : ''} the code at an address this simulation runs other code at (${at(reads)})`, calls.length && `call${one ? 's' : ''} a function that only a simulation's code answers so${reads.length ? '' : ', at an address this simulation runs other code at'} (${at(calls)})`].filter(Boolean).join(', and ');
   const shown = [reads.length && 'read what the chain has there', calls.length && "was answered by the chain's code there"].filter(Boolean).join(' and ');
-  return { severity: 'caution', message: `${who} ${did}: code that does so can tell a simulation from the real thing. What is shown is a run in which it ${shown}.` };
+  return { severity: 'caution', message: `${who} ${did}: code that does so can tell a simulation from the real thing. What is shown is a run in which it ${shown}.${also}` };
 }
 
 /** For results measured from balances (SimulationProbe) rather than logs. */

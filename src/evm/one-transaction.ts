@@ -149,9 +149,15 @@ export function asOneTransaction(account: string, code: string, calls: readonly 
  */
 export function asOneTransactionOfPlain(account: string, calls: readonly { to: string | null; value: bigint; data: string }[]): { data: Hex; overrides: NonNullable<SimulationRequest['stateOverrides']> } | null {
   if (calls.some(c => !c.to)) return null;
+  // The account will have code when the batch is sent, a delegation to code of the wallet's choosing: what code
+  // that reads the account's code, or follows its delegation, is shown here is the stand-in for it, there being
+  // nothing truer to show, and that it read it is told (unknownCode). Where the stand-in answers calls of the
+  // account is the simulation's alone (madeUp).
+  const delegation = `0xef0100${BATCHER.slice(2)}` as Hex, batcher = batcherCode(MOVED);
   return {
     data: batchData(calls as { to: string; value: bigint; data: string }[]),
-    overrides: { [account.toLowerCase()]: { code: `0xef0100${BATCHER.slice(2)}` }, [BATCHER]: { code: batcherCode(MOVED) }, [MOVED]: { code: accountStandInCode() } },
+    overrides: { [account.toLowerCase()]: { code: delegation, standIn: true, shownCode: delegation, unknownCode: true }, [BATCHER]: { code: batcher, standIn: true, shownCode: batcher, unknownCode: true },
+      [MOVED]: { code: accountStandInCode(), standIn: true, shownCode: '0x', madeUp: { from: [account.toLowerCase(), BATCHER], delegated: true } } },
   };
 }
 
