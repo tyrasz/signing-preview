@@ -580,6 +580,11 @@ test('A Zeal passkey owner’s stand-in: a real P-256 assertion by a passkey mad
   assert.deepEqual(form, { authenticatorData: `0x${'ac'.repeat(32)}1d00000000`, clientDataJSON: android, challengeOffset: 36 });
   const again = check(zealAssertion(challenge, form), challenge);
   assert.equal(again.json, android.replace('APvRJ3b_o37trvMyO8Py1aksI5DmiOfDx-RwCymZg7o', base64url(challenge)));
+  // The member Chrome adds to some assertions, after the others, is left out of the form: the next most likely has none.
+  const member = ',"other_keys_can_be_added_here":"do not compare clientDataJSON against a template. See https://goo.gl/yabPex"';
+  const browser = `{"type":"webauthn.get","challenge":"APvRJ3b_o37trvMyO8Py1aksI5DmiOfDx-RwCymZg7o","origin":"https://passkey.zealwallet.com","crossOrigin":false}`;
+  const lengthened = encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes' }, { type: 'uint256' }, { type: 'uint256[2]' }], [`0x${'ac'.repeat(32)}1d00000000`, stringToHex(browser.replace(/}$/, `${member}}`)), 36n, [5n, 7n]]);
+  assert.equal(zealFormIn(safeSignatures([{ owner: OWNER, contract: lengthened }]), OWNER)?.clientDataJSON, browser);
   // Not the owner's, an ECDSA owner's part, or data that isn't a Zeal assertion: no form.
   assert.equal(zealFormIn(signatures, OTHER), undefined);
   assert.equal(zealFormIn(safeSignatures([{ owner: OWNER, contract: '0x1234' }]), OWNER), undefined);
@@ -650,20 +655,32 @@ test('A Zeal passkey owner is recognized deployed (its proxy’s implementation)
   const ANDROID = 'android:apk-key-hash:agY2kcQcEUA_2HxGSV_nwMzgCrpgZ8tky1JaJwbOQSE', EP06 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', SIGNED = '0x5afe0000000000000000000000000000000051de';
   const android = { authenticatorData: `0x${'ac'.repeat(32)}1d00000000` as Hex, clientDataJSON: `{"type":"webauthn.get","challenge":"${'A'.repeat(43)}","origin":"${ANDROID}","crossOrigin":false}`, challengeOffset: 36 };
   const HANDLE_OPS_V06 = parseAbi(['function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, uint256 callGasLimit, uint256 verificationGasLimit, uint256 preVerificationGas, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas, bytes paymasterAndData, bytes signature)[] ops, address beneficiary)']);
-  const bundle = encodeFunctionData({ abi: HANDLE_OPS_V06, functionName: 'handleOps', args: [[{ sender: SIGNED, nonce: 1n, initCode: '0x', callData: '0x', callGasLimit: 0n, verificationGasLimit: 0n, preVerificationGas: 0n, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x',
-    signature: concatHex([`0x${'00'.repeat(12)}`, safeSignatures([{ owner: OWNER, contract: zealAssertion(keccak256('0x02'), android) }])]) }], BOB as Hex] });
-  const withEarlier = { rpc: { has: () => true, call: async (_: number, method: string, params: unknown[]) => {
+  const bundle = (form: typeof android) => encodeFunctionData({ abi: HANDLE_OPS_V06, functionName: 'handleOps', args: [[{ sender: SIGNED, nonce: 1n, initCode: '0x', callData: '0x', callGasLimit: 0n, verificationGasLimit: 0n, preVerificationGas: 0n, maxFeePerGas: 0n, maxPriorityFeePerGas: 0n, paymasterAndData: '0x',
+    signature: concatHex([`0x${'00'.repeat(12)}`, safeSignatures([{ owner: OWNER, contract: zealAssertion(keccak256('0x02'), form) }])]) }], BOB as Hex] });
+  const withEarlier = (form: typeof android) => ({ rpc: { has: () => true, call: async (_: number, method: string, params: unknown[]) => {
     if (method === 'eth_getStorageAt') return `0x${SIGNER.slice(2).padStart(64, '0')}`;
     if (method === 'eth_getCode') return '0x6001';
     if (method === 'eth_getBlockByNumber') return { number: '0x100' };
     if (method === 'eth_getLogs') return [{ address: EP06, topics: ['0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f', `0x${'77'.repeat(32)}`, `0x${SIGNED.slice(2).padStart(64, '0')}`], data: '0x', transactionHash: `0x${'88'.repeat(32)}` }];
-    if (method === 'eth_getTransactionByHash') return params[0] === `0x${'88'.repeat(32)}` ? { input: bundle } : null;
+    if (method === 'eth_getTransactionByHash') return params[0] === `0x${'88'.repeat(32)}` ? { input: bundle(form) } : null;
     throw new Error(method);
-  } } } as unknown as Dependencies;
-  const signedBefore = await zealStandIn(withEarlier, 10, OWNER, { safe: SIGNED, hash, singleton: SAFE_141, entryPoints: [EP06] });
-  assert.equal(signedBefore?.assumed, false);
+  } } }) as unknown as Dependencies;
+  const signedBefore = await zealStandIn(withEarlier(android), 10, OWNER, { safe: SIGNED, hash, singleton: SAFE_141, entryPoints: [EP06] });
+  assert.deepEqual([signedBefore?.assumed, signedBefore?.browser], [false, false]);
   assert.equal(originOf(signedBefore!.contract), ANDROID);
   assert.equal(challengeOf(signedBefore!.contract), hash);
+  // One signed in a browser, which Chrome had lengthened with the member it adds to about one in five: the stand-in
+  // is in the browser's form without the member (the next most likely has none; the owner's check pays about 240,000
+  // gas for it), and says a browser wrote it, for the preview to say what Chrome can add.
+  const jsonOf = (contract: Hex) => hexToString(decodeAbiParameters([{ type: 'bytes' }, { type: 'bytes' }, { type: 'uint256' }, { type: 'uint256[2]' }], contract)[1]);
+  const chrome = { ...android, clientDataJSON: `{"type":"webauthn.get","challenge":"${'A'.repeat(43)}","origin":"https://passkey.zealwallet.com","crossOrigin":false,"other_keys_can_be_added_here":"do not compare clientDataJSON against a template. See https://goo.gl/yabPex"}` };
+  const inBrowser = await zealStandIn(withEarlier(chrome), 8453, OWNER, { safe: SIGNED, hash, singleton: SAFE_141, entryPoints: [EP06] });
+  assert.deepEqual([inBrowser?.assumed, inBrowser?.browser], [false, true]);
+  assert.equal(jsonOf(inBrowser!.contract).replace(/"challenge":"[^"]*"/, '"challenge":""'), '{"type":"webauthn.get","challenge":"","origin":"https://passkey.zealwallet.com","crossOrigin":false}');
+  assert.equal(challengeOf(inBrowser!.contract), hash);
+  // (The site's form with no `crossOrigin`, as Zeal's own app signs: no browser's.)
+  const inApp = await zealStandIn(withEarlier({ ...android, clientDataJSON: `{"type":"webauthn.get","challenge":"${'A'.repeat(43)}","origin":"https://passkey.zealwallet.com"}` }), 137, OWNER, { safe: SIGNED, hash, singleton: SAFE_141, entryPoints: [EP06] });
+  assert.deepEqual([inApp?.assumed, inApp?.browser], [false, false]);
   // Another implementation (or none: an EOA owner) is not Zeal's.
   assert.equal(await zealStandIn(deps(`0x${'11'.repeat(20)}`), 1, OWNER, { safe: SAFE, hash }), null);
   assert.equal(await zealStandIn(deps(SIGNER), 1, ALICE, { safe: SAFE, hash }), null);
@@ -731,7 +748,7 @@ test('A SafeTx signed by a Zeal passkey owner: its assertion as the owner’s co
   assert.equal(hexToString(clientData).slice(Number(offset), Number(offset) + 43), base64url(HASH));
   // The preview of signing that transaction says the form was assumed, and what the other apps' forms cost.
   const p = await sign({}, d);
-  assert.ok(p.decoding.notes.some(n => /^Which of Zeal's apps this owner's passkey signs in isn't known: no earlier operation it signed for the Safe was found in the blocks the chain's node serves\. Its signature is stood in for in the form of Zeal's site \(passkey\.zealwallet\.com\), .* in its browser extension, about 223,000 more\.$/.test(n)), p.decoding.notes.join('\n'));
+  assert.ok(p.decoding.notes.some(n => /^Which of Zeal's apps this owner's passkey signs in isn't known: no earlier operation it signed for the Safe was found in the blocks the chain's node serves\. Its signature is stood in for in the form of Zeal's site \(passkey\.zealwallet\.com\), .* in a browser, whose assertions are longer, about 47,000 more, and about 290,000 more where Chrome adds the member it adds to about one assertion in five; in Zeal's browser extension, about 223,000 more\.$/.test(n)), p.decoding.notes.join('\n'));
 });
 
 test("A later call's Safe transaction that fails on its own but runs after the calls before it is a note, not a failure", async () => {

@@ -1149,10 +1149,24 @@ async function replay(item: string): Promise<void> {
   // verification in Solidity moves by thousands with the signature), short by 150,000 to 300,000 for the browser
   // extension's (223,140 on Arbitrum One). Any other origin, or gas off by anything else, is judged as any.
   const zealAssumed = p.decoding.notes.some(x => /^Which of Zeal's apps this owner's passkey signs in isn't known/.test(x));
-  const signedAt = zealAssumed ? Buffer.from(op.signature.slice(2), 'hex').toString('latin1').match(/"origin":"([\x20-\x7e]{1,200}?)"/)?.[1] : undefined;
-  if (signedAt && gasCompared && signedAt !== 'https://passkey.zealwallet.com') {
+  // The same for the form a browser signs in, which the signer's check pays for by the byte (about 2,300 gas each:
+  // src/safe-sim.ts ZEAL_DEFAULT_FORM, measured on OP Mainnet, 2026-12-08). With the site's form assumed: short by
+  // 30,000 to 65,000 for a browser's assertion (its `crossOrigin` member, 46,800), and by 230,000 to 340,000 where
+  // Chrome added the member it adds to about one in five (287,000). With a browser's form found, which the stand-in
+  // takes without that member and says so (ZEAL_CHROME_MEMBER): short by 190,000 to 290,000 where this one got it
+  // (240,100). A Base deploy so signed had come out 24% low, and nothing said why it might.
+  const zealBrowser = p.decoding.notes.some(x => /^This owner's passkey last signed in a browser\. Chrome adds a member/.test(x));
+  const clientData = zealAssumed || zealBrowser ? Buffer.from(op.signature.slice(2), 'hex').toString('latin1') : '';
+  const signedAt = clientData.match(/"origin":"([\x20-\x7e]{1,200}?)"/)?.[1], chromeMember = clientData.includes('"other_keys_can_be_added_here"');
+  if (signedAt && gasCompared) {
     const over = gasCompared.gasless ? BigInt(gasCompared.simulated) - gasCompared.actual : (BigInt(gasCompared.simulated) - gasCompared.actual) * actualGasUsed / gasCompared.actual;
-    if (signedAt.startsWith('android:apk-key-hash:') ? over >= 8_000n && over <= 60_000n : signedAt.startsWith('chrome-extension://') && over <= -150_000n && over >= -300_000n) row.zealFormAssumed = signedAt.slice(0, 80);
+    const within = (least: bigint, most: bigint) => over >= least && over <= most;
+    const site = signedAt === 'https://passkey.zealwallet.com';
+    const fits = zealAssumed
+      ? (signedAt.startsWith('android:apk-key-hash:') ? within(8_000n, 60_000n) : signedAt.startsWith('chrome-extension://') ? within(-300_000n, -150_000n)
+        : site && chromeMember ? within(-340_000n, -230_000n) : site && clientData.includes('"crossOrigin":') && within(-65_000n, -30_000n))
+      : chromeMember && within(-290_000n, -190_000n);
+    if (fits) row.zealFormAssumed = `${signedAt.slice(0, 80)}${chromeMember ? ", with Chrome's member" : ''}`;
   }
   // A fee priced on gas that isn't judged moves with it. On Arbitrum One (2026-11-24, 0xe4f79ee6…c313) such a ZeroDev
   // account paid its paymaster 0.032305 USDC where the preview, 38.7% short in gas for the verifier it didn't know
@@ -1416,7 +1430,7 @@ if (count(r => !!bg(r))) say(`  in bundles of several or relayed by a bundler's 
 if (Object.keys(skipped).length) say(`  skipped: ${Object.entries(skipped).map(([k, v]) => `${k}: ${v}`).join('; ')}`);
 for (const r of rows) {
   const issues = [!r.outcome && `outcome: simulated ${r.succeeded ? 'failing' : 'succeeding'}, the receipt ${r.succeeded ? 'succeeded' : 'failed'}${r.minedOutcome ? ` (as mined: ${r.minedOutcome})` : ''}`, !r.whole && `${r.nodeFailed ? 'not whole, the node failed it' : 'calls only'}: ${String(r.callsOnlyBecause ?? '').slice(0, 140)}`,
-    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && `${r.deferredAction ? "Modular Account v2's deferred action" : "Kernel's enable mode"}: no stand-in made (run with its signatures as they were)`, g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : r.zealFormAssumed ? ` (a Zeal passkey that signed in another of Zeal's apps than the site's, whose form the preview took and said it didn't know, ${String(r.zealFormAssumed)}: not judged)` : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
+    r.standIn === 'rejected' && `the account rejected the stand-in (${r.rejectedWhy ?? 'signer unknown'})`, r.standIn === 'as signed' && `${r.deferredAction ? "Modular Account v2's deferred action" : "Kernel's enable mode"}: no stand-in made (run with its signatures as they were)`, g(r) && Math.abs(g(r)!.percent) >= 0.5 && `gas ${g(r)!.percent}%${r.passkeyExtraKey ? " (its passkey's clientDataJSON has the key Chrome adds to some; not judged)" : r.passkeyVerifierAssumed ? " (a ZeroDev passkey wallet that verifies the other way than most on its chain, with no earlier operation in reach to show it, as the preview said: not judged)" : r.zealFormAssumed ? ` (a Zeal passkey that signed in another form than the one the preview took, saying what it didn't know and what the others cost, ${String(r.zealFormAssumed)}: not judged)` : ''}`, r.tokens === 'other' && `tokens ${JSON.stringify(r.tokenDiffs)}${r.tokensAtOwnTime ? ' (run a second after its block; the bundle a second late missed its receipt, at its own time it matches: not judged)' : ''}`,
     nat(r)?.match === 'other' && `native coin: simulated ${nat(r)!.simulated}, actual ${nat(r)!.actual}${nat(r)!.mixed ? ` (${nat(r)!.mixed})` : ''}`].filter(Boolean);
   if (issues.length) say(`    ${r.hash} (${r.kind}): ${issues.join('; ')}`);
   if (issues.length && r.digest) say(`      ${r.digest}`);

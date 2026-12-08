@@ -5,7 +5,7 @@ import { formatTimestamp, PreviewBuilder, sameAddress, shortAddress } from '../f
 import { chainName } from '../chains.ts';
 import { describeSafeTx, reportConfigChanges, safeOutcome, viaExecTransaction, type SafeExecution } from '../safe.ts';
 import { mergeOverrides, NodeFailure, simulateExecution, simulateOperation, STUB_SIGNATURE, stubSignature } from '../erc4337-sim.ts';
-import { approvalsFor, config as safeConfig, keyedOwners, keyListOwnerOf, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, thresholdSigners, zealFormAssumed, zealStandIn } from '../safe-sim.ts';
+import { approvalsFor, config as safeConfig, keyedOwners, keyListOwnerOf, readConfig, reads, safeSetupOf, safeSignatures, safeWebAuthnStub, passkeyOwnerVerifiers, thresholdSigners, ZEAL_CHROME_MEMBER, zealFormAssumed, zealStandIn } from '../safe-sim.ts';
 import { callerOverrides, decodeTransaction, warnOverridden } from '../evm/transaction.ts';
 import { unsimulated } from '../evm/effects.ts';
 import { gasDetails, nodeFailed, nonceCheck, paymasterOf, reportRun } from './user-operation.ts';
@@ -221,6 +221,8 @@ const safeOp: TypedAdapter = async (data, env) => {
         if (run && ownerContract) b.warn('info', 'safe_owner_contract', `The owner whose signature is stood in for, ${shortAddress(signingOwner!)}, is a contract: it signs through its own check (ERC-1271), of a kind not known here. The Safe takes the stand-in, an ECDSA signature, in its place, so that check isn't part of the simulation: the operation's validation will use more gas than shown, and can be refused where this isn't.`);
         // The form the owner's passkey signs in sets what its check costs, and none of its was found: said, with what the others cost.
         if (run && zeal?.assumed) b.note(zealFormAssumed(deploys));
+        // Its last assertion a browser's: Chrome adds a member to some at random, which the check pays for by the byte.
+        if (run && zeal?.browser) b.note(ZEAL_CHROME_MEMBER);
         const changes = await reportRun(run, { sender: safe, paymaster: pm.paymaster, entryPointName: known.entryPointName, signature }, chainId, env, b,
           { deploys, validation: passkey ? `with a stand-in for the owner's passkey signature (${zeal ? "a WebAuthn assertion by a passkey made up for the run, which the owner's own P-256 check is given in place of its key" : 'a WebAuthn assertion, which the P-256 verifier its passkey is checked with accepts, after running its real check'})${approvals ? rest : cosigners.length ? ` and ${cosigners.length} other owner${cosigners.length === 1 ? '\'s' : 's\''}, which ecrecover attributes to each` : ''}`
             : ownKey ? `with a stand-in for ${yours(ownKey) ? 'your' : "one of its keys'"} signature given as the owner ${shortAddress(signingOwner!)}'s, a key list (KeyListSigner) that signs for the Safe as a contract: its own check runs, and ecrecover attributes the stand-in to ${yours(ownKey) ? 'you' : 'that key'}${approvals ? rest : signing ? created : ''}`

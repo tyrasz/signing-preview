@@ -332,15 +332,20 @@ export interface ZealForm { authenticatorData: Hex; clientDataJSON: string; chal
  * an Arbitrum One SafeOp signed in the Android app, by a Safe whose operation before it was over a year back, came out
  * 52% high in the extension's form. Of 144 Zeal signers created on Arbitrum One (174 days) and Base (139 days) to
  * 2026-11-17, 71 signed their first operation from this origin (67 in this form), 71 from the Android app's, 2 from
- * the extension's. A browser's clientDataJSON can be longer (Chrome sometimes adds a member,
- * other_keys_can_be_added_here, to it), and every origin's scan with it: a Base deploy so signed (1 of the 144)
- * came out 24% low in this form.
+ * the extension's. The scans read every byte, so the check costs by the assertion's length as well, about 2,300 gas
+ * a byte: on OP Mainnet (2026-12-08, five signatures each, within 2,000 gas of one another) a signer's
+ * isValidSignature took 347,800 gas in this form (123 bytes), 394,600 with the `crossOrigin` member a browser writes
+ * (143 bytes), and 634,700 with the member Chrome adds to about one assertion in five besides
+ * (other_keys_can_be_added_here, 109 bytes; see bullbitStub in src/erc4337-sim.ts): a Base deploy so signed (1 of
+ * the 144) came out 24% low in this form.
  */
 export const ZEAL_DEFAULT_FORM: ZealForm = {
   authenticatorData: concatHex([sha256(stringToHex('passkey.zealwallet.com')), '0x1d', '0x00000000']),
   clientDataJSON: `{"type":"webauthn.get","challenge":"${'A'.repeat(43)}","origin":"https://passkey.zealwallet.com"}`, challengeOffset: 36,
 };
 const ZEAL_SIGNATURE = [{ type: 'bytes' }, { type: 'bytes' }, { type: 'uint256' }, { type: 'uint256[2]' }] as const;
+/** The member Chrome adds to some assertions' clientDataJSON, after the others. */
+const CHROME_MEMBER = /,"other_keys_can_be_added_here":"[^"]*"/;
 /**
  * A Zeal passkey's assertion of `challenge`, as its signer decodes it (abi.encode(authenticatorData, clientDataJSON,
  * challengeOffset, [r, s])), by the stand-in passkey: signed over sha256(authenticatorData || sha256(clientDataJSON)),
@@ -355,6 +360,9 @@ export function zealAssertion(challenge: Hex, form: ZealForm = ZEAL_DEFAULT_FORM
 /**
  * The form of the assertion `owner` signed as a contract in these Safe signatures (the data its static part points
  * to): undefined when it didn't, or it isn't a Zeal assertion with a 32-byte challenge in plain-ASCII clientDataJSON.
+ * Without the member Chrome adds to about one assertion in five (CHROME_MEMBER), where it had it: the next most
+ * likely has none, and the signer's check pays about 240,000 gas for it (ZEAL_DEFAULT_FORM). Before, an owner's
+ * next four operations in five were stood in for with it, that much over.
  */
 export function zealFormIn(signatures: Hex, owner: string): ZealForm | undefined {
   const hex = signatures.slice(2).toLowerCase(), size = hex.length / 2;
@@ -372,7 +380,9 @@ export function zealFormIn(signatures: Hex, owner: string): ZealForm | undefined
       const [authenticatorData, clientData, challengeOffset] = decodeAbiParameters(ZEAL_SIGNATURE, `0x${hex.slice(offset * 2 + 64, (offset + 32 + length) * 2)}`);
       const clientDataJSON = hexToString(clientData), at36 = Number(challengeOffset);
       if (!/^[\x20-\x7e]*$/.test(clientDataJSON) || authenticatorData.length < 2 + 37 * 2 || !/^[A-Za-z0-9_-]{43}"/.test(clientDataJSON.slice(at36, at36 + 44))) return undefined;
-      return { authenticatorData, clientDataJSON, challengeOffset: at36 };
+      // (The member comes after the challenge, so the challenge's place stays; one before it is left as it is.)
+      const member = CHROME_MEMBER.exec(clientDataJSON);
+      return { authenticatorData, clientDataJSON: member && member.index >= at36 + 43 ? clientDataJSON.replace(CHROME_MEMBER, '') : clientDataJSON, challengeOffset: at36 };
     } catch { return undefined; }
   }
   return undefined;
@@ -383,12 +393,13 @@ export function zealFormIn(signatures: Hex, owner: string): ZealForm | undefined
  * earlier operation through one of `entryPoints`, its signatures `signaturesAt` bytes in; else ZEAL_DEFAULT_FORM),
  * and what the run needs: zealSignerStandIn at the signer's implementation, its real code moved, warm as a
  * moved precompile is (the implementation itself stays cold, as on-chain); `assumed` where the form is the default,
- * no earlier one having been found (zealFormAssumed says so in a preview). The challenge is what the owner is asked
+ * no earlier one having been found (zealFormAssumed says so in a preview), and `browser` where the form found is one
+ * a browser wrote (ZEAL_CHROME_MEMBER says what Chrome can add to the next). The challenge is what the owner is asked
  * about: Safe 1.5.0 passes the hash itself (isValidSignature(bytes32), whose challenge is its keccak256), earlier
  * Safes the data whose hash it is (the challenge is the hash). Null when the owner is neither a deployed signer of
  * Zeal's implementation nor the signer a deploying Safe's setup creates (`initCode`), or the code can't be read.
  */
-export async function zealStandIn(deps: Dependencies, chainId: number, owner: string, opts: { safe: string; hash: Hex; singleton?: string; initCode?: string; entryPoints?: string[]; signaturesAt?: number }): Promise<{ contract: Hex; stateOverrides: NonNullable<SimulationRequest['stateOverrides']>; warm: string[]; assumed: boolean } | null> {
+export async function zealStandIn(deps: Dependencies, chainId: number, owner: string, opts: { safe: string; hash: Hex; singleton?: string; initCode?: string; entryPoints?: string[]; signaturesAt?: number }): Promise<{ contract: Hex; stateOverrides: NonNullable<SimulationRequest['stateOverrides']>; warm: string[]; assumed: boolean; browser: boolean } | null> {
   const rpc = deps.rpc;
   if (!rpc?.has(chainId)) return null;
   owner = owner.toLowerCase();
@@ -418,7 +429,9 @@ export async function zealStandIn(deps: Dependencies, chainId: number, owner: st
     if (form) break;
   }
   const challenge = singleton && SAFE_SINGLETONS[singleton.toLowerCase()]?.startsWith('Safe 1.5') ? keccak256(opts.hash) : opts.hash;
-  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED], assumed: !form };
+  return { contract: zealAssertion(challenge, form), stateOverrides: { [implementation]: { code: zealSignerStandIn(), standIn: true }, [ZEAL_SIGNER_MOVED]: { code, standIn: true } }, warm: [ZEAL_SIGNER_MOVED], assumed: !form,
+    // A form a browser wrote (a web origin, and the `crossOrigin` member browsers write): the next can be Chrome's, with its member.
+    browser: !!form && /"origin":"https:\/\//.test(form.clientDataJSON) && form.clientDataJSON.includes('"crossOrigin":') };
 }
 /**
  * What a preview says where the form of a Zeal passkey's assertion was assumed (zealStandIn's `assumed`): which of
@@ -427,7 +440,12 @@ export async function zealStandIn(deps: Dependencies, chainId: number, owner: st
  * Android app's form and 348,173 in the site's: a Safe's operation there, the owner's first in the node's reach,
  * signed in the Android app, came out 7.9% over its receipt in the site's form).
  */
-export const zealFormAssumed = (deploys: boolean) => `Which of Zeal's apps this owner's passkey signs in isn't known: ${deploys ? 'the Safe is being deployed' : "no earlier operation it signed for the Safe was found in the blocks the chain's node serves"}. Its signature is stood in for in the form of Zeal's site (passkey.zealwallet.com), as about half of Zeal's passkeys sign their first operation. The owner's check costs by the form: signed in Zeal's Android app, the operation takes about 16,000 to 36,000 gas less than shown; in its browser extension, about 223,000 more.`;
+export const zealFormAssumed = (deploys: boolean) => `Which of Zeal's apps this owner's passkey signs in isn't known: ${deploys ? 'the Safe is being deployed' : "no earlier operation it signed for the Safe was found in the blocks the chain's node serves"}. Its signature is stood in for in the form of Zeal's site (passkey.zealwallet.com), as about half of Zeal's passkeys sign their first operation. The owner's check costs by the form: signed in Zeal's Android app, the operation takes about 16,000 to 36,000 gas less than shown; in a browser, whose assertions are longer, about 47,000 more, and about 290,000 more where Chrome adds the member it adds to about one assertion in five; in Zeal's browser extension, about 223,000 more.`;
+/**
+ * What a preview says where a Zeal passkey's last assertion was a browser's (zealStandIn's `browser`): Chrome adds
+ * its member to about one in five, at random, and the stand-in has none (zealFormIn).
+ */
+export const ZEAL_CHROME_MEMBER = "This owner's passkey last signed in a browser. Chrome adds a member to about one in five of the assertions it makes (other_keys_can_be_added_here), and the owner's check reads every byte of an assertion: if this one gets the member, the operation takes about 240,000 gas more than shown.";
 /** The EntryPoints whose operations a Safe's 4337 modules run (v0.6 for Safe4337Module v0.2.0, Zeal's; v0.7 for v0.3.0), where its owner's last assertion is looked for. */
 const SAFE_OP_ENTRY_POINTS = ['0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789', '0x0000000071727de22e5e9d8baf0edac6f37da032'];
 
