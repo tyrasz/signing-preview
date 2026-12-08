@@ -145,6 +145,29 @@ test("Past 400 earlier transactions, a replay keeps those that logged the bundle
   assert.deepEqual(keptEarlier(earlier.slice(0, 3), receipts, own, 400), [0, 1, 2]);
 });
 
+test("An operation that failed on the chain logged nothing of what it called: the preview's run says which earlier transactions to keep", () => {
+  // Ethereum, block 26,587,092 (2026-12-08): the operation's bundle was its 837th transaction, a mint of one of a
+  // SeaDrop collection, which failed on the chain. The 295th, 301st and 353rd had minted the collection's last
+  // thirteen, each logging SeaDrop's SeaDropMint; the 264th and 356th moved tokens of it between holders. The
+  // bundle's receipt holds the EntryPoint's three events and no other, so by it alone the last 400 ran first, the
+  // collection had tokens left, and the preview (and the operation as mined) went through.
+  const SEADROP = '0x00005ea00ac477b1030ce78506496e8c2de24bf5', NFT = '0xcd7abef19e678f755367280f0b8db6e80cda702e', EP = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789';
+  const MINTED = '0xe90cf9cc0a552cf52ea6ff74ece0f1c8ae8cc9ad630d3181f55ac43ca076b7d6', ZERO = '0x0000000000000000000000000000000000000000';
+  const event = (address: string, topic: string): Log => ({ address, topics: [topic], data: '0x' });
+  const earlier = Array.from({ length: 836 }, (_, i) => ({ hash: `0x${i.toString(16).padStart(64, '0')}` }));
+  const receipts = new Map(earlier.map(t => [t.hash, { logs: [] as Log[] }]));
+  for (const [i, minted] of [[294, 10], [300, 2], [352, 1]]) receipts.get(earlier[i].hash)!.logs.push(...Array.from({ length: minted }, () => transfer(NFT, ZERO, OTHER, 1n)), event(SEADROP, MINTED));
+  for (const i of [263, 355]) receipts.get(earlier[i].hash)!.logs.push(transfer(NFT, OTHER, ACCOUNT, 1n));
+  const receipt = ['0xbb47ee3e183a558b1a2ff0874b079f3fc5478b7454eacf2bfc5af2ff5878f972', '0x1c4fada7374c0a9ee8841fc38afe82932dc0f8e69012e927f061a8bae611a201', '0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f'].map(topic => event(EP, topic));
+  const byReceipt = keptEarlier(earlier, receipts, receipt, 400);
+  assert.deepEqual([byReceipt.length, byReceipt[0], byReceipt.at(-1)], [400, 436, 835]);
+  // The preview's run logs the mint: the three that logged it from SeaDrop are kept, and the latest 397 others. Not
+  // the two that moved the collection's tokens: a Transfer is any transaction's that moves the token.
+  const run = [transfer(NFT, ZERO, ACCOUNT, 1n), event(SEADROP, MINTED)];
+  const byRun = keptEarlier(earlier, receipts, [...receipt, ...run], 400);
+  assert.deepEqual([byRun.length, byRun.slice(0, 4), byRun.at(-1)], [400, [294, 300, 352, 439], 835]);
+});
+
 test("A balance that time alone wears away is read, before the transaction, at the time of the transaction's block", async () => {
   // Inverse FiRM's borrowing-rights token (DBR): a debt wears the balance away by the second, and the token logs
   // what was worn away as burned at the borrower's next movement. A batch on Ethereum (2026-11-24, 0x5c20ffdd…4055)

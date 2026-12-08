@@ -371,7 +371,7 @@ const blockReceipts = (number: Hex) => {
   if (!BLOCK_RECEIPTS.has(number)) { BLOCK_RECEIPTS.set(number, call('eth_getBlockReceipts', [number])); if (BLOCK_RECEIPTS.size > 64) BLOCK_RECEIPTS.delete(BLOCK_RECEIPTS.keys().next().value!); }
   return BLOCK_RECEIPTS.get(number)!;
 };
-async function replay(item: string): Promise<void> {
+async function replay(item: string, alsoBy: readonly Log[] = []): Promise<void> {
   // An item is a bundle transaction's hash, or `hash#i` for its i-th operation.
   const [hash, at] = item.split('#');
   const tx = await call<{ from: string; to: string | null; input: Hex; gas: Hex; transactionIndex: Hex; blockNumber: Hex; authorizationList?: NonNullable<SimulationRequest['authorizationList']> }>('eth_getTransactionByHash', [hash]);
@@ -413,11 +413,13 @@ async function replay(item: string): Promise<void> {
   // At most 400 of them run (the harness's room for one simulated block, since its first runs): those that logged
   // what the bundle logs from the same contracts, an earlier trade in the pool an operation swaps through, and the
   // latest of the others (keptEarlier). How many were left out is reported.
+  // (`alsoBy`: and those that logged what the preview's own run logs, where this is the operation's second replay:
+  // see the outcome, below.)
   const all = PREFIX ? block.transactions.slice(0, Number(tx.transactionIndex)).filter(t => !SYSTEM.has(t.type) || t.from.toLowerCase() === L1_INFO_DEPOSITOR) : [];
-  let earlier = all;
+  let earlier = all, earlierReceipts: Map<string, { logs: Log[] }> | undefined;
   if (all.length > 400) {
-    const receipts = new Map((await blockReceipts(r.blockNumber).catch(() => [])).map(x => [x.transactionHash.toLowerCase(), x]));
-    earlier = keptEarlier(all, receipts, r.logs ?? [], 400).map(i => all[i]);
+    const receipts = earlierReceipts = new Map((await blockReceipts(r.blockNumber).catch(() => [])).map(x => [x.transactionHash.toLowerCase(), x]));
+    earlier = keptEarlier(all, receipts, [...(r.logs ?? []), ...alsoBy], 400).map(i => all[i]);
   }
   const leftOut = all.length - earlier.length;
   const before: SimulationRequest[] = earlier
@@ -892,6 +894,20 @@ async function replay(item: string): Promise<void> {
   const whole = p.decoding.notes.some(x => /whole operation was simulated/.test(x));
   const unread = p.decoding.notes.map(x => /the balances couldn't be read after it: (.*)\); the final result/.exec(x)?.[1]).find(Boolean);
   const reverts = p.warnings.some(w => ['userop_execution_reverts', 'userop_postop_reverts', 'safe_tx_reverts'].includes(w.code));
+  // An outcome the receipt doesn't share, of an operation replayed after part of its block: which of the block's
+  // earlier transactions ran first was chosen by what the bundle's receipt logs (keptEarlier), and an operation that
+  // failed on the chain logged nothing of the contracts it called. Where the preview's run logs events that
+  // transactions left out logged too, from the same contracts, the operation is replayed once more with those kept
+  // as well. On Ethereum (2026-12-08, block 26587092) an operation 837th in its block previewed as minting one of a
+  // SeaDrop collection for 0.02 ETH, and failed on the chain: the block's 295th, 301st and 353rd transactions had
+  // minted the collection's last thirteen (ids 988 to 1000), each logging SeaDrop's SeaDropMint, and the last 400
+  // hold none of them. The operation as mined went through on that state too.
+  if (whole && succeeded === reverts && leftOut && !alsoBy.length && earlierReceipts) {
+    // (The run the preview shows, and its events: keptRun.)
+    keptRun(p);
+    const kept = new Set(earlier.map(t => t.hash.toLowerCase())), logged = ranLogs ?? [];
+    if (keptEarlier(all, earlierReceipts, [...(r.logs ?? []), ...logged], 400).some(i => !kept.has(all[i].hash.toLowerCase()))) return replay(item, logged);
+  }
   const rejected = p.warnings.find(w => w.code === 'userop_rejected')?.message;
   const fallbackNote = p.decoding.notes.find(x => /validation reverts on a stand-in/.test(x));
   const nodeFailed = whole ? undefined : nodeFailure(p);
@@ -1064,7 +1080,7 @@ async function replay(item: string): Promise<void> {
     }
   }
   rows.push({
-    hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x) || STAND_IN_NOT_TAKEN.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
+    hash, block: n, kind, sender, ...(relayed && { relayedBy: relayed }), ...(ops.length > 1 && { bundle: { size: ops.length, index } }), signersTried: tried, ...(prefixDropped && { prefix: `dropped: ${prefixDropped}` }), ...(leftOut && !prefixDropped && !state && { leftOut }), ...(alsoBy.length && leftOut && !prefixDropped && !state && { keptByRun: true }), ...(prefixUnpriced && !prefixDropped && { prefixUnpriced }), ...(node.roomGiven && !prefixDropped && !prefixUnpriced && { earlierRoomy: node.roomGiven }), outcome: succeeded === !reverts, ...(minedOutcome && { minedOutcome }), succeeded, whole, standIn: whole ? (p.decoding.notes.some(x => STAND_IN_REJECTED.test(x) || STAND_IN_NOT_TAKEN.test(x)) ? 'rejected' : walletStub ? (p.decoding.notes.some(x => /in the form of the wallet's own|in the account's own form|in the form of the signer's last signature/.test(x)) ? 'validated' : 'as signed') : supplied && !enabling(p) ? 'as signed' : 'validated') : undefined,
     ...(supplied && !walletStub && !deferred && { enableMode: ENABLE_DUMMIES ? 'dummies' : 'signed' }), ...(deferred && { deferredAction: true }), ...(earlierOnLess && { earlierOnLess: true }), ...(walletStub && { walletStub: true }), ...(session && { session, sessionValidator }), ...(ownSimple && { meeOwner: true }),
     // Where the account rejected the stand-in, who the preview says signs it instead (the stand-in's own reason).
     ...(whole && rejectedWhy(p) && { rejectedWhy: rejectedWhy(p) }),
@@ -1411,7 +1427,7 @@ const range = [...blocks].sort((a, b) => a - b);
 console.log('');
 say(`${rows.length} operations (${count(r => !bundled(r))} alone in their bundle, ${count(bundled)} in bundles of several) of EntryPoint v${VERSION} on ${chainName(CHAIN)}${range.length ? ` (blocks ${range[0]}-${range.at(-1)})` : ''}, replayed on the state before them${PREFIX ? ' (after their block\'s earlier transactions)' : ''}:`);
 if (PREFIX && count(r => !!r.prefix)) say(`  (for ${count(r => !!r.prefix)}, without the block's earlier transactions: ${[...new Set(rows.filter(r => r.prefix).map(r => String(r.prefix).replace(/^dropped: /, '')))].join('; or ')})`);
-if (PREFIX && count(r => !!r.leftOut)) say(`  (for ${count(r => !!r.leftOut)}, of more than 400 earlier transactions in the block only the last 400 and those that logged the bundle's contracts' events ran first: ${rows.reduce((sum, r) => sum + Number(r.leftOut ?? 0), 0)} left out)`);
+if (PREFIX && count(r => !!r.leftOut)) say(`  (for ${count(r => !!r.leftOut)}, of more than 400 earlier transactions in the block only the last 400 and those that logged the bundle's contracts' events ran first: ${rows.reduce((sum, r) => sum + Number(r.leftOut ?? 0), 0)} left out${count(r => !!r.keptByRun) ? `; ${count(r => !!r.keptByRun)} of them replayed once more, on an outcome that wasn't the receipt's, with those that logged what the preview's run logs kept too` : ''})`);
 if (PREFIX && count(r => !!r.prefixUnpriced)) say(`  (for ${count(r => !!r.prefixUnpriced)}, the block's earlier transactions ran without their gas limits and prices: with the signature's stand-ins in place one of them couldn't pay on its own limit)`);
 if (PREFIX && count(r => !!r.earlierRoomy)) say(`  (for ${count(r => !!r.earlierRoomy)}, earlier transactions of the block that the signature's stand-ins made fail on their own gas limits were given gas for them: ${rows.reduce((sum, r) => sum + Number(r.earlierRoomy ?? 0), 0)})`);
 say(`  outcome ${count(r => r.outcome === true)}/${rows.length} | ran whole ${count(r => r.whole === true)} (the stand-in validated for ${count(r => r.standIn === 'validated')}) | not simulated at all (the node refused) ${count(r => !!r.notSimulated)} | not whole, the node failed it ${count(r => !!r.nodeFailed)} | SafeOps ${count(r => r.kind === 'SafeOp')}`);
