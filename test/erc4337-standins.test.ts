@@ -38,8 +38,14 @@ const deps: Dependencies = {
 };
 const sendUsdc = call('execute', [usdc, 0n, call('transfer', [BOB, 50_000_000n])]);
 const operation = (m: Record<string, unknown>) => ({ nonce: '0x0', callData: sendUsdc, callGasLimit: '0x30d40', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00', ...m });
-const preview = (op: Record<string, unknown>, signer: string): Promise<Preview> =>
-  previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), signer] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, deps);
+const preview = (op: Record<string, unknown>, signer: string, d = deps): Promise<Preview> =>
+  previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), signer] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, d);
+/** A run in which every 32 random bytes drawn begin with `first`: a stand-in signature's first byte, chosen. */
+const drawing = async <T>(first: number, run: () => Promise<T>): Promise<T> => {
+  const real = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+  Object.defineProperty(globalThis.crypto, 'getRandomValues', { configurable: true, value: <A extends ArrayBufferView>(a: A): A => { real(a as never); if (a instanceof Uint8Array && a.length === 32) a[0] = first; return a; } });
+  try { return await run(); } finally { delete (globalThis.crypto as { getRandomValues?: unknown }).getRandomValues; }
+};
 const usdcChange = (p: Preview) => p.assetChanges.filter(c => c.symbol === 'USDC').map(c => `${c.direction} ${c.amount}`);
 const wholeNote = (p: Preview) => p.decoding.notes.find(n => /whole operation was simulated/.test(n)) ?? p.decoding.notes.join(' | ');
 const funded = async (account: string) => { await chain.exec(usdc, call('mint', [account, 100_000_000n])); await chain.setBalance(account, E); };
@@ -146,9 +152,19 @@ test('A Send account’s operation runs whole: the stand-in’s assertion passes
   assert.deepEqual(usdcChange(p), ['out 50']);
   // Asked by an Ethereum key, which isn't one of its keys: the plain stand-in, which the account refuses, and the note
   // says who signs (not a passkey's assertion validating for any signer).
-  const q = await preview(operation({ sender: send }), BOB);
+  // (The stand-in's numbers are each run's own, random, and this account reads a signature's first byte as its
+  // version: 1 is an assertion's, whose decoding a key's signature then fails. One draw in 256 begins so, as a
+  // signature of the key's own would as often, and this test failed in CI on it once, 2026-12-09. Each case is
+  // asked for here: a first byte that isn't 1, and one that is.)
+  const q = await drawing(0x7f, () => preview(operation({ sender: send }), BOB));
   assert.match(wholeNote(q), /ecrecover attributes it to the signer, but the account doesn't accept it as theirs \(Send's account is signed by its passkeys \(a passkey wallet signs as the account itself\), and the signer asked isn't the account\)/);
   assert.deepEqual(usdcChange(q), ['out 50']);
+  // Beginning with the 1: the account's validation reverts on what it takes for an assertion. The preview says the
+  // same of who signs, and shows what the calls do.
+  const one = await drawing(1, () => preview(operation({ sender: send }), BOB));
+  assert.match(one.decoding.notes.join(' | '), /The account's validation reverts on a stand-in for the signature \(AA23 reverted\): Send's account is signed by its passkeys \(a passkey wallet signs as the account itself\), and the signer asked isn't the account, so only its calls were simulated\./);
+  assert.deepEqual(usdcChange(one), ['out 50']);
+  assert.equal(typeof globalThis.crypto.getRandomValues, 'function');
 });
 
 test('The SmartSession module an operation’s nonce names, whatever the account puts around it', () => {
