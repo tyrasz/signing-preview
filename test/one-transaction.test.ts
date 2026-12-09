@@ -3,7 +3,8 @@
 // previewed as failing (src/evm/one-transaction.ts). Against a local EVM (test/evm-chain.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { encodeFunctionData, parseAbi, type Hex } from 'viem';
+import { encodeFunctionData, hexToBytes, parseAbi, type Hex } from 'viem';
+import { createAddressFromString } from '@ethereumjs/util';
 import { previewRequest } from '../src/preview.ts';
 import { StaticTokenRegistry } from '../src/chains.ts';
 import { ForkSimulator } from '../src/fork-simulator.ts';
@@ -172,4 +173,74 @@ test('A payment made to the account on a transfer’s 2,300 gas still reaches it
   assert.deepEqual([whole.status, whole.transfers.filter(t => t.asset === 'native').map(t => [t.to, t.raw])], ['success', [[HOLDER, 1n]]]);
   // And first in the batch, before anything else was handed on.
   assert.equal((await one([withdraw, calls[0], calls[2]], code, HOLDER))!.status, 'success');
+});
+
+test("An account whose code is a proxy takes a payment on a transfer's 2,300 gas when its own code makes the call, and a batch of one call is run so too", async () => {
+  // On Ethereum (2026-12-09) an account running Coinbase's EIP-7702 proxy unwrapped 0.0324 WETH in a batch of one
+  // call, mined going through, and was previewed "expected to fail: execution reverted". The proxy reads its
+  // implementation's address from the account's storage and hands on to it: cold, the read (2,100) and the hand-on
+  // (2,600) each take more than the 2,300 gas a transfer carries, so the payment fails in a transaction straight
+  // from the account to the wrapped coin, as that one would on the chain. When the account's own code makes the
+  // call, it ran through the proxy first and both are warm. (Measured on the latest state for that account: the
+  // payment fits only with the proxy, the account's implementation slot and the implementation all warm.)
+  const PAYER = '0x0000000000000000000000000000000000ba1e13', IMPLEMENTATION = '0x00000000000000000000000000000000007a4e51', PROXY = '0x0000000000000000000000000000000000c0b0a5', HOLDER = '0x00000000000000000000000000000000000a11d0';
+  const SLOT = '0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc';
+  // The payer, as in the test above. The implementation takes coin and anything else (it stops). The proxy:
+  //   calldatacopy(0, 0, calldatasize); ok = delegatecall(gas, sload(SLOT), 0, calldatasize, 0, 0);
+  //   returndatacopy(0, 0, returndatasize); if (ok) return(0, returndatasize) else revert(0, returndatasize)
+  await chain.putCode(PAYER, '0x60006000600060006001336000f160165760006000fd5b00');
+  await chain.putCode(IMPLEMENTATION, '0x00');
+  await chain.putCode(PROXY, `0x366000600037600060003660007f${SLOT.slice(2)}545af43d600060003e603e573d6000fd5b3d6000f3`);
+  const code = `0xef0100${PROXY.slice(2)}` as Hex;
+  await chain.putCode(HOLDER, code);
+  await chain.evm.stateManager.putStorage(createAddressFromString(HOLDER), hexToBytes(SLOT), hexToBytes(IMPLEMENTATION as Hex));
+  await chain.setBalance(PAYER, 10n ** 18n);
+  await chain.setBalance(HOLDER, 10n ** 18n);
+  const withdraw = { to: PAYER, value: 0n, data: '0x' };
+  // A transaction straight from the account to the payer: the payment doesn't reach the account's code.
+  assert.equal((await sim.simulate({ chainId: 1, from: HOLDER, to: PAYER, data: '0x', value: 0n }))!.status, 'reverted');
+  // As the one transaction: paid, 1 wei in. Between calls that need it to be one, and first in the batch.
+  const whole = (await one([calls[0], withdraw, calls[2]], code, HOLDER))!;
+  assert.deepEqual([whole.status, whole.transfers.filter(t => t.asset === 'native').map(t => [t.to, t.raw])], ['success', [[HOLDER, 1n]]]);
+  assert.equal((await one([withdraw, calls[0], calls[2]], code, HOLDER))!.status, 'success');
+  assert.equal((await one([withdraw], code, HOLDER))!.status, 'success');
+  // What the load-up call can't do: change anything. An implementation that logs when it is paid fails it (a log in
+  // a call that may change nothing), is cold again, and the payment fails as it did; the batch is what it was.
+  const LOGS = '0x00000000000000000000000000000000007a4e52', LOGGER = '0x00000000000000000000000000000000000a11d1';
+  await chain.putCode(LOGS, '0x60006000a000');
+  await chain.putCode(LOGGER, code);
+  await chain.evm.stateManager.putStorage(createAddressFromString(LOGGER), hexToBytes(SLOT), hexToBytes(LOGS as Hex));
+  await chain.setBalance(LOGGER, 10n ** 18n);
+  assert.equal((await one([withdraw], code, LOGGER))!.status, 'reverted');
+
+  const deps: Dependencies = { tokens: new StaticTokenRegistry(), simulator: new RpcSimulator({ 1: URL_ }, { fetchImpl: chain.fetchImpl, fork: sim }), rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
+    const r = await chain.fetchImpl(URL_, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: m, params: p }) });
+    const j = await r.json() as { result?: unknown; error?: { message: string } };
+    if (j.error) throw new Error(j.error.message);
+    return j.result;
+  } } };
+  const send = (cs: typeof calls, from: string, atomicRequired = false) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x1', from, atomicRequired, calls: cs.map(c => ({ to: c.to, data: c.data, value: `0x${c.value.toString(16)}` })) }] }, { now: NOW }, deps);
+  // The batch of one call: it was "The transaction is expected to fail", a danger. Shown as the account's own code
+  // makes it, with what it pays the account, and a caution that says how it fails sent the other way.
+  const p = await send([withdraw], HOLDER);
+  assert.deepEqual([p.simulation?.status, p.attention], ['success', 'caution'], JSON.stringify([p.simulation, p.warnings]));
+  assert.match(p.simulation?.source ?? '', /the call as the account's own code makes it$/);
+  assert.ok(!codes(p).includes('simulation_reverted') && !codes(p).includes('batch_will_fail'), codes(p).join());
+  assert.deepEqual(p.assetChanges.map(c => [c.asset, c.direction, c.raw, c.basis]), [['native', 'in', '1', 'simulated_state']], JSON.stringify(p.assetChanges));
+  assert.match(p.decoding.notes.join(' '), /Sent as a transaction of its own, straight from your account to 0x0000…1e13, the call fails; made by your account's own code, as a batch from an account with code is sent \(one transaction, the account calling itself\), it goes through\. What is shown is of that transaction\./);
+  assert.match(p.warnings.find(w => w.code === 'batch_call_fails_alone')?.message ?? '', /^This call goes through when your account's own code makes it, .* Sent instead as a plain transaction from your account to 0x0000…1e13, it fails: .* Which of the two your wallet does with a batch of one call isn't known here\.$/);
+  // In a batch of several it is one transaction for sure: shown so, with no caution of this kind.
+  const several = await send([calls[0], withdraw, calls[2]], HOLDER);
+  assert.deepEqual([several.simulation?.status, codes(several).includes('batch_call_fails_alone')], ['success', false], JSON.stringify([several.simulation, several.warnings]));
+  assert.match(several.simulation?.source ?? '', /3 calls as one transaction$/);
+  // A single call that fails either way is the failure it was, and one that goes through alone is shown as it ran.
+  const fails = await send([calls[2]], HOLDER);
+  assert.deepEqual([fails.simulation?.status, codes(fails).includes('simulation_reverted'), codes(fails).includes('batch_call_fails_alone')], ['reverted', true, false], JSON.stringify(fails.warnings));
+  const fine = await send([calls[0]], HOLDER);
+  assert.deepEqual([fine.simulation?.status, codes(fine).includes('batch_call_fails_alone'), /as the account's own code/.test(fine.simulation?.source ?? '')], ['success', false, false]);
+  // A plain account's single call is a transaction of its own, whatever the batch asks: nothing is run again.
+  const PLAIN = '0x00000000000000000000000000000000000b0b01';
+  await chain.setBalance(PLAIN, 10n ** 18n);
+  const plain = await send([calls[2]], PLAIN, true);
+  assert.deepEqual([plain.simulation?.status, codes(plain).includes('batch_call_fails_alone'), /as one transaction|own code makes it/.test(plain.simulation?.source ?? '')], ['reverted', false, false]);
 });

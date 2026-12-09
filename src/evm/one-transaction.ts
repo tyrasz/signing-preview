@@ -45,7 +45,7 @@ export const SELECTOR = '5b5c7a01';
 type Op = number | { push: string } | { label: string } | { jump: string } | { jumpi: string };
 const O = { STOP: 0x00, ADD: 0x01, GT: 0x11, EQ: 0x14, ISZERO: 0x15, SHL: 0x1b, SHR: 0x1c, ADDRESS: 0x30, CALLER: 0x33, CALLDATALOAD: 0x35, CALLDATASIZE: 0x36, CALLDATACOPY: 0x37, EXTCODESIZE: 0x3b, POP: 0x50,
   RETURNDATASIZE: 0x3d, RETURNDATACOPY: 0x3e, MLOAD: 0x51, MSTORE: 0x52, GAS: 0x5a, JUMPDEST: 0x5b, DUP1: 0x80, DUP3: 0x82, DUP6: 0x85, DUP7: 0x86, CALL: 0xf1, RETURN: 0xf3,
-  DELEGATECALL: 0xf4, REVERT: 0xfd } as const;
+  DELEGATECALL: 0xf4, STATICCALL: 0xfa, REVERT: 0xfd } as const;
 const p = (hex: string): Op => ({ push: hex });
 
 /** Bytes from opcodes, pushes and labels (a jump is a PUSH2 of its label's place, then JUMP or JUMPI). */
@@ -78,6 +78,16 @@ export function batcherCode(real: string): Hex {
     // account on the 2,300 gas of a transfer (a wrapped coin's withdraw) still fits. Cold, the hand-on alone took
     // 2,600, and a batch of open, withdraw, close stayed "expected to fail".
     p(real.slice(2).toLowerCase().padStart(40, '0')), O.EXTCODESIZE, O.POP,
+    // And what a payment to the account loads is loaded once too: the account is called with nothing, as coin sent
+    // to it arrives, in a call that can change nothing (STATICCALL, on 50,000 gas). An account's code that is a
+    // proxy reads its implementation's address from the account's storage and hands on to it, and the account's
+    // own batch, which ran through the same proxy to make the calls, has both warm by then. Here the batching code
+    // makes the calls, and they were cold: the proxy's read (2,100) and its hand-on (2,600) each took more than a
+    // transfer's 2,300, and a wrapped coin's withdraw failed in the one transaction that was mined going through
+    // (Ethereum, 2026-12-09: Coinbase's EIP-7702 proxy; measured on the latest state, the payment fits only with
+    // the proxy, the account's implementation slot and the implementation all warm). An account whose code takes
+    // no coin, or logs when it does, fails this call, and what the call touched is cold again, as it was.
+    p('00'), p('00'), p('00'), p('00'), O.ADDRESS, p('c350'), O.STATICCALL, O.POP,
     p('04'), p('20'), O.MSTORE,
     { label: 'loop' },
     p('20'), O.MLOAD,                                             // [place]

@@ -363,10 +363,11 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   // Decoded first: decoders name tokens the calls change without mentioning them, which state-reading simulators need.
   const decoded: Decoded[] = [];
   // (Where a call with the suffix reads as nothing, as a strict ABI decoder may, it is read as the dApp gave it.)
-  for (const [i, tx] of txs.entries()) {
-    const d = await decodeTransaction(tx, deps, context);
-    decoded.push(d.status === 'opaque' && tx !== given[i] ? await decodeTransaction(given[i], deps, context).then(g => g.status === 'opaque' ? d : g) : d);
-  }
+  const decodeCall = async (i: number): Promise<Decoded> => {
+    const d = await decodeTransaction(txs[i], deps, context);
+    return d.status === 'opaque' && txs[i] !== given[i] ? decodeTransaction(given[i], deps, context).then(g => g.status === 'opaque' ? d : g) : d;
+  };
+  for (const i of txs.keys()) decoded.push(await decodeCall(i));
 
   // The accounts the calls have act in the sender's place or hand calls on to (Decoded.account, Decoded.actors).
   const acting = [...new Set(decoded.flatMap(d => [...(d.account ? [d.account] : []), ...(d.actors ?? [])]).map(a => a.toLowerCase()))].filter(a => !txs.some(t => t.from.toLowerCase() === a));
@@ -397,6 +398,80 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   /** Calls with no result of their own in `results`: the ones withoutRefused didn't get to. */
   let unlooked: number[] = [];
   let named: Pinned | undefined;
+  /**
+   * The calls as the one transaction the sender's code makes of them (src/evm/one-transaction.ts). `each`: their
+   * results run a transaction each; `unpriced`: those as first run, at no price, where the two are to be compared.
+   * Where the one transaction is what the batch does, it is what is shown (`whole`); where an all-or-nothing batch
+   * fails as one, that is kept (`asOneFails`). `withCode`: only for an account that has code.
+   */
+  const runAsOne = async (each: SimulationResult[], unpriced: SimulationResult[] | undefined, requests: SimulationRequest[], at: SimulationRequest['at'], withCode = false): Promise<void> => {
+    // A batch an account with code runs is one transaction, and what a call leaves for the transaction's length
+    // the next one finds: where a call fails run one transaction each, they are run as the one they are.
+    const failing = each.findIndex(r => r.status === 'reverted'), simulator = deps.simulator;
+    // A plain account (no code) sends its calls a transaction each, as they were run above, unless the batch
+    // must be all or nothing: a wallet makes that of them by giving the account code (EIP-7702) and running
+    // them as one transaction. So such a batch is run as one too, on a stand-in for that code: where it fails
+    // a transaction each and goes through as one, the one is what it does; where it goes through a transaction
+    // each and fails as one (a contract that takes no caller with code), that is said.
+    if (!simulator || !(failing !== -1 || batch.atomicRequired) || !txs.every(t => t.to && t.from === txs[0].from) || !deps.rpc?.has(txs[0].chainId)) return;
+    try {
+      // (As the run has it: on the block it is of, and what the caller's state overrides put there.)
+      const given = Object.entries(context.stateOverrides ?? {}).find(([address]) => address.toLowerCase() === txs[0].from.toLowerCase())?.[1]?.code;
+      const code = given ?? await deps.rpc.call(txs[0].chainId, 'eth_getCode', [txs[0].from, named ? `0x${named.number.toString(16)}` : 'latest']);
+      const plain = code === '0x';
+      if (plain && withCode) return;
+      const one = typeof code !== 'string' ? null : !plain ? (failing !== -1 ? asOneTransaction(txs[0].from, code, txs) : null) : batch.atomicRequired ? asOneTransactionOfPlain(txs[0].from, txs) : null;
+      if (one) {
+        const watch = [...new Set(requests.flatMap(q => q.watch ?? []))], gas = txs.every(t => t.gas !== undefined) ? txs.reduce((sum, t) => sum + t.gas!, 0n) : undefined;
+        const request: SimulationRequest = { chainId: txs[0].chainId, from: txs[0].from, to: txs[0].from, data: one.data, value: 0n, ...(watch.length && { watch }), ...(gas !== undefined && { gas }), ...(at && { at }),
+          stateOverrides: { ...context.stateOverrides, ...one.overrides, [txs[0].from.toLowerCase()]: { ...context.stateOverrides?.[txs[0].from.toLowerCase()], ...one.overrides[txs[0].from.toLowerCase()] } } };
+        const result = await simulator.simulate(request);
+        const differ = (x: SimulationResult, y: SimulationResult) => [txs[0].from, ...acting].some(account => effectOf(x, account) !== effectOf(y, account));
+        // The one transaction once more, at the price it would pay now, as the calls in order are run. (Null
+        // where there is no price, the node refused the run, or it saw less than the first.)
+        const repriced = async (result: SimulationResult) => {
+          if (result.gasUsed === undefined) return null;
+          try {
+            const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
+            const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), ...(gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
+            const again = at_ && await simulator.simulate(at_);
+            return price && at_ && again && !again.limited && !again.refused && !(again.stateReadError && !result.stateReadError) ? { price, request: at_, result: again } : null;
+          } catch { return null; /* the node refused the priced run: the first stands */ }
+        };
+        const fails = (result: SimulationResult) => { const failed = failedCall(result.returnData); return { ...(failed && failed.index < txs.length && { call: failed.index + 1 }), reason: failed ? decodeRevert(failed.data) : result.revertReason }; };
+        // The one transaction is what is shown (`failed`: the call that fails run a transaction each, or -1):
+        // at the price it would pay where that changes what it does.
+        const shown = async (result: SimulationResult, failed: number) => {
+          whole = { result, failed, ...(failed !== -1 && { reason: each[failed].revertReason }), ...(plain && { plain }) }; ran = [request];
+          const again = await repriced(result);
+          if (again?.result.status === 'success' && differ(again.result, result)) { whole = { ...whole, result: again.result }; priced = again.price; ran = [again.request]; }
+        };
+        if (failing !== -1) {
+          if (result?.status === 'success' && !result.limited && !result.refused) await shown(result, failing);
+        } else if (result?.status === 'reverted' && !result.limited && !result.refused) {
+          asOneFails = fails(result);
+        } else if (result?.status === 'success' && !result.limited && !result.refused && !(result.stateReadError && !each[0]?.stateReadError) && unpriced) {
+          // They go through either way. Where they don't do the same for the account (a contract that treats
+          // a caller with code differently: it was shown one with none, in a preview of a batch that will be
+          // sent from one that has), the one transaction is the batch as it will be sent, and is what is shown.
+          // Like is compared with like: both at no price, as each was first run; and where they differ there,
+          // or the calls in order are shown at the price they would pay (what they do depends on it), the
+          // one transaction at that price with them at it.
+          const together = (rs: SimulationResult[]): SimulationResult => ({ ...rs[0], status: 'success', transfers: rs.flatMap(r => r.transfers), nftTransfers: rs.flatMap(r => r.nftTransfers ?? []), approvals: rs.flatMap(r => r.approvals ?? []) });
+          const apart = differ(result, together(unpriced));
+          if (apart || priced) {
+            const again = await repriced(result);
+            if (again?.result.status === 'reverted') asOneFails = fails(again.result);
+            else if (again ? differ(again.result, together(each)) : apart) {
+              // (At the price, where the calls in order are shown at it or it changes what the one does.)
+              const at_ = again && (priced || differ(again.result, result)) ? again : undefined;
+              whole = { result: at_?.result ?? result, failed: -1, ...(plain && { plain }) }; ran = [at_?.request ?? request]; priced = at_?.price;
+            }
+          }
+        }
+      }
+    } catch { /* not run so: the calls' own results stand */ }
+  };
   const sameChain = txs.every(t => t.chainId === txs[0].chainId);
   if (deps.simulator && txs.length > 1) {
     if (deps.simulator.simulateBatch && sameChain) {
@@ -426,72 +501,7 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
             if (price && again && again.length === txs.length && !unread && again.some((r, i) => parties(i).some(account => effectOf(r, account) !== effectOf(results![i], account)))) { results = again; priced = price; ran = pricedRequests; }
           } catch { /* the node refused the priced run: the first stands */ }
         }
-        // A batch an account with code runs is one transaction, and what a call leaves for the transaction's length
-        // the next one finds: where a call fails run one transaction each, they are run as the one they are.
-        const failing = results?.findIndex(r => r.status === 'reverted') ?? -1;
-        // A plain account (no code) sends its calls a transaction each, as they were run above, unless the batch
-        // must be all or nothing: a wallet makes that of them by giving the account code (EIP-7702) and running
-        // them as one transaction. So such a batch is run as one too, on a stand-in for that code: where it fails
-        // a transaction each and goes through as one, the one is what it does; where it goes through a transaction
-        // each and fails as one (a contract that takes no caller with code), that is said.
-        if (results && (failing !== -1 || batch.atomicRequired) && txs.every(t => t.to && t.from === txs[0].from) && deps.rpc?.has(txs[0].chainId)) {
-          try {
-            // (As the run has it: on the block it is of, and what the caller's state overrides put there.)
-            const given = Object.entries(context.stateOverrides ?? {}).find(([address]) => address.toLowerCase() === txs[0].from.toLowerCase())?.[1]?.code;
-            const code = given ?? await deps.rpc.call(txs[0].chainId, 'eth_getCode', [txs[0].from, named ? `0x${named.number.toString(16)}` : 'latest']);
-            const plain = code === '0x';
-            const one = typeof code !== 'string' ? null : !plain ? (failing !== -1 ? asOneTransaction(txs[0].from, code, txs) : null) : batch.atomicRequired ? asOneTransactionOfPlain(txs[0].from, txs) : null;
-            if (one) {
-              const watch = [...new Set(requests.flatMap(q => q.watch ?? []))], gas = txs.every(t => t.gas !== undefined) ? txs.reduce((sum, t) => sum + t.gas!, 0n) : undefined;
-              const request: SimulationRequest = { chainId: txs[0].chainId, from: txs[0].from, to: txs[0].from, data: one.data, value: 0n, ...(watch.length && { watch }), ...(gas !== undefined && { gas }), ...(at && { at }),
-                stateOverrides: { ...context.stateOverrides, ...one.overrides, [txs[0].from.toLowerCase()]: { ...context.stateOverrides?.[txs[0].from.toLowerCase()], ...one.overrides[txs[0].from.toLowerCase()] } } };
-              const simulator = deps.simulator, result = await simulator.simulate(request), each = results;
-              const differ = (x: SimulationResult, y: SimulationResult) => [txs[0].from, ...acting].some(account => effectOf(x, account) !== effectOf(y, account));
-              // The one transaction once more, at the price it would pay now, as the calls in order are run. (Null
-              // where there is no price, the node refused the run, or it saw less than the first.)
-              const repriced = async (result: SimulationResult) => {
-                if (result.gasUsed === undefined) return null;
-                try {
-                  const price = await expectedGasPrice(txs[0], deps, named?.at.header.baseFeePerGas);
-                  const at_ = price && { ...request, gas: gas ?? roomFor(result.gasUsed), ...(gas === undefined && { gasRoom: true }), gasPrice: price.gasPrice, baseFee: price.baseFee };
-                  const again = at_ && await simulator.simulate(at_);
-                  return price && at_ && again && !again.limited && !again.refused && !(again.stateReadError && !result.stateReadError) ? { price, request: at_, result: again } : null;
-                } catch { return null; /* the node refused the priced run: the first stands */ }
-              };
-              const fails = (result: SimulationResult) => { const failed = failedCall(result.returnData); return { ...(failed && failed.index < txs.length && { call: failed.index + 1 }), reason: failed ? decodeRevert(failed.data) : result.revertReason }; };
-              // The one transaction is what is shown (`failed`: the call that fails run a transaction each, or -1):
-              // at the price it would pay where that changes what it does.
-              const shown = async (result: SimulationResult, failed: number) => {
-                whole = { result, failed, ...(failed !== -1 && { reason: each[failed].revertReason }), ...(plain && { plain }) }; ran = [request];
-                const again = await repriced(result);
-                if (again?.result.status === 'success' && differ(again.result, result)) { whole = { ...whole, result: again.result }; priced = again.price; ran = [again.request]; }
-              };
-              if (failing !== -1) {
-                if (result?.status === 'success' && !result.limited && !result.refused) await shown(result, failing);
-              } else if (result?.status === 'reverted' && !result.limited && !result.refused) {
-                asOneFails = fails(result);
-              } else if (result?.status === 'success' && !result.limited && !result.refused && !(result.stateReadError && !each[0]?.stateReadError) && unpriced) {
-                // They go through either way. Where they don't do the same for the account (a contract that treats
-                // a caller with code differently: it was shown one with none, in a preview of a batch that will be
-                // sent from one that has), the one transaction is the batch as it will be sent, and is what is shown.
-                // Like is compared with like: both at no price, as each was first run; and where they differ there,
-                // or the calls in order are shown at the price they would pay (what they do depends on it), the
-                // one transaction at that price with them at it.
-                const together = (rs: SimulationResult[]): SimulationResult => ({ ...rs[0], status: 'success', transfers: rs.flatMap(r => r.transfers), nftTransfers: rs.flatMap(r => r.nftTransfers ?? []), approvals: rs.flatMap(r => r.approvals ?? []) });
-                const apart = differ(result, together(unpriced));
-                if (apart || priced) {
-                  const again = await repriced(result);
-                  if (again?.result.status === 'reverted') asOneFails = fails(again.result);
-                  else if (again ? differ(again.result, together(each)) : apart) {
-                    // (At the price, where the calls in order are shown at it or it changes what the one does.)
-                    const at_ = again && (priced || differ(again.result, result)) ? again : undefined;
-                    whole = { result: at_?.result ?? result, failed: -1, ...(plain && { plain }) }; ran = [at_?.request ?? request]; priced = at_?.price;
-                  }
-                }
-              }
-            }
-          } catch { /* not run so: the calls' own results stand */ }
-        }
+        if (results) await runAsOne(results, unpriced ?? undefined, requests, at);
         // (Run as one, the calls have no results of their own: each is shown as it is decoded, the batch as it ran.)
         presets = txs.map((_, i) => ({ result: whole ? null : results?.[i] ?? null }));
       } catch (error) {
@@ -516,6 +526,28 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   }
   const calls: Preview[] = [];
   for (const [i, tx] of txs.entries()) calls.push(await previewTransaction(tx, deps, context, 'wallet_sendCalls', presets[i], decoded[i]));
+  // A batch of one call is the account's own code's to run too, where the account has code: what a wallet sends is
+  // the account's batch (the account calling itself), not a transaction to the call's target. Mostly the two do
+  // the same. Not where the call has the account paid on the 2,300 gas of a transfer (a wrapped coin's withdraw)
+  // and the account's code is a proxy: its implementation is loaded by the time its own code makes the call, and
+  // isn't in a transaction straight to the wrapped coin, where reading it takes more gas than the payment carries.
+  // A batch on Ethereum (2026-12-09: an account running Coinbase's EIP-7702 proxy unwrapping 0.0324 WETH, one
+  // call) was previewed "expected to fail: execution reverted" and was mined succeeding. So a single call that
+  // fails as a transaction of its own is run as the one transaction too, and where it goes through so, that run is
+  // the one shown, with a caution that says both.
+  if (txs.length === 1 && !results && txs[0].to && calls[0].simulation?.status === 'reverted' && calls[0].warnings.some(w => w.code === 'simulation_reverted' && w.message.startsWith('The transaction is expected to fail'))) {
+    const tx = txs[0], sole = calls[0].simulation;
+    try {
+      named = await namedBlock(context, deps.rpc, tx.chainId);
+      const at = named?.at ?? (context.trace ? await pinLatest(deps.rpc, tx.chainId) : undefined);
+      const request: SimulationRequest = { ...simulationRequest(tx, decoded[0]), ...(at && { at }), ...(context.stateOverrides && { stateOverrides: context.stateOverrides }) };
+      const each: SimulationResult[] = [{ status: 'reverted', source: sole.source, transfers: [], ...(sole.revertReason && { revertReason: sole.revertReason }) }];
+      await runAsOne(each, undefined, [request], at, true);
+      // (Run as one, the call has no result of its own: it is shown as it is decoded, the batch as it ran.)
+      // Decoded afresh: the first reading holds what the call's own run said of it, the failure among it.
+      if (whole) { const again = await previewTransaction(tx, deps, context, 'wallet_sendCalls', { result: null }, await decodeCall(0)); results = each; calls[0] = again; }
+    } catch { whole = undefined; ran = undefined; priced = undefined; /* not run so: the call's own result stands */ }
+  }
   // Each call's trace (PreviewContext.trace), from the calls run in order where they can be traced.
   let untraced: string | undefined;
   let wholeTrace: Preview['trace'];
@@ -544,12 +576,15 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   let simulation: SimulationSummary | undefined;
   if (results && whole) {
     const r = whole.result, account = txs[0];
-    simulation = { status: 'success', source: `${r.source}, ${txs.length} calls as one transaction`, ...(r.gasUsed !== undefined && { gasUsed: r.gasUsed.toString() }), ...(named && { block: named.number.toString() }), ...(r.stateReadError && { stateReadError: r.stateReadError }) };
+    simulation = { status: 'success', source: `${r.source}, ${txs.length === 1 ? "the call as the account's own code makes it" : `${txs.length} calls as one transaction`}`, ...(r.gasUsed !== undefined && { gasUsed: r.gasUsed.toString() }), ...(named && { block: named.number.toString() }), ...(r.stateReadError && { stateReadError: r.stateReadError }) };
     if (whole.failed === -1) {
       b.note("The batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction. Run so, on a stand-in for that code (which code is the wallet's choice), the calls go through, as they do run a transaction each from the account as it is, but they don't do the same. What is shown is of the one transaction.");
       b.warn('caution', 'atomic_batch_differs_as_one', "This batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction. Run so here, on a stand-in for that code, the calls do something else than they do sent a transaction each from the account as it is now: a contract can treat a caller that has code differently. What is shown is the one transaction, which is how the batch will be sent.");
     } else if (whole.plain) b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}. The batch is all-or-nothing, which a wallet makes of a plain account's calls by giving the account smart-account code (EIP-7702) and running them as one transaction: run so, on a stand-in for that code (which code is the wallet's choice), they all go through, a call relying on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction.`);
-    else b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}; run as one transaction, as an account with code runs a batch, they all go through: a call relies on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction, the account making the calls in order.`);
+    else if (txs.length === 1) {
+      b.note(`Sent as a transaction of its own, straight from your account to ${shortAddress(account.to!)}, the call fails${whole.reason ? ` (${whole.reason})` : ''}; made by your account's own code, as a batch from an account with code is sent (one transaction, the account calling itself), it goes through. What is shown is of that transaction.`);
+      b.warn('caution', 'batch_call_fails_alone', `This call goes through when your account's own code makes it, which is how a wallet sends a batch from an account with code, and that is what is shown. Sent instead as a plain transaction from your account to ${shortAddress(account.to!)}, it fails${whole.reason ? ` (${whole.reason})` : ''}: the two differ in what is already loaded when the call runs (an account whose code is a proxy can't take a payment made on the 2,300 gas of a transfer, as a wrapped coin's withdraw makes it, unless its own code ran first). Which of the two your wallet does with a batch of one call isn't known here.`);
+    } else b.note(`Run one transaction each, call ${whole.failed + 1} fails${whole.reason ? ` (${whole.reason})` : ''}; run as one transaction, as an account with code runs a batch, they all go through: a call relies on what an earlier one leaves for the length of the transaction. What is shown is of the one transaction, the account making the calls in order.`);
     if (named) b.note(`Simulated on the state after ${blockText(named.number, named.time)}, in the block that followed: what the calls would have done then, not now.`);
     if (context.stateOverrides) b.warn('caution', 'state_overridden', overriddenWarning(context.stateOverrides));
     if (untraced) b.note(untraced);
