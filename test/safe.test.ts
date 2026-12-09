@@ -1204,6 +1204,48 @@ test("A Safe transaction that takes tokens out of the signer's own account says 
   assert.deepEqual(other.assetChanges.map(c => [c.account, c.asset]), [[SAFE, DEBT]]);
 });
 
+test("A Safe transaction that changes the signer's own account shows all of it: what arrives as well as what leaves, and a debt taken in the signer's name", async () => {
+  // On Ethereum (the scheduled run of 2026-12-09) a Safe ran a recipe, by delegatecall, on its signing owner's own
+  // lending position: 14,999.65 USDT of the owner's debt paid off (its debt token burned from the owner), 0.2964
+  // WBTC borrowed in the owner's name (that debt token issued to the owner) and 6.61 USDT sent to the owner. The
+  // preview showed what left the owner's account alone: 14,999.65 of a debt token "taken out of your own account",
+  // and nothing of the new debt.
+  const alice = ALICE.toLowerCase(), USDT = '0xdac17f958d2ee523a2206206994597c13d831ec7', OWED_USDT = '0x00000000000000000000000000000000000d0001', OWED_WBTC = '0x00000000000000000000000000000000000d0002', POOL = '0x00000000000000000000000000000000000d00ff';
+  const tokens = new StaticTokenRegistry({ 1: [{ address: OWED_USDT, symbol: 'variableDebtEthUSDT', decimals: 6 }, { address: OWED_WBTC, symbol: 'variableDebtEthWBTC', decimals: 8 }] });
+  type Moves = (signer: string) => { asset: string; from: string; to: string; raw: bigint }[];
+  const d = (owners: string[], moves: Moves): Dependencies => ({ ...deps, tokens,
+    rpc: { has: () => true, call: async (_c: number, m: string, p: unknown[]) => m === 'eth_call' ? viewsOf(owners)((p[0] as { data: string }).data) : '0x' },
+    simulator: { simulate: async () => null, simulateBatch: async rs => rs.map((r, i) => (i === 0
+      ? { status: 'success' as const, source: 'mock', balancesRead: true, returnData: enc([{ type: 'uint256' }], [1n]), transfers: moves(rs[0].from) }
+      : { status: 'success' as const, source: 'mock', transfers: [], returnData: viewsOf(owners)(r.data) })) } });
+  const recipe: Moves = signer => [{ asset: OWED_USDT, from: signer, to: ZERO, raw: 14_999_646_133n }, { asset: OWED_WBTC, from: ZERO, to: signer, raw: 29_638_263n }, { asset: USDT, from: POOL, to: signer, raw: 6_612_210n }];
+  const call = { to: '0xd88d5356e08dad84e1576f89f4bf43c79a8bf0b2', operation: 1, data: '0x2895f3aa' };
+  const p = await sign(call, d([alice, OWNERS[1]], recipe));
+  const mine = (q: typeof p) => q.assetChanges.filter(c => c.account === alice).map(c => [c.direction, c.asset, c.raw]);
+  assert.deepEqual(mine(p).sort(), [['in', OWED_WBTC, '29638263'], ['in', USDT, '6612210'], ['out', OWED_USDT, '14999646133']], JSON.stringify(p.assetChanges));
+  const said = (q: typeof p, code: string) => q.warnings.find(w => w.code === code);
+  // What leaves is the caution it was, and a debt token's leaving is said to be what it is.
+  assert.equal(said(p, 'safe_signer_pays')?.severity, 'caution');
+  assert.match(said(p, 'safe_signer_pays')?.message ?? '', /^Simulated as sent from your account, the transaction also takes 14,999\.646133 variableDebtEthUSDT out of your own account \(0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}\), which isn't the Safe's: .* \(14,999\.646133 variableDebtEthUSDT: by its name a lending pool's debt token, which counts what the account owes\. Less of it is a debt of yours paid down\.\)$/);
+  // The new debt: a caution of its own.
+  assert.equal(said(p, 'safe_signer_owes')?.severity, 'caution');
+  assert.match(said(p, 'safe_signer_owes')?.message ?? '', /^Simulated as sent from your account, the transaction also puts 0\.29638263 variableDebtEthWBTC into your own account \(0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}\), which isn't the Safe's: by its name a lending pool's debt token, which counts what the account owes\. Something it calls borrows in your name/);
+  // And all that arrives, in a note.
+  const arrives = /Simulated as sent from your account, the transaction also puts ([^:]*?) into your own account \(0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}\), which isn't the Safe's(: the Safe's gas refund is among it, which goes to whoever submits the transaction)?\./;
+  assert.deepEqual(p.decoding.notes.join(' ').match(arrives)?.slice(1), ['0.29638263 variableDebtEthWBTC, 6.61221 USDT', undefined], p.decoding.notes.join(' | '));
+  // Tokens that only arrive (the Safe paying its owner): shown for the owner's account, with the note and no caution.
+  const pays = await sign({}, d([alice, OWNERS[1]], signer => [{ asset: USDC, from: SAFE, to: signer, raw: 5_000_000n }]));
+  assert.deepEqual([mine(pays), codes(pays).filter(c => /^safe_signer/.test(c))], [[['in', USDC, '5000000']], []]);
+  assert.equal(pays.decoding.notes.join(' ').match(arrives)?.[1], '5 USDC');
+  // A gas refund the Safe pays in a token to whoever submits: in this run that is the signer, and the note says whose it is.
+  const refund = await sign({ gasPrice: '1', gasToken: USDC, baseGas: '100000' }, d([alice, OWNERS[1]], signer => [{ asset: USDC, from: SAFE, to: signer, raw: 150_000n }]));
+  assert.deepEqual(refund.decoding.notes.join(' ').match(arrives)?.slice(1), ['0.15 USDC', ": the Safe's gas refund is among it, which goes to whoever submits the transaction"], refund.decoding.notes.join(' | '));
+  // Signed by someone who isn't an owner, the run is sent from the Safe's first owner: that account's changes aren't
+  // the signer's, and nothing is said or shown of them.
+  const other = await sign(call, d(OWNERS, recipe));
+  assert.deepEqual([other.assetChanges.filter(c => c.account !== SAFE).length, codes(other).filter(c => /^safe_signer/.test(c)), arrives.test(other.decoding.notes.join(' '))], [0, [], false]);
+});
+
 test("A Safe transaction's NFTs are among its balance changes: an ERC-1155 by ID, and one that leaves the signer's own account", async () => {
   // On Polygon (the scheduled run of 2026-12-05) 32 Safe transactions split, merged or redeemed a prediction market's
   // outcome tokens (a merge: ERC-1155s burned from the Safe, the collateral paid to it). Their previews showed the

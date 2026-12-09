@@ -506,18 +506,30 @@ export function viaExecTransaction(t: SafeTx, chainId: number, env: AdapterEnv, 
         ? `The Safe holds ${unit(run.funded.held)} and this spends ${unit(run.funded.value)}: on the Safe's own balance it fails. It was simulated with ${unit(run.funded.value)} sent along by whoever submits it (execTransaction takes coin with the call, as apps that fund a Safe's call in the same transaction send it): without that, it fails.`
         : `With no coin sent along it fails, and with the ${unit(run.funded.value)} it names sent along by whoever submits it (execTransaction takes coin with the call), it runs: that run is the one shown. It runs another contract's code as the Safe (a delegatecall), which is sent no coin by the Safe itself: that code reads the coin the transaction carries, or spends more than the Safe holds without it.`);
     }
-    // A signature's run is sent from the signer. What it takes out of the signer's own account (not the Safe's) is
-    // told too: a contract the Safe calls that can spend the signer's tokens (an allowance to the Safe, or to what
-    // it runs), or that charges whoever submits the transaction. A Safe transaction on Arbitrum One had the Safe
-    // pull 1,140 USDC from its owner and repay the Safe's loan with them (2026-11-23): nothing in the Safe's own
+    // A signature's run is sent from the signer. What it does to the signer's own account (not the Safe's) is told
+    // too: a contract the Safe calls that can spend the signer's tokens (an allowance to the Safe, or to what it
+    // runs), or that charges whoever submits the transaction. A Safe transaction on Arbitrum One had the Safe pull
+    // 1,140 USDC from its owner and repay the Safe's loan with them (2026-11-23): nothing in the Safe's own
     // balances says so.
+    // All of it, what arrives as well as what leaves: a Safe transaction on Ethereum (2026-12-09) ran a recipe on
+    // its signing owner's own lending position, paying off 14,999.65 USDT of the owner's debt, borrowing 0.2964
+    // WBTC in the owner's name and sending the owner 6.61 USDT. Shown with what left alone, it was the owner losing
+    // 14,999.65 of a debt token, and the new debt, the thing to know, went unsaid.
     const signer = !opts.request && opts.executor && run.requests?.[0]?.from.toLowerCase() === opts.executor.toLowerCase() ? opts.executor.toLowerCase() : undefined;
     if (outcome && 'assetChanges' in outcome && signer && signer !== t.safe.toLowerCase() && run.result.balancesRead) {
-      const own = [...await netChanges(run.result.transfers.filter(x => x.asset !== 'native'), { chainId, from: signer }, env.deps, b, 'simulated_state'), ...await nftChanges(run.result.nftTransfers ?? [], { chainId, from: signer }, env.deps, b, 'simulated_events')].filter(c => c.direction === 'out');
-      if (own.length) {
-        b.warn('caution', 'safe_signer_pays', `Simulated as sent from your account, the transaction also takes ${own.map(c => `${c.amount} ${c.symbol}`).join(', ')} out of your own account (${shortAddress(signer)}), which isn't the Safe's: something it calls can spend your tokens (an allowance you gave), or charges whoever submits it.`);
-        outcome.assetChanges.push(...own);
-      }
+      const own = [...await netChanges(run.result.transfers.filter(x => x.asset !== 'native'), { chainId, from: signer }, env.deps, b, 'simulated_state'), ...await nftChanges(run.result.nftTransfers ?? [], { chainId, from: signer }, env.deps, b, 'simulated_events')];
+      // (A gas refund the Safe pays in a token to whoever submits the transaction is paid, in this run, to the
+      // signer who sent it: theirs only if they submit it, and said so.)
+      const refunded = t.gasPrice > 0n && /^0x0{40}$/.test(t.refundReceiver) && !/^0x0{40}$/.test(t.gasToken) && own.some(c => c.direction === 'in' && c.asset?.toLowerCase() === t.gasToken.toLowerCase());
+      const list = (cs: AssetChange[]) => cs.map(c => `${c.amount} ${c.symbol}`).join(', ');
+      // A lending pool's debt token, by its own name (Aave's and its forks' are "variableDebt…"): what an account
+      // holds of it is what it owes. A token's word for itself is taken only to say more, never less.
+      const debt = (c: AssetChange) => c.standard !== 'erc721' && c.standard !== 'erc1155' && /debt/i.test(c.symbol);
+      const out = own.filter(c => c.direction === 'out'), into = own.filter(c => c.direction === 'in'), owed = into.filter(debt), repaid = out.filter(debt);
+      if (out.length) b.warn('caution', 'safe_signer_pays', `Simulated as sent from your account, the transaction also takes ${list(out)} out of your own account (${shortAddress(signer)}), which isn't the Safe's: something it calls can spend your tokens (an allowance you gave), or charges whoever submits it.${repaid.length ? ` (${list(repaid)}: by its name a lending pool's debt token, which counts what the account owes. Less of it is a debt of yours paid down.)` : ''}`);
+      if (owed.length) b.warn('caution', 'safe_signer_owes', `Simulated as sent from your account, the transaction also puts ${list(owed)} into your own account (${shortAddress(signer)}), which isn't the Safe's: by its name a lending pool's debt token, which counts what the account owes. Something it calls borrows in your name (a credit delegation you gave, or a position of yours it manages).`);
+      if (into.length) b.note(`Simulated as sent from your account, the transaction also puts ${list(into)} into your own account (${shortAddress(signer)}), which isn't the Safe's${refunded ? ": the Safe's gas refund is among it, which goes to whoever submits the transaction" : ''}.`);
+      outcome.assetChanges.push(...own);
     }
     return outcome;
   };

@@ -47,6 +47,7 @@ const EXEC = '0x6a761202';
 /** Gas over the mined transaction's limit that the stand-in run is given: the stand-ins cost a few thousand gas more a signature than the signatures that ran. */
 const STAND_IN_ROOM = 100_000n;
 const EXECUTION_SUCCESS = toEventSelector('ExecutionSuccess(bytes32,uint256)'), EXECUTION_FAILURE = toEventSelector('ExecutionFailure(bytes32,uint256)');
+const NOT_THE_SENDER = "the signer's own account, previewed as the signer sending the transaction: another account sent this one";
 /** What a Safe logs when its own configuration changes (the owner, module, guard or handler in a topic from 1.4.1 on, in the data before). */
 const CONFIG_EVENT = {
   added: toEventSelector('AddedOwner(address)'), removed: toEventSelector('RemovedOwner(address)'), threshold: toEventSelector('ChangedThreshold(uint256)'),
@@ -224,6 +225,10 @@ async function replay(hash: string): Promise<void> {
     // it moved for, the Safe or another the preview shows (an aToken's logs carry its interest:
     // scripts/userop-tokens.ts, heldToBalance).
     await heldToBalance(tokens, safe, others, async (token, when, holder) => (when === 'before' ? balanceAtTime(call, token, holder, parent, where.when.time) : BigInt(String(await call('eth_call', [{ to: token, data: `0x70a08231${holder.slice(2).padStart(64, '0')}` }, hex(number)])))));
+    // The signing owner's own account is previewed as that owner sending the transaction (src/safe.ts). Where
+    // another account sent it, what pays or charges whoever submits (a gas refund in a token, a fee) went to that
+    // account, and the preview has it at the signer's: not the preview's to match.
+    if (signer !== sender) for (const t of tokens) if (t.account === signer && differsIn(t)) t.unjudged = NOT_THE_SENDER;
     if (tokens.some(differsIn)) differs.push('tokens');
     // Its native coin: its balance across the block, where nothing else in the block touched the Safe (a Safe logs
     // what it receives, and sends only by a transaction or a module's, which it logs too).
