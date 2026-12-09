@@ -13,7 +13,7 @@ import { ENTRY_POINT_SIMULATIONS_V06, ENTRY_POINT_SIMULATIONS_V07, ENTRY_POINT_S
 import { readOperation, userOpHash } from '../src/userop-hash.ts';
 import { simulateOperation } from '../src/erc4337-sim.ts';
 import type { Dependencies, Preview, SimulationRequest, SimulationResult } from '../src/types.ts';
-import { codes, detail, NOW } from './helpers.ts';
+import { codes, detail, drawing, NOW } from './helpers.ts';
 import { compiled, testChain } from './evm-chain.ts';
 
 const EP = '0x0000000071727de22e5e9d8baf0edac6f37da032', EP6 = '0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789';
@@ -1521,11 +1521,20 @@ test('An account whose validator, not its own code, takes only its bundler: the 
   const { STUB_SIGNATURE } = await import('../src/erc4337-sim.ts');
   const typedOp = operation({ sender: typed });
   const asked = (o: typeof typedOp & { signature?: string }) => previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(o, '0.7')!, EP, 999, '0.7'), OWNER] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: o } }, { ...deps, rpc });
-  const bare = await asked(typedOp);
+  // (The stand-in's numbers are each run's own, random, and this account takes a first byte of 0 for its one kind
+  // and reverts on any other: one draw in 256 begins with 0. Each case is asked for: a byte that isn't a kind, here,
+  // and the 0 below.)
+  const bare = await drawing(0x7f, () => asked(typedOp));
   assert.ok(bare.decoding.notes.some(n => n === `Sent by ${ALLOWED}, a bundler that recently sent this account's operations, the account's validation gets past what stops it for anyone else (sent by another address, the transaction's origin, it reverts: AA23 reverted: called by illegal bundler), so only bundlers it accepts can include this operation. The calls below are simulated on their own, not as that bundler's transaction.`), bare.decoding.notes.join(' | '));
   assert.ok(!bare.decoding.notes.some(n => n.startsWith('Simulated as sent by')));
   const form = bare.decoding.notes.find(n => /validation reverts on a stand-in for the signature/.test(n));
   assert.ok(form && !/illegal bundler/.test(form) && /only its calls were simulated/.test(form), bare.decoding.notes.join(' | '));
+  // A stand-in that happens to begin with the kind's 0 is read past it: what is left isn't a signature's length, the
+  // account answers "not accepted" where it reverted, and the whole operation runs, as its bundler.
+  const kind = await drawing(0, () => asked(typedOp));
+  assert.ok(kind.decoding.notes.some(n => n.startsWith(`Simulated as sent by ${ALLOWED}, `)), kind.decoding.notes.join(' | '));
+  assert.ok(kind.decoding.notes.some(n => /whole operation was simulated as EntryPoint v0\.7 runs it: validation \(with a stand-in for the signature, which doesn't exist until it's signed: ecrecover attributes it to the signer, but the account doesn't accept it as theirs/.test(n)), kind.decoding.notes.join(' | '));
+  assert.deepEqual(usdcChange(kind), ['out 50']);
   // With the wallet's own stub in that form, the whole operation, as its bundler.
   const deadline = BigInt(Math.floor(NOW / 1000) + 600).toString(16).padStart(64, '0');
   const stubbed = await asked({ ...typedOp, signature: `0x00${deadline}${STUB_SIGNATURE.slice(2)}` });

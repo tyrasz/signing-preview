@@ -16,7 +16,7 @@ import { ENTRY_POINT_SIMULATIONS_V07 } from '../src/entrypoint-simulations.ts';
 import { readOperation, userOpHash } from '../src/userop-hash.ts';
 import { cosigningOwner, kernelEnableStub, P256_STUB, SEND_IMPLEMENTATION, sendStandIn, simulateOperation, smartSessionOf, STUB_COSIGNATURE, STUB_SIGNATURE, stubSignature, type KernelEnable } from '../src/erc4337-sim.ts';
 import type { Dependencies, Preview, SimulationRequest } from '../src/types.ts';
-import { NOW } from './helpers.ts';
+import { drawing, NOW } from './helpers.ts';
 import { compiled, testChain } from './evm-chain.ts';
 
 const EP = '0x0000000071727de22e5e9d8baf0edac6f37da032';
@@ -40,12 +40,6 @@ const sendUsdc = call('execute', [usdc, 0n, call('transfer', [BOB, 50_000_000n])
 const operation = (m: Record<string, unknown>) => ({ nonce: '0x0', callData: sendUsdc, callGasLimit: '0x30d40', verificationGasLimit: '0x30d40', preVerificationGas: '0xc350', maxFeePerGas: '0x77359400', maxPriorityFeePerGas: '0x3b9aca00', ...m });
 const preview = (op: Record<string, unknown>, signer: string, d = deps): Promise<Preview> =>
   previewRequest({ method: 'personal_sign', params: [userOpHash(readOperation(op, '0.7')!, EP, 999, '0.7'), signer] }, { now: NOW, chainId: 999, userOperation: { entryPoint: EP, operation: op } }, d);
-/** A run in which every 32 random bytes drawn begin with `first`: a stand-in signature's first byte, chosen. */
-const drawing = async <T>(first: number, run: () => Promise<T>): Promise<T> => {
-  const real = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
-  Object.defineProperty(globalThis.crypto, 'getRandomValues', { configurable: true, value: <A extends ArrayBufferView>(a: A): A => { real(a as never); if (a instanceof Uint8Array && a.length === 32) a[0] = first; return a; } });
-  try { return await run(); } finally { delete (globalThis.crypto as { getRandomValues?: unknown }).getRandomValues; }
-};
 const usdcChange = (p: Preview) => p.assetChanges.filter(c => c.symbol === 'USDC').map(c => `${c.direction} ${c.amount}`);
 const wholeNote = (p: Preview) => p.decoding.notes.find(n => /whole operation was simulated/.test(n)) ?? p.decoding.notes.join(' | ');
 const funded = async (account: string) => { await chain.exec(usdc, call('mint', [account, 100_000_000n])); await chain.setBalance(account, E); };
