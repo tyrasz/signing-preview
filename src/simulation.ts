@@ -286,6 +286,20 @@ const RATE_LIMITED = /rate limit|too many requests|adjustable limit/i;
  * 1,150,931 refused, five times over).
  */
 const TOO_LARGE = /body size limit|request entity too large|payload too large/i;
+/**
+ * The most balance reads one pass asks for (readState, leanReads): each is 192 bytes of a request, so these are about
+ * 3 MB of one, three times what the public nodes' gateway answers (TOO_LARGE; they refused a request from about 3,000
+ * to 6,000 reads on, for its gas or for its size). A pass reads every sender's balance of every token between every
+ * two calls, so its reads grow with the square of a batch's senders: a block's 199 transactions run again as one
+ * batch, as scripts/accuracy.ts does, are up to 199 senders by 49 by 200, 1.95 million reads and 750 MB of calldata,
+ * built and thrown away ("Invalid string length", where one JSON string ends) in six to ten seconds, the process's
+ * memory 2.4 GB after one such run and 4.5 GB after four (Ethereum, 2026-12-11; on BNB Chain, blocks of 59 to 86
+ * transactions, four to nine seconds each and up to 1 GB, the request sent and refused for its size). A pass over
+ * this many isn't built: the lean pass is asked, under the same bound, and past it the amounts are the events',
+ * which the results say. (Such reruns then took 0.1 to 0.4 seconds, at 160 to 170 MB.)
+ */
+const READS_MOST = 8_192;
+const TOO_MANY_READS = 'the balance reads around the calls are more than one request holds';
 /** What the read pass allows each read of gas, where the block's limit is raised for them (see readState). */
 const READ_GAS_ROOM = 200_000n;
 /** An OP Stack node's refusal of a simulated block whose calls exceed its DA footprint (see daRoom). */
@@ -1022,13 +1036,15 @@ export class RpcSimulator implements Simulator {
     const named = reqs.flatMap(r => [...(r.watch ?? []), ...(r.to ? [r.to] : []), ...calldataCandidates(r.data).addresses]).map(a => a.toLowerCase());
     const tokens = [...new Set([...logged, ...named, ...builtinTokens(reqs[0].chainId).map(t => t.address.toLowerCase())])].filter(a => !skip(a) && !nftCollections.has(a)).slice(0, 48);
     const calls: SimCall[] = [];
-    const balanceReads = () => owners.flatMap(o => tokens.map(t => { calls.push({ from: READER, to: t, data: `0x70a08231${o.slice(2).padStart(64, '0')}` }); return { owner: o, token: t, index: calls.length - 1 }; }));
+    // (More reads than a pass asks for, READS_MOST: none is built, and the lean pass is asked, below.)
+    const tooMany = (reqs.length + 1) * owners.length * (tokens.length + 1) + tokens.length > READS_MOST;
+    const balanceReads = () => (tooMany ? [] : owners.flatMap(o => tokens.map(t => { calls.push({ from: READER, to: t, data: `0x70a08231${o.slice(2).padStart(64, '0')}` }); return { owner: o, token: t, index: calls.length - 1 }; })));
     // ERC-721 contracts count NFTs in balanceOf: those are shown per token ID instead.
-    const nftChecks = tokens.map(t => { calls.push({ from: READER, to: t, data: `0x01ffc9a780ac58cd${'00'.repeat(28)}` }); return calls.length - 1; });
+    const nftChecks = tooMany ? [] : tokens.map(t => { calls.push({ from: READER, to: t, data: `0x01ffc9a780ac58cd${'00'.repeat(28)}` }); return calls.length - 1; });
     // The native coin too (Multicall3's getEthBalance): what moves it without a call isn't always logged. OP
     // Mainnet's, Base's and BNB Chain's nodes log no transfer for a SELFDESTRUCT (2026-11-12), so neither a payout
     // to a sender nor an account delegated (EIP-7702) to code that selfdestructs, its whole balance gone, showed.
-    const nativeReads = () => owners.map(o => { calls.push({ from: READER, to: MULTICALL3, data: `0x4d2301cc${o.slice(2).padStart(64, '0')}` }); return calls.length - 1; });
+    const nativeReads = () => (tooMany ? [] : owners.map(o => { calls.push({ from: READER, to: MULTICALL3, data: `0x4d2301cc${o.slice(2).padStart(64, '0')}` }); return calls.length - 1; }));
     const natives: number[][] = [nativeReads()];
     const balances: { owner: string; token: string; index: number }[][] = [balanceReads()];
     const reads: { call: number; approval: SimulatedApproval; index: number }[] = [];
@@ -1102,7 +1118,7 @@ export class RpcSimulator implements Simulator {
     const busy = (m?: string) => !!m && (RATE_LIMITED.test(m) || /HTTP 429/.test(m));
     // (A request the node's gateway refuses for its size is an answer too: the lean pass is asked instead, below.)
     const patiently = () => ask().catch((e: Error) => { if (busy(e.message) || TOO_LARGE.test(e.message)) return { error: { message: e.message } }; throw e; });
-    let reply = await patiently();
+    let reply = tooMany ? { error: { message: TOO_MANY_READS } } : await patiently();
     if (busy(reply.error?.message)) { await new Promise(r => setTimeout(r, 3000)); reply = await patiently(); }
     // The node refuses a call where the block's gas used so far and the call's own limit pass the block's limit
     // (go-ethereum's simulation), and the reads before a replayed transaction use gas its block didn't: in a full
@@ -1135,7 +1151,7 @@ export class RpcSimulator implements Simulator {
     // with this, the lean passes of 611 to 1,184 calls answered and those of 1,359 and more refused for the block's
     // gas in their turn; a median 0.4 seconds a transaction for 8.6, the refused request asked once for five times.)
     const refusal = (body as { error?: { message?: string } }).error?.message ?? '';
-    const starved = !out || out.length !== calls.length ? /intrinsic gas too low|block gas limit exceeded/i.test(refusal) || TOO_LARGE.test(refusal)
+    const starved = !out || out.length !== calls.length ? tooMany || /intrinsic gas too low|block gas limit exceeded/i.test(refusal) || TOO_LARGE.test(refusal)
       : callIndex.some(differs) ? reqs.some(r => r.gas === undefined) : undefined;
     if (starved !== undefined) {
       // (The native coin too, as below. And a whole UserOperation's EntryPoint: its request, run for the account from
@@ -1222,6 +1238,7 @@ export class RpcSimulator implements Simulator {
    */
   private async leanReads(url: string, reqs: SimulationRequest[], parsed: SimulationResult[], pairs: { owner: string; token: string }[], tag: string, fitted?: SimulationRequest[]): Promise<Map<string, bigint> | undefined> {
     const max = (a: bigint, b: bigint) => (a > b ? a : b);
+    if ((reqs.length + 1) * pairs.length > READS_MOST) return undefined;
     const calls: SimCall[] = [], where: { key: string; index: number }[] = [], callIndex: number[] = [];
     const reads = (at: number) => { for (const { owner, token } of pairs) { where.push({ key: `${at}:${owner}:${token}`, index: calls.length }); calls.push(token === 'native' ? { from: READER, to: MULTICALL3, data: `0x4d2301cc${owner.slice(2).padStart(64, '0')}` } : { from: READER, to: token, data: `0x70a08231${owner.slice(2).padStart(64, '0')}` }); } };
     const fields = await Promise.all(this.warmed(reqs).map(simulationFields));

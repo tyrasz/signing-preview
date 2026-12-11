@@ -415,6 +415,33 @@ test('On a node that splits a block’s gas among the calls that set none, a hea
   assert.deepEqual(moved((await c.simulator.simulate(request))!), [[OG, ALICE.toLowerCase(), 100n], [ALICE.toLowerCase(), ROUTER, 101n]]);
 });
 
+test('Balance reads that would be more than one request holds are not built: the lean pass is asked, or the events stand', async () => {
+  // The read pass reads every sender's balance of every token between every two calls, so for a batch of many
+  // senders (a block's transactions run again as one batch, as scripts/accuracy.ts does to find what the later ones
+  // paid a sender) it grows with their square: 199 transactions are up to 1.95 million reads, 750 MB of calldata
+  // built and thrown away where one JSON string ends, 2.4 GB of memory after one such run and 4.5 GB after four
+  // (Ethereum, 2026-12-11). Past 8,192 reads none is built. Here 30 senders, each call watching 12 tokens: the full
+  // pass would be 31 × 30 × 15 and more, so the lean pass is asked (the coin, 31 × 30 reads); and 100 senders, whose
+  // lean pass would be 101 × 100: nothing is asked after the run, and the results say why their balances weren't read.
+  const sender = (i: number) => `0x${(0xa0000 + i).toString(16).padStart(40, '0')}`;
+  const watch = Array.from({ length: 12 }, (_, i) => `0x${(0xb0000 + i).toString(16).padStart(40, '0')}`);
+  const sizes: number[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const calls = JSON.parse(String(init.body)).params[0].blockStateCalls[0].calls as { to?: string; data: string }[];
+    sizes.push(calls.length);
+    return new Response(JSON.stringify({ result: [{ calls: calls.map(c => (c.data === '0xdeadbeef' ? { status: '0x1', gasUsed: '0x7a120', returnData: '0x', logs: [] }
+      : { status: c.data.startsWith('0x01ffc9a7') ? '0x0' : '0x1', gasUsed: '0x5208', returnData: c.data.startsWith('0x70a08231') || c.data.startsWith('0x4d2301cc') ? data(0n) : '0x', logs: [] })) }] }));
+  }) as typeof fetch;
+  const batch = (n: number) => Array.from({ length: n }, (_, i) => ({ chainId: 56, from: sender(i), to: ROUTER, data: '0xdeadbeef' as const, value: 0n, watch }));
+  const some = (await new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }).simulateBatch(batch(30)))!;
+  assert.deepEqual(sizes, [30, 30 + 31 * 30]);
+  assert.deepEqual([...new Set(some.map(r => `${r.status} ${r.stateReadError}`))], ['success undefined']);
+  sizes.length = 0;
+  const many = (await new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }).simulateBatch(batch(100)))!;
+  assert.deepEqual(sizes, [100]);
+  assert.deepEqual([...new Set(many.map(r => `${r.status} ${r.stateReadError}`))], ['success the balance reads around the calls are more than one request holds']);
+});
+
 test('A read pass the node’s gateway refuses for its size is not asked again: the lean pass is asked instead', async () => {
   // PublicNode's gateway answers a request body over about a megabyte with HTTP 503 and, in `error` itself, "Request
   // body size limit reached" (Base, 2026-12-11: 735,651 bytes answered, 1,150,931 refused). The same request is

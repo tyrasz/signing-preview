@@ -329,7 +329,24 @@ async function replay(b: B, seen?: Set<string>) {
         if (!cell.native && name === 'eth_simulateV1' && res.status === 'success' && !nativeLogged) {
           const earlier = BigInt(cell.nativeEarlier ?? 0);
           let rest: SimulationRequest[] | undefined;
-          try { rest = await Promise.all(b.transactions.slice(index + 1).filter(x => !SYSTEM.has(x.type)).map(async x => withL1(await reqOf(x, parent), x))); } catch (e) { cell.nativeLaterError = String(e).slice(0, 120); }
+          const laterTxs = b.transactions.slice(index + 1).filter(x => !SYSTEM.has(x.type));
+          try { rest = await Promise.all(laterTxs.map(async x => withL1(await reqOf(x, parent), x))); } catch (e) { cell.nativeLaterError = String(e).slice(0, 120); }
+          // First, those of them that name the sender: sent by it or to it, or with its address in their calldata or
+          // in their receipt's logs. A builder's rebate is such a one, and it is paid at the end of the block, where
+          // Ethereum's public node doesn't run every block again whole (it allows one simulation 50 million gas,
+          // where a block holds 60, and a request about 1 MB). Both transactions the scheduled run of 2026-12-11
+          // failed for their native change were so: the builder sent each sender the difference to the wei
+          // (2,468,672,995,473,064 and 10,081,331,504,850) in the block's third-last and second-last transactions,
+          // 24 bytes of calldata naming the sender, in blocks that used 59.1 million gas (one of them 1.3 MB as a
+          // request: "Request body size limit reached"; the other refused "intrinsic gas too low", where a block
+          // that had used 22.8 million ran again whole the same evening). A run of the few that name the sender is
+          // a small request, and what it finds counts only where it accounts for the difference to the wei; where it
+          // doesn't, the whole rest is run as before. (A block caught an hour later: the one of 286 later
+          // transactions that named the sender was the rebate, 216,678,087,463,191 wei, the difference to the wei.)
+          const me = from.slice(2);
+          const names = (x: T) => x.from.toLowerCase() === from || x.to?.toLowerCase() === from || x.input.toLowerCase().includes(me)
+            || !!receipts.find(y => y.transactionHash === x.hash)?.logs.some(l => l.topics.some(topic => topic.toLowerCase().includes(me)) || l.data.toLowerCase().includes(me));
+          const naming = rest ? rest.filter((_, i) => names(laterTxs[i])) : [];
           // The rest of the block as it was mined, each transaction on its own gas limit and price: what a contract
           // pays out can go by the price of the transaction that calls it. (A searcher's contract on Ethereum pays one
           // address on every call, whoever sends it: 3,306,438,324,188,067 wei in a call run at its price, which is
@@ -337,16 +354,21 @@ async function replay(b: B, seen?: Set<string>) {
           // 2026-12-07, block 26579293.) Where the node refuses that block (one of six did, "intrinsic gas too low"),
           // or it doesn't account for the difference, the rest is run without gas limits and prices, as it was
           // before that day: only what they send the sender matters there, not their fees.
-          for (const mined of rest ? [true, false] : []) {
+          const runs: { how: string; after: () => SimulationRequest[] }[] = !rest ? [] : [
+            ...(naming.length && naming.length < rest.length ? [{ how: `as mined, the ${naming.length} of ${rest.length} that name the sender`, after: () => naming }] : []),
+            { how: 'as mined', after: () => rest! },
+            { how: 'without gas limits and prices', after: () => rest!.map(({ gasForL1: _l1, ...q }) => ({ ...q, gas: undefined, gasPrice: undefined })) },
+          ];
+          for (const { how, after } of runs) {
             try {
-              const after = mined ? rest! : rest!.map(({ gasForL1: _l1, ...q }) => ({ ...q, gas: undefined, gasPrice: undefined }));
-              const whole = (await sim.simulateBatch!([...before, target, ...after]))!.slice(before.length + 1);
+              const whole = (await sim.simulateBatch!([...before, target, ...after()]))!.slice(before.length + 1);
               const later = whole.reduce((sum, x) => sum + (net(x.transfers, from).get('native') ?? 0n), 0n);
               if (later === 0n) continue;
               const accounts = nativeGot === nativeActual + paidIn - earlier - later;
-              if (accounts || cell.nativeLater === undefined) { cell.nativeLater = later.toString(); cell.nativeLaterRun = mined ? 'as mined' : 'without gas limits and prices'; }
-              if (accounts) { cell.native = true; break; }
-            } catch (e) { cell.nativeLaterError = `${mined ? 'as mined' : 'without gas limits and prices'}: ${String(e).slice(0, 120)}`; }
+              if (accounts || cell.nativeLater === undefined) { cell.nativeLater = later.toString(); cell.nativeLaterRun = how; }
+              // (Accounted for: a run that failed on the way there is no longer why anything differs.)
+              if (accounts) { cell.native = true; delete cell.nativeLaterError; break; }
+            } catch (e) { cell.nativeLaterError = [cell.nativeLaterError, `${how}: ${String(e).slice(0, 120)}`].filter(Boolean).join('; '); }
           }
         }
         // The local EVM reads each call's own sender's balance only, so what the node's run found the block's other
