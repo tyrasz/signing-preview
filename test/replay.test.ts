@@ -13,7 +13,7 @@ import { afterParent, blobBaseFeeAfter, headerAfter, headerOf, keepsToBlock, nod
 import { chainsOwnLog, sameRun } from '../src/evm/trace.ts';
 import { previewRequest } from '../src/preview.ts';
 import { createPreviewServer } from '../src/server.ts';
-import { fitGas, hadRoom, NATIVE_LOG_ADDRESS, parseLogs, ranShort, roomForStandIns, RpcSimulator } from '../src/simulation.ts';
+import { fitGas, hadRoom, NATIVE_LOG_ADDRESS, parseLogs, ranShort, roomForStandIns, RpcSimulator, VIEW_READER } from '../src/simulation.ts';
 import { builtinTokens, StaticTokenRegistry } from '../src/chains.ts';
 import { CHAINLINK_FEEDS, ChainlinkPrices } from '../src/prices.ts';
 import type { Dependencies, SimulationRequest, SimulationResult, TraceCall } from '../src/types.ts';
@@ -1033,8 +1033,10 @@ test('A replay in a full OP Stack block: the L1-attributes deposit before it set
   assert.ok(answered.every(s => s.params[0].blockStateCalls[0].calls[0].data === `${deposit.slice(0, -4)}0000`), 'the deposit writes no scalar');
   const reads = answered.find(s => !s.params[0].traceTransfers && s.params[0].blockStateCalls[0].blockOverrides?.gasLimit);
   assert.ok(reads, 'the reads asked again with gas room');
-  const calls = reads!.params[0].blockStateCalls[0].calls.length;
-  assert.equal(BigInt(reads!.params[0].blockStateCalls[0].blockOverrides.gasLimit), 40_000_000n + BigInt(calls - 2) * 200_000n); // past the deposit and the call
+  // Room for each read, which go in the reader's calls (384 hex characters of its calldata a read).
+  const views = (reads!.params[0].blockStateCalls[0].calls as { to?: string; data?: string }[]).filter(c => c.to === VIEW_READER).reduce((n, c) => n + (c.data!.length - 2) / 384, 0);
+  assert.ok(views > 0);
+  assert.equal(BigInt(reads!.params[0].blockStateCalls[0].blockOverrides.gasLimit), 40_000_000n + BigInt(views) * 200_000n);
   assert.equal(reads!.params[0].blockStateCalls[0].blockOverrides.number, '0x64', "the replay's header kept");
 });
 

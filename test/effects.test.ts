@@ -7,6 +7,7 @@ import { batchRefusal, ELSEWHERE, parseLogs, RpcSimulator, unfunded, withoutRefu
 import type { Dependencies, SimulationRequest, SimulationResult, Simulator, TokenRegistry } from '../src/types.ts';
 import { ALICE, BOB, ROUTER, SPENDER } from '../mocks/data.ts';
 import { codes, NOW } from './helpers.ts';
+import { readsApart } from './reads-apart.ts';
 
 const USDC = '0xaf88d065e77c8cc2239327c5edb3a432268e5831';
 const APES = '0xbc4ca0eda7647a8ab7c2061c2e118a18a936f13d', FAKE_APES = '0x5ca3000000000000000000000000000000000abc', ITEMS = '0x1155000000000000000000000000000000001155';
@@ -204,7 +205,7 @@ test('Native coin a node logs no transfer for (a SELFDESTRUCT) is read from the 
       return new Response(JSON.stringify({ result: [{ calls: calls.map((c, i) => ({ status: '0x1', gasUsed: i === at ? '0xd163' : '0x5208', logs: [],
         returnData: c.data.startsWith('0x4d2301cc') && c.to === '0xca11bde05977b3631167028862be2a173976ca11' ? data(i < at ? 10n ** 18n : after(0xd163n)) : '0x' })) }] }));
     }) as typeof fetch;
-    return { simulator: new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl }), bodies };
+    return { simulator: new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }), bodies };
   };
   const natives = (r: SimulationResult) => r.transfers.filter(t => t.asset === 'native').map(t => [t.from, t.to, t.raw]);
   const alice = ALICE.toLowerCase();
@@ -229,7 +230,7 @@ test('Native coin a node logs no transfer for (a SELFDESTRUCT) is read from the 
     return new Response(JSON.stringify({ result: [{ calls: calls.map((c, i) => ({ status: '0x1', gasUsed: i === at ? '0xd163' : '0x5208', logs: [],
       returnData: c.data.startsWith('0x4d2301cc') && c.data.endsWith(alice.slice(2)) ? data(i < at ? 10n ** 18n : 0n) : c.data.startsWith('0x4d2301cc') ? data(5n) : '0x' })) }] }));
   }) as typeof fetch;
-  const op = (await new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl }).simulate({ chainId: 8453, from: BUNDLER, account: alice, to: ENTRY_POINT, data: '0x', value: 0n }))!;
+  const op = (await new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }).simulate({ chainId: 8453, from: BUNDLER, account: alice, to: ENTRY_POINT, data: '0x', value: 0n }))!;
   assert.deepEqual(natives(op), [[alice, ELSEWHERE, 10n ** 18n]]);
 });
 
@@ -261,7 +262,7 @@ test('Whether a node took a priced call’s gas from its sender is read from its
         return { status: '0x1', gasUsed: '0x5208', logs: [], returnData: c.data.startsWith('0x4d2301cc') ? data(done ? state.steps[done - 1].after : START) : '0x' };
       }) }] }));
     }) as typeof fetch;
-    const simulator = new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl });
+    const simulator = new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) });
     const run = async (given: Step[], requests: SimulationRequest[]) => { state.steps = given; return (await simulator.simulateBatch(requests))!.map(natives); };
     return { run, state };
   };
@@ -379,7 +380,7 @@ test('On a node that splits a block’s gas among the calls that set none, a hea
       });
       return new Response(JSON.stringify({ result: [{ calls: out }] }));
     }) as typeof fetch;
-    return { simulator: new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl }), bodies };
+    return { simulator: new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }), bodies };
   };
   const moved = (r: SimulationResult) => r.transfers.filter(t => t.asset === OG).map(t => [t.from, t.to, t.raw]);
   const request: SimulationRequest = { chainId: 56, from: ALICE.toLowerCase(), to: ROUTER, data: '0xdeadbeef', value: 0n };
@@ -412,6 +413,43 @@ test('On a node that splits a block’s gas among the calls that set none, a hea
   // events stand.
   const c = node(1_100_000n, 600_000n);
   assert.deepEqual(moved((await c.simulator.simulate(request))!), [[OG, ALICE.toLowerCase(), 100n], [ALICE.toLowerCase(), ROUTER, 101n]]);
+});
+
+test('A read pass the node’s gateway refuses for its size is not asked again: the lean pass is asked instead', async () => {
+  // PublicNode's gateway answers a request body over about a megabyte with HTTP 503 and, in `error` itself, "Request
+  // body size limit reached" (Base, 2026-12-11: 735,651 bytes answered, 1,150,931 refused). The same request is
+  // refused the same way, so it isn't asked five times; and the reads the logs call for, a few calls, are asked on
+  // their own. Here the gateway refuses any block of more than 12 calls: the full pass reads every built-in token.
+  const OG = '0x0e0000000000000000000000000000000000000e';
+  const sizes: number[] = [], statuses: number[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const calls = JSON.parse(String(init.body)).params[0].blockStateCalls[0].calls as { to?: string; data: string }[];
+    sizes.push(calls.length);
+    statuses.push(calls.length > 12 ? 503 : 200);
+    if (calls.length > 12) return new Response('{"jsonrpc": "2.0", "id": -1, "code": -32601, "error": "Request body size limit reached. To remove restrictions, order a dedicated full node"}', { status: 503 });
+    let spent = false;
+    const out = calls.map(c => {
+      if (c.data === '0xdeadbeef') { spent = true; return { status: '0x1', gasUsed: '0x7a120', returnData: '0x', logs: [{ address: OG, topics: [T.transfer, w(OG), w(ALICE)], data: data(100n) }, { address: OG, topics: [T.transfer, w(ALICE), w(ROUTER)], data: data(101n) }] }; }
+      if (c.to === OG && c.data.startsWith('0x70a08231') && c.data.endsWith(ALICE.slice(2).toLowerCase())) return { status: '0x1', gasUsed: '0x5208', returnData: data(spent ? 0n : 1_000n), logs: [] };
+      return { status: c.data.startsWith('0x01ffc9a7') ? '0x0' : '0x1', gasUsed: '0x5208', returnData: c.data.startsWith('0x70a08231') || c.data.startsWith('0x4d2301cc') ? data(0n) : '0x', logs: [] };
+    });
+    return new Response(JSON.stringify({ result: [{ calls: out }] }));
+  }) as typeof fetch;
+  const simulator = new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) });
+  const r = (await simulator.simulate({ chainId: 56, from: ALICE.toLowerCase(), to: ROUTER, data: '0xdeadbeef', value: 0n }))!;
+  // The run, the full pass refused once, the lean pass: the balance's own change (1,000 gone), not the events' 101.
+  assert.deepEqual(statuses, [200, 503, 200]);
+  assert.ok(sizes[1] > 12 && sizes[2] <= 12);
+  assert.deepEqual([r.transfers.filter(t => t.asset === OG).map(t => [t.from, t.to, t.raw]), r.balancesRead, r.stateReadError], [[[ALICE.toLowerCase(), ROUTER, 1_000n]], true, undefined]);
+  // A gateway that refuses the lean pass too: the events stand, and the result says why its balances weren't read.
+  const all = new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart((async (url: string, init: RequestInit) => (JSON.parse(String(init.body)).params[0].blockStateCalls[0].calls.length > 1 ? new Response('{"error": "Request body size limit reached."}', { status: 503 }) : fetchImpl(url, init))) as typeof fetch) });
+  const e = (await all.simulate({ chainId: 56, from: ALICE.toLowerCase(), to: ROUTER, data: '0xdeadbeef', value: 0n }))!;
+  assert.deepEqual(e.transfers.filter(t => t.asset === OG).map(t => [t.from, t.to, t.raw]), [[OG, ALICE.toLowerCase(), 100n], [ALICE.toLowerCase(), ROUTER, 101n]]);
+  assert.match(e.stateReadError ?? '', /^RPC HTTP 503: Request body size limit reached/);
+  // Another 503 is asked again, as before (a node that is busy): the answer comes on a later try.
+  let busy = 2;
+  const flaky = new RpcSimulator({ 56: 'http://rpc.invalid' }, { fetchImpl: readsApart((async (url: string, init: RequestInit) => (busy-- > 0 ? new Response('{}', { status: 503 }) : fetchImpl(url, init))) as typeof fetch) });
+  assert.equal((await flaky.simulate({ chainId: 56, from: ALICE.toLowerCase(), to: ROUTER, data: '0xdeadbeef', value: 0n }))!.balancesRead, true);
 });
 
 test('A request not pinned to a block has its balances read on the state its run had, not on a later latest', async () => {
@@ -489,7 +527,7 @@ test('Two accounts read around a call (a Safe and the owner sending its transact
     return new Response(JSON.stringify({ result: [{ calls: calls.map((c, i) => ({ status: '0x1', gasUsed: i === at ? '0xd163' : '0x5208', logs: [],
       returnData: c.data.startsWith('0x70a08231') && c.to === USDC ? data(c.data.endsWith(alice.slice(2)) && i < at ? 5_000_000n : 0n) : '0x' })) }] }));
   }) as typeof fetch;
-  const [r] = (await new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl }).simulateBatch([
+  const [r] = (await new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl: readsApart(fetchImpl) }).simulateBatch([
     { chainId: 8453, from: alice, account: SAFE, to: SAFE, data: '0x6a761202', value: 0n },
     { chainId: 8453, from: alice, to: SAFE, data: '0xa0e67e2b', value: 0n }, // a read of the Safe, sent from the owner: the owner's balances are read too
   ]))!;

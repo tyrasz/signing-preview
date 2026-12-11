@@ -146,13 +146,15 @@ async function replay(b: B, seen?: Set<string>) {
   // bundle whose UserOperation called it came out 2,500 gas under its receipt.)
   const header = headerOf(CHAIN, b as unknown as RpcHeader);
   const forkAt = (trace = false) => new ForkSimulator({ [CHAIN]: URL_ }, { block: () => parent, header: () => header, timeoutMs: 120_000, trace });
+  // The block's earlier transactions for the node's run of one transaction alone (below), as a replay's `before`.
+  let ranBefore: SimulationRequest[] | undefined;
   const simulators = ([
     // Not the block's gas limit: public nodes refuse a simulated block above their RPC gas cap (50M on publicnode,
     // below Ethereum's 60M); the parent's, the node's default, is all but the same.
     // (With the local EVM beside it, as the previewer has it: what RpcSimulator hands over to it is run there. From
     // Amsterdam on that is a transaction on a gas limit over the cap, which the chain's node simulates otherwise:
     // two of 73 on Sepolia on 2026-11-27, both mined and both failing in the node's simulation alone.)
-    ['eth_simulateV1', new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: b.number, time, feeRecipient: header.coinbase, ...randomness, baseFeePerGas: b.baseFeePerGas } }), fork: forkAt() })],
+    ['eth_simulateV1', new RpcSimulator({ [CHAIN]: URL_ }, { replay: () => ({ block: parent, blockOverrides: { number: b.number, time, feeRecipient: header.coinbase, ...randomness, baseFeePerGas: b.baseFeePerGas }, ...(ranBefore && { before: ranBefore }) }), fork: forkAt() })],
     ['fork', forkAt()],
   ] as [string, Simulator][]).filter(([name]) => SIMULATORS.includes(name));
   let taken = 0;
@@ -255,6 +257,25 @@ async function replay(b: B, seen?: Set<string>) {
             });
             try { const again = await sim.simulateBatch!(shifted); if (again?.length === out.length) { out = again; row.l1Shifted = true; } } catch { /* the first run stands */ }
           }
+        }
+        // The node's run reads balances around every call of the batch it is given, for every sender in it: after n
+        // earlier transactions that is some n senders by up to 48 tokens at n + 1 points, in one request. Ethereum's
+        // public node answers such a request HTTP 503 at once, each time asked: for the 19th transaction of block
+        // 26605840 it held 16,770 calls in 3.2 MB (2026-12-11), and of 80 transactions followed that day (eight blocks,
+        // up to index 26) 19 went unread and so unjudged on their tokens: every one from its block's 10th to 14th
+        // transaction on, none before, put down to rate limiting in the summary. Where the reads got no answer, the
+        // transaction is run again alone, after the earlier ones as the replay's own (its `before`: what the
+        // previewer's replay of a mined transaction does), where the reads are of its sender alone (36 calls for that
+        // one, answered). Its result is taken where it ran as the first did: the same outcome on the same gas. That
+        // block's first 20 one-off transactions were then all read (12 of 13 token movements, the other an aToken's
+        // accrual).
+        if (name === 'eth_simulateV1' && before.length && out[out.length - 1].stateReadError) {
+          const first = out[out.length - 1];
+          ranBefore = before;
+          try {
+            const alone = (await sim.simulateBatch!([target]))?.[0];
+            if (alone && !alone.stateReadError && alone.status === first.status && alone.gasUsed === first.gasUsed) { out = [...out.slice(0, -1), alone]; row.readAlone = true; }
+          } catch { /* the first run stands, unread */ } finally { ranBefore = undefined; }
         }
         // Run a second after its block (BNB Chain): what depends on the second (a pool's price observation, written
         // once a second; a reward accruing) can differ, so its gas isn't judged (see below).

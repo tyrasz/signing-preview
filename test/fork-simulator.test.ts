@@ -2180,7 +2180,7 @@ test('Arbitrum: an approval a call the node runs sets is read back through the r
   assert.equal(block.calls.length, 3, JSON.stringify(block.calls.map(c => c.to)));
 });
 
-test('Arbitrum: RpcSimulator\'s reads around each call go in one reader call, as static calls, and read what calls of their own did', async () => {
+test('RpcSimulator\'s reads around each call go in one reader call, as static calls, on Arbitrum One (whose node caps the calls it runs) and on every other chain', async () => {
   // Arbitrum One's public node answers an eth_simulateV1 of more than 30 calls with HTTP 429, every time: read as calls
   // of their own (three a token for one call), a call that named twelve tokens took 51 and lost its reads (2026-11-16).
   clearForkCaches();
@@ -2198,13 +2198,15 @@ test('Arbitrum: RpcSimulator\'s reads around each call go in one reader call, as
     for (const r of Array.isArray(body) ? body : [body]) if (r.method === 'eth_simulateV1') sizes.push(r.params[0].blockStateCalls.reduce((n: number, b: { calls: unknown[] }) => n + b.calls.length, 0));
     return arbFetch(url, init);
   }) as typeof fetch;
-  // The same batch on another chain, whose reads are calls of their own, and on Arbitrum One.
+  // The same batch on another chain and on Arbitrum One. (Another chain's reads were calls of their own, 51 here,
+  // until 2026-12-11: a call can change state, and code a read reached could tell by it that it was being simulated.
+  // test/static-reads.test.ts.)
   const plain = (await new RpcSimulator({ 1: ARB_URL }, { fetchImpl: counting }).simulateBatch(batch(1)))!;
   const plainSize = sizes.at(-1)!;
   const packed = (await new RpcSimulator({ 42161: ARB_URL }, { fetchImpl: counting }).simulateBatch(batch(42161)))!;
   // Five calls: the reads, each call, the reads after it.
   assert.equal(sizes.at(-1), 5);
-  assert.ok(plainSize > 30, String(plainSize));
+  assert.equal(plainSize, 5);
   const view = (r: SimulationResult) => [r.status, r.balancesRead, r.readAssets, moved(r), r.stateReadError];
   assert.deepEqual(packed.map(view), plain.map(view));
   // What they read: DAI moved, the program (a token here) read and unmoved, the native coin sent.

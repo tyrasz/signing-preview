@@ -280,6 +280,12 @@ function unavailableState(error: unknown, block: string): Error {
 
 /** A node's answer when it is turning requests away. */
 const RATE_LIMITED = /rate limit|too many requests|adjustable limit/i;
+/**
+ * A node's gateway refusing a request for its size, which asking again doesn't change. PublicNode's answers HTTP 503
+ * "Request body size limit reached" to a body over about a megabyte (Base, 2026-12-11: 735,651 bytes answered,
+ * 1,150,931 refused, five times over).
+ */
+const TOO_LARGE = /body size limit|request entity too large|payload too large/i;
 /** What the read pass allows each read of gas, where the block's limit is raised for them (see readState). */
 const READ_GAS_ROOM = 200_000n;
 /** An OP Stack node's refusal of a simulated block whose calls exceed its DA footprint (see daRoom). */
@@ -842,12 +848,14 @@ export class RpcSimulator implements Simulator {
       // (What a failure says is read without where the node is: src/upstream.ts.)
       const res = await this.fetchImpl(url, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(20_000), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }).catch((e: unknown) => { throw unsaid(e); });
       const retry = () => attempt < 4 && new Promise(r => setTimeout(r, 500 * 2 ** attempt)).then(() => true);
-      if ((res.status === 429 || res.status >= 500) && await retry()) continue;
-      if (!res.ok) {
-        // A node that refuses says why in the body (a public node asked for a block it counts as archive answers 403).
-        const why = await readJson(res, 64 * 1024).then(b => (b as { error?: { message?: string } } | null)?.error?.message, () => undefined);
-        throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${withheld(why)}` : ''}`);
-      }
+      // A node that refuses says why in the body (a public node asked for a block it counts as archive answers 403;
+      // PublicNode's gateway puts it in `error` itself, a string). A request refused for its size (HTTP 413, or a
+      // 5xx that says so: TOO_LARGE) isn't asked again: the same request is refused the same way, and the four tries
+      // took 7.5 seconds of each replayed transaction deep in a block, on a node that keeps two minutes of state.
+      const why = res.ok ? undefined : await readJson(res, 64 * 1024).then(b => { const e = (b as { error?: string | { message?: string } } | null)?.error; return typeof e === 'string' ? e : e?.message; }, () => undefined);
+      const tooLarge = res.status === 413 || (!res.ok && typeof why === 'string' && TOO_LARGE.test(why));
+      if ((res.status === 429 || res.status >= 500) && !tooLarge && await retry()) continue;
+      if (!res.ok) throw new Error(`RPC HTTP ${res.status}${typeof why === 'string' ? `: ${withheld(why)}` : ''}`);
       const body = answered(await readJson(res, NODE_ANSWER_MOST).catch((e: unknown) => { throw unsaid(e); }) as { result?: unknown; error?: { code?: number; message?: string; data?: Hex } } | null);
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(`${method}: the node's answer is not a JSON-RPC answer`);
       if (body.error && (body.error.code === -32005 || body.error.code === 429 || (limitIsAnswer ? /rate limit|too many requests/i : RATE_LIMITED).test(body.error.message ?? '')) && await retry()) continue;
@@ -983,7 +991,8 @@ export class RpcSimulator implements Simulator {
    *   after each one, so amounts are what balances do (share-based tokens round; WETH-style wrappers emit Deposit and
    *   Withdrawal rather than Transfer, which logs alone miss);
    * - every permission the senders granted so far, after each call (many tokens spend allowances without an event).
-   * The reads come from the zero address, so they don't move the senders' nonces. If the re-run's outcomes differ
+   * The reads come from the zero address, so they don't move the senders' nonces, and are made as static calls, so
+   * they can't change what the calls after them do (packReads). If the re-run's outcomes differ
    * from the first (the state moved on), the event-based values stand.
    *
    * BNB Chain's public node (reth-bsc) splits the block's gas evenly among the calls that set none: 22
@@ -1082,16 +1091,17 @@ export class RpcSimulator implements Simulator {
       else { charges ??= says; add(says); }
       return true;
     };
-    // (On a node that caps the calls it runs, the reads between calls go packed: packReads.)
-    const pack = PACKED_READS.has(reqs[0].chainId) ? packReads(calls) : undefined;
-    const sentOverrides = pack ? { ...stateOverrides, [VIEW_READER]: { code: VIEW_READER_CODE } } : stateOverrides;
+    // (The reads between calls go packed, as static calls: packReads.)
+    const pack = packReads(calls, PACKED_READS.has(reqs[0].chainId));
+    const sentOverrides = { ...stateOverrides, [VIEW_READER]: { code: VIEW_READER_CODE } };
     // (`roomier`: the block's gas limit raised by what the reads use, where the node refused it for its gas: below.)
-    const ask = (roomier?: Record<string, string>) => this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...(pack?.calls ?? calls)], ...((roomier ?? blockOverrides) && { blockOverrides: roomier ?? blockOverrides }), ...(sentOverrides && { stateOverrides: sentOverrides }) }], validation: false }, tag]);
+    const ask = (roomier?: Record<string, string>) => this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...pack.calls], ...((roomier ?? blockOverrides) && { blockOverrides: roomier ?? blockOverrides }), stateOverrides: sentOverrides }], validation: false }, tag]);
     // (A public node that rate-limits for longer than post's quick retries, as Arbitrum One's does GitHub's runners:
     // asked once more after a pause, since without these reads the amounts are only the events'. It says so in an
     // error or with HTTP 429, which post throws once its own retries are spent. Once only: a preview waits on it.)
     const busy = (m?: string) => !!m && (RATE_LIMITED.test(m) || /HTTP 429/.test(m));
-    const patiently = () => ask().catch((e: Error) => { if (busy(e.message)) return { error: { message: e.message } }; throw e; });
+    // (A request the node's gateway refuses for its size is an answer too: the lean pass is asked instead, below.)
+    const patiently = () => ask().catch((e: Error) => { if (busy(e.message) || TOO_LARGE.test(e.message)) return { error: { message: e.message } }; throw e; });
     let reply = await patiently();
     if (busy(reply.error?.message)) { await new Promise(r => setTimeout(r, 3000)); reply = await patiently(); }
     // The node refuses a call where the block's gas used so far and the call's own limit pass the block's limit
@@ -1102,11 +1112,11 @@ export class RpcSimulator implements Simulator {
     if (/block gas limit exceeded/i.test(reply.error?.message ?? '') && before.length) {
       // (The simulated block's limit is its base block's, unless the replay names its own header.)
       const limit = reqs[0]?.at?.header.gasLimit ?? await this.post(url, 'eth_getBlockByNumber', [tag, false]).then(b => BigInt((b.result as { gasLimit: string }).gasLimit), () => undefined);
-      const reads = BigInt((pack?.calls ?? calls).length - callIndex.length);
+      const reads = BigInt(calls.length - callIndex.length);
       if (limit !== undefined) reply = await ask({ ...blockOverrides, gasLimit: `0x${(limit + reads * READ_GAS_ROOM).toString(16)}` }).catch((e: Error) => ({ error: { message: e.message } }));
     }
     const body = reply as { result?: { calls: RawCallResult[] }[] };
-    const answered = body.result?.[0]?.calls?.slice(before.length), out = answered && pack ? pack.expand(answered) : answered;
+    const answered = body.result?.[0]?.calls?.slice(before.length), out = answered && pack.expand(answered);
     // Where the re-run didn't run, or didn't go the same way (its reads would describe a different execution), the
     // tokens the logs name are asked again in a lean pass (leanReads). On a node that splits the block's gas among
     // the calls that set none, a call that set none may have run short among the reads, and a batch's thousands of
@@ -1115,7 +1125,17 @@ export class RpcSimulator implements Simulator {
     // have gone another way (an aggregator that catches a sub-swap running out).
     const differs = (ci: number, i: number) => (out![ci].status === '0x1') !== (parsed[i].status === 'success')
       || (reqs[i].gas === undefined && parsed[i].gasUsed !== undefined && BigInt(out![ci].gasUsed) !== parsed[i].gasUsed);
-    const starved = !out || out.length !== calls.length ? /intrinsic gas too low/i.test((body as { error?: { message?: string } }).error?.message ?? '')
+    // So is a pass the node's gateway refused for its size (TOO_LARGE), and one whose reads' gas, with the calls' own
+    // limits, the node still counts past the block's ("Block gas limit exceeded", with no room made above or not
+    // enough). A batch of many requests from as many senders, as a block's transactions replayed one after another
+    // are, reads every sender's balance of every token between every two of them: 3,156 calls and more were refused
+    // for the block's gas and 6,096 (1.15 MB) and more for their size. (Base and OP Mainnet's public nodes,
+    // 2026-12-11: of 270 transactions replayed up to 60 deep in their blocks, the balances of 54 went unread for the
+    // size and of 12 for the gas. In Base's block 68938010, 20 transactions up to index 40: 12 unread before and 8
+    // with this, the lean passes of 611 to 1,184 calls answered and those of 1,359 and more refused for the block's
+    // gas in their turn; a median 0.4 seconds a transaction for 8.6, the refused request asked once for five times.)
+    const refusal = (body as { error?: { message?: string } }).error?.message ?? '';
+    const starved = !out || out.length !== calls.length ? /intrinsic gas too low|block gas limit exceeded/i.test(refusal) || TOO_LARGE.test(refusal)
       : callIndex.some(differs) ? reqs.some(r => r.gas === undefined) : undefined;
     if (starved !== undefined) {
       // (The native coin too, as below. And a whole UserOperation's EntryPoint: its request, run for the account from
@@ -1216,10 +1236,10 @@ export class RpcSimulator implements Simulator {
     const stateOverrides = await simulateV1Overrides(reqs, this.stateOf(reqs));
     const blockOverrides = await this.blockOverrides(url, reqs);
     const before = await this.before(reqs[0].chainId, reqs, fitted);
-    const pack = PACKED_READS.has(reqs[0].chainId) ? packReads(calls) : undefined;
-    const sentOverrides = pack ? { ...stateOverrides, [VIEW_READER]: { code: VIEW_READER_CODE } } : stateOverrides;
-    const body = await this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...(pack?.calls ?? calls)], ...(blockOverrides && { blockOverrides }), ...(sentOverrides && { stateOverrides: sentOverrides }) }], validation: false }, tag]) as { result?: { calls: RawCallResult[] }[] };
-    const answered = body.result?.[0]?.calls?.slice(before.length), out = answered && pack ? pack.expand(answered) : answered;
+    const pack = packReads(calls, PACKED_READS.has(reqs[0].chainId));
+    const sentOverrides = { ...stateOverrides, [VIEW_READER]: { code: VIEW_READER_CODE } };
+    const body = await this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls: [...before, ...pack.calls], ...(blockOverrides && { blockOverrides }), stateOverrides: sentOverrides }], validation: false }, tag]) as { result?: { calls: RawCallResult[] }[] };
+    const answered = body.result?.[0]?.calls?.slice(before.length), out = answered && pack.expand(answered);
     if (!out || out.length !== calls.length) return undefined;
     if (callIndex.some((ci, i) => (out[ci].status === '0x1') !== (parsed[i].status === 'success') || (parsed[i].gasUsed !== undefined && BigInt(out[ci].gasUsed) !== parsed[i].gasUsed))) return undefined;
     const values = new Map<string, bigint>();
@@ -1274,8 +1294,18 @@ const READER = '0x0000000000000000000000000000000000000000';
  * The calls of an eth_simulateV1 with each run of reads (calls from READER) packed into one call to VIEW_READER, as
  * static calls, and `expand`, which gives the answer back one result a call, as the calls unpacked would have had it.
  * (A read with calldata over VIEW_READER's 128 bytes stays a call of its own; none of readState's is.)
+ *
+ * On every chain, not only where the node caps the calls it runs (2026-12-11). A read sent as a call of its own can
+ * change state, and it runs in the simulated block before the request's call: code it reached (the call's target is
+ * read as a token would be) could note that the zero address had called it and do something else when the request's
+ * call came, in that run alone. The run was taken for the same execution by its status (and its gas, where the
+ * request names no gas limit), and its balances replaced what the first run's events said: on Ethereum's and Base's
+ * public nodes, 1 ETH sent to code that keeps it unless the zero address called first was shown coming back. A
+ * static call can't leave anything behind for the call after it. (`gasNamed`: the reader's call names its gas where
+ * the block has room for any, Arbitrum One; elsewhere it takes what the node gives a call that names none, as the
+ * reads did, so that limits added up don't pass the block's.)
  */
-function packReads(calls: SimCall[]): { calls: unknown[]; expand: <T extends { status: string; returnData: Hex }>(out: T[]) => T[] } {
+function packReads(calls: SimCall[], gasNamed: boolean): { calls: unknown[]; expand: <T extends { status: string; returnData: Hex }>(out: T[]) => T[] } {
   const packed: unknown[] = [], where: [number, number][] = [], counts = new Map<number, number>();
   const isRead = (c: SimCall) => c.from === READER && !!c.to && (c.data ?? '0x').length <= 2 + 256;
   for (let k = 0; k < calls.length;) {
@@ -1283,7 +1313,7 @@ function packReads(calls: SimCall[]): { calls: unknown[]; expand: <T extends { s
     const views: [string, Hex][] = [];
     while (k < calls.length && isRead(calls[k])) { where.push([packed.length, views.length]); views.push([calls[k].to!, (calls[k].data ?? '0x') as Hex]); k++; }
     counts.set(packed.length, views.length);
-    packed.push({ from: READER, to: VIEW_READER, data: viewReads(views), gas: `0x${(READ_GAS * BigInt(views.length) + 1_000_000n).toString(16)}` });
+    packed.push({ from: READER, to: VIEW_READER, data: viewReads(views), ...(gasNamed && { gas: `0x${(READ_GAS * BigInt(views.length) + 1_000_000n).toString(16)}` }) });
   }
   return {
     calls: packed,
