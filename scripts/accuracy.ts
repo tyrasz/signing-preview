@@ -61,7 +61,7 @@ const ONLY_TYPE = arg('only-type', ''), SIMULATORS = arg('simulators', CHAIN ===
 const rpc = retryingTransport(new JsonRpcClient({ [CHAIN]: URL_ }, { timeoutMs: 20_000, retries: CHAIN === 42161 ? 8 : 4, retryDelayMs: CHAIN === 42161 ? 1000 : 400 }));
 type Hex = `0x${string}`;
 type Auth = { address: Hex; chainId: Hex; nonce: Hex; r: Hex; s: Hex; yParity: Hex };
-type T = { hash: string; from: string; to: string | null; input: Hex; value: string; transactionIndex: string; type: string; gas: string; gasPrice: string; nonce: string; maxFeePerGas?: string; maxPriorityFeePerGas?: string; accessList?: { address: string; storageKeys: string[] }[]; authorizationList?: Auth[] };
+type T = { hash: string; from: string; to: string | null; input: Hex; value: string; transactionIndex: string; type: string; gas: string; gasPrice: string; nonce: string; mint?: string; maxFeePerGas?: string; maxPriorityFeePerGas?: string; accessList?: { address: string; storageKeys: string[] }[]; authorizationList?: Auth[] };
 type B = { number: Hex; hash: Hex; timestamp: Hex; miner: string; mixHash: Hex; gasLimit: Hex; baseFeePerGas: Hex; transactions: T[] };
 type R = { transactionHash: string; status: string; gasUsed: string; gasUsedForL1?: string; l1Fee?: string; operatorFeeScalar?: string; operatorFeeConstant?: string; effectiveGasPrice: string; logs: { address: string; topics: string[]; data: string }[] };
 /** What the sender paid beyond gas × price: an OP Stack chain's L1 data fee and operator fee (Isthmus). */
@@ -209,7 +209,10 @@ async function replay(b: B, seen?: Set<string>) {
     // EVM takes out of its gas limit as the chain did: given none, a call ran on more gas than it had on-chain.)
     const l1Of = (x: T) => { const rc = receipts.find(y => y.transactionHash === x.hash); return rc?.gasUsedForL1 !== undefined ? BigInt(rc.gasUsedForL1) : undefined; };
     const withL1 = (q: SimulationRequest, x: T): SimulationRequest => (CHAIN === 42161 && l1Of(x) !== undefined ? { ...q, gasForL1: l1Of(x) } : q);
-    const beforeTxs = b.transactions.slice(0, index).filter(x => !SYSTEM.has(x.type) || x.from.toLowerCase() === L1_INFO_DEPOSITOR);
+    // (And its other deposits that carry no coin, as the previewer's replay runs them, src/replay.ts: an L1 message
+    // relayed through the L2CrossDomainMessenger, which transactions after it in the block can act on.)
+    const coinless = (x: T) => OP_STACK.has(CHAIN) && x.type === '0x7e' && !!x.to && BigInt(x.value) === 0n && BigInt(x.mint ?? '0x0') === 0n;
+    const beforeTxs = b.transactions.slice(0, index).filter(x => !SYSTEM.has(x.type) || x.from.toLowerCase() === L1_INFO_DEPOSITOR || coinless(x));
     const before = await Promise.all(beforeTxs.map(async x => withL1(await reqOf(x, parent), x)));
     // OP Stack: the preview's L1 data fee for this transaction, at the block's L1 prices (set by its first, deposit
     // transaction, so read after the block), against the receipt's.

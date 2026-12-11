@@ -106,6 +106,30 @@ test('A mined transaction is replayed where it ran, and the run is compared with
   assert.match(p.decoding.notes.join(' '), /No trace/);
 });
 
+test('An OP Stack block’s deposit that carries no coin runs before the transactions after it', async () => {
+  // An L1 message relayed to the chain is a deposit (type 0x7e) from the aliased L1 messenger: it mints and sends
+  // nothing, and changes what later transactions of its block meet. OP Mainnet, 2026-12-11, block 160690636: a bridge
+  // deposit relayed so was the block's second transaction; two transactions after it, replayed without it, came out
+  // reverted (129,939 gas for a receipt that succeeded on 282,669) and on 35,947 gas for 498,006, and as their
+  // receipts with it run first, as a call from its sender at no price.
+  const MESSENGER = '0x36bde71c97b33cc4729cf772ae268934f7ab70b2', L2_MESSENGER = '0x4200000000000000000000000000000000000007';
+  const relayed = tx(1, { from: MESSENGER, to: L2_MESSENGER, type: '0x7e', input: '0xd764ad0b', gas: '0x7e576', gasPrice: '0x0', mint: '0x0' });
+  const run = async (second: Record<string, unknown>) => {
+    const { deps: d, batches } = deps(ran());
+    const rpc = d.rpc!, inner = rpc.call.bind(rpc);
+    const txs = [TXS[0], second, ...TXS.slice(2)];
+    rpc.call = (async (c: number, method: string, params: unknown[]) => (method === 'eth_getBlockByNumber' && params[1] && Number(BigInt(params[0] as string)) === 100 ? { ...header(100), transactions: txs } : inner(c, method, params))) as typeof rpc.call;
+    await replayTransaction({ chainId: 8453, hash: TXS[3].hash }, {}, d);
+    return batches[0][0].at!.before!.map(r => [r.from, r.to, r.gas, r.gasPrice, r.value]);
+  };
+  const info = [DEPOSITOR, '0x4200000000000000000000000000000000000015', 1_000_000n, 0n, 0n], bob = [BOB.toLowerCase(), ALICE, 21_000n, 0x6000000n, 10n ** 18n];
+  assert.deepEqual(await run(relayed), [info, [MESSENGER, L2_MESSENGER, 0x7e576n, 0n, 0n], bob]);
+  // A deposit that mints coin to its sender, or sends some, is left out as before: a call from it hasn't that coin.
+  assert.deepEqual(await run({ ...relayed, mint: '0x1' }), [info, bob]);
+  assert.deepEqual(await run({ ...relayed, value: '0x1' }), [info, bob]);
+  assert.deepEqual(await run(TXS[1]), [info, bob]);
+});
+
 test('A replay that doesn’t come out as the receipt says so', async () => {
   const other = { ...LOG, data: pad(hex(199_000_000n)) };
   const cases: [Partial<SimulationResult>, RegExp][] = [

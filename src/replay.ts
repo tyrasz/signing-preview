@@ -21,6 +21,8 @@ type Auth = { address: string; chainId: string; nonce: string; r: string; s: str
 type RpcTx = {
   hash: string; from: string; to: string | null; input: Hex; value: string; transactionIndex: string; type: string; gas: string; gasPrice?: string; nonce: string; blockNumber: string | null;
   maxFeePerGas?: string; maxPriorityFeePerGas?: string; accessList?: { address: string; storageKeys: string[] }[]; authorizationList?: Auth[]; blobVersionedHashes?: string[]; maxFeePerBlobGas?: string;
+  /** An OP Stack deposit's: the coin the chain mints to its sender before it runs. */
+  mint?: string;
 };
 type RpcBlock = RpcHeader & { transactions: RpcTx[] };
 type RpcReceipt = {
@@ -86,6 +88,12 @@ function isSystem(chainId: number, t: RpcTx, b: RpcHeader): boolean {
   if (chainId === 137) return t.from.toLowerCase() === ZERO && (t.to ?? '').toLowerCase() === ZERO;
   return false;
 }
+
+/** An OP Stack deposit that neither mints nor sends coin: it runs as a call from its sender at no price (replayContext). */
+const coinlessDeposit = (chainId: number, t: RpcTx): boolean => {
+  const none = (v: string | undefined) => { try { return BigInt(v ?? '0x0') === 0n; } catch { return false; } };
+  return OP_STACK.has(chainId) && t.type === '0x7e' && !!t.to && none(t.value) && none(t.mint);
+};
 
 /** A function's result, worked out the first time it is asked for. */
 function once<T>(f: () => Promise<T>): () => Promise<T> {
@@ -240,7 +248,13 @@ export async function replayContext(input: { chainId: number; hash: string }, de
   // The list also has what the transaction itself changed (its own entry): a trace is checked against it.
   const own = state && accessList && accessListChanges(accessList, index + 1, index + 1);
   const at = { block: parent, header: { ...header, ...(blobBaseFee !== undefined && { blobBaseFee }) }, required: true, ...(state && { state }) };
-  const earlier = block.transactions.filter(t => Number(BigInt(t.transactionIndex)) < index && (!isSystem(chainId, t, block) || t.from.toLowerCase() === L1_INFO_DEPOSITOR));
+  // (And an OP Stack block's other deposits that carry no coin, an L1 message relayed to the chain: they run as calls
+  // from their senders at no price. OP Mainnet, 2026-12-11, block 160690636: a bridge deposit relayed through the
+  // L2CrossDomainMessenger was the block's second transaction, and two transactions after it, replayed without it,
+  // came out reverted at 129,939 gas for a receipt that succeeded on 282,669, and at 35,947 gas for 498,006; with
+  // it run first, both as their receipts to the gas. A deposit that mints or sends coin is still left out: its
+  // sender is given that coin by the chain, which a call from it isn't.)
+  const earlier = block.transactions.filter(t => Number(BigInt(t.transactionIndex)) < index && (!isSystem(chainId, t, block) || t.from.toLowerCase() === L1_INFO_DEPOSITOR || coinlessDeposit(chainId, t)));
   // Where the gas limits of the transactions up to this one add up to more than the block's (BNB Chain's blocks:
   // each is given far more than it uses), a node that adds them up won't run them as they are. What each earlier
   // one used can then be asked for (the block's receipts, read once and only then), to size a run on less gas each
