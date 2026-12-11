@@ -40,6 +40,8 @@ const NATIVE_PSEUDO_TOKEN = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
 export const NATIVE_LOG_ADDRESS = '0xfffffffffffffffffffffffffffffffffffffffe';
 /** Multicall3, at this address on every chain the previewer simulates on: getEthBalance(address) reads a native balance. */
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
+/** The account takesGas asks a node about: made up, and given its coin and no code by the run that asks. */
+const WITNESS = '0x00000000000000000000000000000000771e55ed';
 
 type RawCallResult = { status: string; gasUsed: string; maxUsedGas?: string; returnData: Hex; logs?: { address: string; topics: string[]; data: string }[]; error?: { message?: string; data?: Hex } };
 
@@ -326,10 +328,11 @@ export class RpcSimulator implements Simulator {
   /** Chains whose node refused a call that names blob hashes (see buildable). */
   private noBlobCalls = new Lapsing<number>();
   /**
-   * Chains whose node last answered a priced call without having taken its gas from the sender (readState's
-   * unloggedNative). An answer that shows which it did is read by itself; this is for one that doesn't.
+   * Chains whose node was asked whether it takes a priced call's gas from its sender (takesGas), and didn't, or did:
+   * for a call's answer that doesn't show which (readState's unloggedNative). One that shows it is read by itself.
    */
   private gasUnpaid = new Lapsing<number>();
+  private gasPaid = new Lapsing<number>();
   /** `urls`: an RPC per chain. See RpcSimulatorOptions for the fallback simulator and replays. */
   constructor(urls: Record<number, string>, options: RpcSimulatorOptions = {}) {
     this.urls = urls;
@@ -392,6 +395,30 @@ export class RpcSimulator implements Simulator {
   private async before(chainId: number, reqs?: SimulationRequest[], fitted?: SimulationRequest[]): Promise<unknown[]> {
     const before = fitted ?? this.replay?.(chainId)?.before ?? reqs?.[0]?.at?.before ?? [];
     return Promise.all(before.map(async req => ({ from: req.from, ...(req.to && { to: req.to }), data: req.data, value: '0x' + req.value.toString(16), ...await simulationFields(this.buildable(chainId, req)) })));
+  }
+  /**
+   * Whether this chain's node takes a priced call's gas from its sender, asked with a call nothing of the request
+   * has a hand in: an account made up for it and given coin sends itself nothing at the request's price, in a block
+   * as the request's is made, and its balance is read after. Less than it was given: the node charges. The same: it
+   * doesn't. Measured on 2026-12-11: Base's public node takes nothing, and Ethereum's, OP Mainnet's, BNB Chain's,
+   * Polygon's, Sepolia's and Arbitrum One's each take the gas used at the price. Remembered for ten minutes either
+   * way, so it is one request more in that time, and only for a chain where a call's own answer didn't say.
+   * Undefined where the node didn't answer it so.
+   */
+  private async takesGas(url: string, tag: string, req: SimulationRequest, blockOverrides?: Record<string, string>): Promise<boolean | undefined> {
+    const chain = req.chainId, price = req.gasPrice ?? 0n;
+    if (this.gasUnpaid.has(chain)) return false;
+    if (this.gasPaid.has(chain)) return true;
+    // (Gas for more than a transfer's 21,000: Arbitrum One's node counts the data's cost on its parent chain in.)
+    const gas = 200_000n, held = gas * price + 10n ** 18n, hex = (n: bigint) => `0x${n.toString(16)}`;
+    const calls = [{ from: WITNESS, to: WITNESS, value: '0x0', gas: hex(gas), ...priceFields({ gasPrice: price, authorizationList: req.authorizationList, unsignedAuthorizations: req.unsignedAuthorizations }) },
+      { from: READER, to: MULTICALL3, data: `0x4d2301cc${WITNESS.slice(2).padStart(64, '0')}` }];
+    const reply = await this.post(url, 'eth_simulateV1', [{ blockStateCalls: [{ calls, ...(blockOverrides && { blockOverrides }), stateOverrides: { [WITNESS]: { balance: hex(held), code: '0x' } } }], validation: false }, tag]).catch(() => undefined);
+    const [ran, read] = (reply?.result as { calls?: RawCallResult[] }[] | undefined)?.[0]?.calls ?? [];
+    if (ran?.status !== '0x1' || read?.status !== '0x1' || !/^0x[0-9a-fA-F]{64}$/.test(read.returnData ?? '')) return undefined;
+    const now = BigInt(read.returnData), taken = now === held ? false : now < held && now >= held - gas * price ? true : undefined;
+    if (taken !== undefined) (taken ? this.gasPaid : this.gasUnpaid).add(chain);
+    return taken;
   }
   /**
    * A call as this chain's node will take it. BNB Chain's node refuses any call that names blob hashes ("Transaction
@@ -1018,14 +1045,22 @@ export class RpcSimulator implements Simulator {
     // every preview on Base showed its sender receiving what the gas costs (a wrap of 1 wei: "ETH in 166688016523").
     // So a balance that moved by the logged transfers less the fee says the node charged it, and one that moved by
     // the logged transfers alone that it didn't. One that moved otherwise (coin that came or went unlogged besides,
-    // as a SELFDESTRUCT's does on some nodes) doesn't say: it is read as the request's other calls said (settle),
-    // else as the node last said (gasUnpaid), else as charged.
-    const recipient = blockOverrides?.feeRecipient?.toLowerCase(), chain = reqs[0].chainId;
+    // as a SELFDESTRUCT's does on some nodes) doesn't say: the node is asked with a call of this file's own
+    // (takesGas), and where that doesn't say either it is read as the request's other calls said, else as charged.
+    // (It was read as the request's other calls said, else as a call's answer last said of the chain, else as
+    // charged. Both are the request's to steer, review found on 2026-12-11: on a node that takes no gas and with
+    // nothing yet said of it, a contract that pays the sender 1 wei unlogged has the answer not say, and the preview
+    // showed the fee coming in with the wei, 0.536030000000000001 ETH at a tip the request names; and on a node that
+    // charges, a call that pays its sender back the fee to the wei read as a node that doesn't, for the next
+    // sender's preview too.)
+    const recipient = blockOverrides?.feeRecipient?.toLowerCase();
     let charges: boolean | undefined;
     const unsure: ((paid: boolean) => void)[] = [];
-    const settle = () => {
-      if (charges === true) this.gasUnpaid.delete(chain); else if (charges === false) this.gasUnpaid.add(chain);
-      for (const add of unsure.splice(0)) add(charges ?? !this.gasUnpaid.has(chain));
+    const settle = async () => {
+      if (!unsure.length) return;
+      const priced = reqs.find(r => r.gasPrice !== undefined)!;
+      const taken = await this.takesGas(url, tag, priced, blockOverrides);
+      for (const add of unsure.splice(0)) add(taken ?? charges ?? true);
     };
     // (Whether the owner's native transfers now add up to what its balance did: a call that read it, its readAssets.)
     const unloggedNative = (p: SimulationResult, i: number, owner: string, x: bigint, y: bigint, gasUsed = p.gasUsed): boolean => {
@@ -1109,7 +1144,7 @@ export class RpcSimulator implements Simulator {
         p.balancesRead = true;
         p.readAssets = readAssets;
       });
-      settle();
+      await settle();
       return;
     }
     if (!out) return;
@@ -1155,7 +1190,7 @@ export class RpcSimulator implements Simulator {
       p.balancesRead = true;
       p.readAssets = readAssets;
     });
-    settle();
+    await settle();
   }
 
   /**
