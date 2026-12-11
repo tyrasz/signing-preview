@@ -499,7 +499,18 @@ for (const name of SIMULATORS) {
 const differing = rows.filter(r => SIMULATORS.some(n => (r[n] as Record<string, any> | undefined)?.differs)).length;
 const notCharged = rows.filter(r => SIMULATORS.some(n => (r[n] as Record<string, any> | undefined)?.l1FeeNotCharged)).length;
 const unread = rows.filter(r => SIMULATORS.some(n => (r[n] as Record<string, any> | undefined)?.unread)).length;
-if (unread) say(`  ${unread} whose balances the node didn't answer the reads of (a public node rate limiting): their token amounts${NATIVE_UNLOGGED.has(CHAIN) ? ' and native ones' : ''} are the events', reported and not judged`);
+// Why, in the node's own words and how often: it isn't always a node turning requests away for now. (BNB Chain,
+// 2026-12-11: 15 of 60 transactions replayed up to 21 deep in their blocks, each one "RPC HTTP 503", which was the
+// public node refusing the read request for its size. This line said "a public node rate limiting".) The words are
+// a node's: cut to 80 characters, and without the backticks and line ends that would end the summary's code block.
+const unreadWhy = new Map<string, number>();
+for (const r of rows) for (const n of SIMULATORS) {
+  const why = (r[n] as Record<string, any> | undefined)?.unread;
+  if (typeof why !== 'string' || !why) continue;
+  const said = why.replace(/[`\r\n]/g, ' ').slice(0, 80);
+  unreadWhy.set(said, (unreadWhy.get(said) ?? 0) + 1);
+}
+if (unread) say(`  ${unread} whose balances the node didn't answer the reads of (${[...unreadWhy].map(([why, n]) => `${n}: ${why}`).join('; ')}): their token amounts${NATIVE_UNLOGGED.has(CHAIN) ? ' and native ones' : ''} are the events', reported and not judged`);
 if (notCharged) say(`  ${notCharged} whose receipt names an L1 data fee their sender's balance didn't pay`);
 const bumped = rows.filter(r => r.timeBumped).length;
 // What wasn't replayed, by why (a block number or hash in the reason left out, so that alike ones count together).

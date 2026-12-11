@@ -35,13 +35,18 @@
 //     call leaves, transient storage across frames, writes in a static context, what calls and account reads cost,
 //     failed creations, SELFDESTRUCT, which accounts are warm, and what one transaction of a block leaves the next.
 // --only-combinations runs those alone. RULES_FULL=1 prints, for each program that differs, both sides in full.
+// --fuzz N --seed S adds N random programs (fuzzPrograms; --only-fuzz: those alone). --fuzz-wide makes them
+// wideFuzzPrograms' (more kinds of step, a search for the least gas a call inside needs, a second run as the block's
+// next transaction); --fuzz-boundaries runs each on the gas the node says it needs and one less instead;
+// --immediates runs EIP-8024's three opcodes with every immediate; --programs file.json runs the programs of a file
+// (what a wide program's difference prints, in an array); --fuzz-creations sends each wide program as a creation.
 // On Arbitrum, whose node adds a charge for L1 data, gas is compared less that charge; not where the node has only
 // eth_call.
 // --strict exits with 1 when anything differs or a chain's fork isn't the one checked. Read-only: nothing is sent.
 // --next runs it all at the fork a chain has scheduled (eth_config's next): in a block at the fork's time, which a
 // node's eth_simulateV1 runs under the fork's rules (BNB Chain's does), so the local EVM can be checked before the
 // fork takes effect. A chain with none scheduled is passed over.
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash, createSign, generateKeyPairSync } from 'node:crypto';
 import { getActivePrecompiles } from '@ethereumjs/evm';
 import { createCustomCommon, Mainnet } from '@ethereumjs/common';
@@ -65,6 +70,12 @@ import type { SimulationRequest } from '../src/types.ts';
 const arg = (name: string, fallback: string) => { const i = process.argv.indexOf(`--${name}`); return i > 0 ? process.argv[i + 1] : fallback; };
 const STRICT = process.argv.includes('--strict'), SUMMARY_MD = arg('summary-md', ''), OUT = arg('out', ''), NEXT = process.argv.includes('--next');
 const FAMILY = arg('family', ''), FUZZ = Number(arg('fuzz', '0')), SEED = Number(arg('seed', String(Date.now() % 1_000_000))), ONLY_FUZZ = process.argv.includes('--only-fuzz');
+/** --fuzz-wide: the random programs are wideFuzzPrograms' (more kinds of step); --programs file: the programs of a JSON file, alone; --fuzz-boundaries: the random programs on the gas each needs and one less (fuzzBoundaries), in place of as they are. */
+const FUZZ_WIDE = process.argv.includes('--fuzz-wide'), PROGRAMS = arg('programs', ''), FUZZ_BOUNDARIES = process.argv.includes('--fuzz-boundaries');
+/** --fuzz-creations, with --fuzz-wide: each wide program is sent as a creation transaction, its code the initcode. */
+const FUZZ_CREATIONS = process.argv.includes('--fuzz-creations');
+/** --immediates: immediatePrograms' (EIP-8024's opcodes with every immediate), alone. */
+const IMMEDIATES = process.argv.includes('--immediates');
 /** --only-context: the block-context and system-contract programs alone (contextPrograms). */
 const ONLY_CONTEXT = process.argv.includes('--only-context');
 /** --only-gas: the gas programs alone (gasPrograms, and the boundaries after them). */
@@ -165,6 +176,11 @@ function crafted(amsterdam: boolean): Program[] {
     // transaction is, before the next call in the block reads it; a program burning 19,687,885 gas so moved it.)
     { label: "BALANCE of the fee recipient, in a call that pays for its gas", code: asm(`COINBASE BALANCE ${RET}`), priced: true, first: true },
     { label: 'TSTORE then TLOAD', code: asm(`2a 07 TSTORE 07 TLOAD ${RET}`) },
+    // A creation is sent to no address: the zero address is as cold in one as any other. (The local EVM had warmed
+    // it as the target: initcode that read its balance or called it came out a cold account under the node's, 2,500
+    // gas on Polygon and 2,900 on Sepolia, in 56 of 259 random programs sent as creations; 2026-12-11.)
+    { label: "a creation whose initcode reads the zero address's balance", create: true, data: '0x6000315000' },
+    { label: 'a creation whose initcode calls the zero address', create: true, data: '0x6000600060006000600060005af15000' },
     { label: 'MCOPY of a word', code: asm(`2a 00 MSTORE 20 00 40 MCOPY 40 MLOAD ${RET}`) },
     { label: 'KECCAK256 of 64 bytes', code: asm(`2a 00 MSTORE 40 00 KECCAK256 ${RET}`) },
     { label: 'EXP with a two-byte exponent', code: asm(`012c 03 EXP ${RET}`) },
@@ -527,6 +543,182 @@ const assemble = (source: string): Hex => {
     return `${(0x5f + t.length / 2).toString(16)}${t}`;
   }).join('')}`;
 };
+
+/**
+ * Random programs of more kinds of step than fuzzPrograms' (--fuzz-wide, with --fuzz N and --seed S), the same for a
+ * seed. A contract, three helpers and seven accounts beside them: two delegated (EIP-7702) to helpers, one to a
+ * precompile, one to a delegated account, one to an account that isn't there, one that holds wei and no code, one
+ * whose code stops. Each step mixes what it leaves on the stack into a word of memory (0x200), which helpers return
+ * or revert with and the contract returns with its three slots, its balance and the memory's size: a call's outcome,
+ * what came back and how much, a new contract's address, an account's code, hash and balance all reach the bytes
+ * compared, not only the gas.
+ * Steps beyond fuzzPrograms': CALLCODE; calls with value (one wei, and more than the caller holds) and with input, to
+ * helpers, delegated accounts, every precompile, system contracts, accounts with nothing and with wei alone; calls
+ * given no gas, the stipend's 2,300, half and a 64th of what is left and more than there is; calls back up to the
+ * contracts above and into the caller itself (once each: a transient slot says it was done), so that storage and
+ * transient storage are read and written by reentrant frames; CREATE and CREATE2 with value, of initcode that
+ * returns code, writes slots, destroys itself, reverts, fails, returns 0xEF, returns code that destroys itself,
+ * creates again, loops, is empty or returns more code than is allowed, then the new address read (code, hash,
+ * balance, EXTCODECOPY) and called each way; accounts placed where a creation will land (wei, a nonce, code, a
+ * delegation); EXTCODESIZE, EXTCODEHASH, EXTCODECOPY and BALANCE of accounts in every such state; RETURNDATACOPY
+ * exactly to the end, of nothing at the end, a byte past it and at an offset of 2^256-1; MCOPY, CALLDATACOPY and
+ * CODECOPY of large and empty ranges, memory to a megabyte; LOG0 to LOG4 of up to 65,536 bytes; any step again
+ * (a CREATE2 collides, a slot is written twice). Helpers end by stopping, returning (the word, or 8,192 bytes),
+ * reverting, failing, underflowing, looping until the gas is gone, asking for memory nobody can pay for or
+ * destroying themselves (to the caller, themselves, a precompile, the zero address, another account). The call
+ * itself may carry a wei, calldata (zero and nonzero bytes: the floor), an access list, a price (legacy or
+ * EIP-1559), or come from a delegated account. About a third of the
+ * programs also search for the least gas a call into a helper needs (see `searched`), and about a third are run a
+ * second time, as the next transaction of the block.
+ */
+function wideFuzzPrograms(count: number, seed: number): Program[] {
+  let state = seed >>> 0;
+  const rand = () => { state = (state + 0x6d2b79f5) >>> 0; let t = state; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
+  const ACC = '0200 MLOAD 1f MUL ADD 0200 MSTORE';
+  const PRECOMPILES = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '0a', '0b', '0c', '0d', '0e', '0f', '10', '11', '0100'];
+  const SYSTEM = ['0000f90827f1c53a10cb7a02335b175320002935', '000f3df6d732807ef1319fb7b8bb8522d0beac02', 'fffffffffffffffffffffffffffffffffffffffe'];
+  // Initcode: ten bytes of code; a slot set first; destroys itself (to its creator); reverts; code that destroys
+  // itself when called; none; creates again; stores its own code hash and size; three slots and no code; destroys
+  // itself to itself; code that does when called; 100 bytes of code. Then those that burn the gas they are given:
+  // fails; code of 0xEF; 24,577 and 32,769 bytes of code; loops; 1,024 bytes of code (more state than most limits pay for).
+  const INITS = ['600a6000f3', '6001600155600a6000f3', '33ff', '60006000fd', '6133ff6000526002601ef3', '', '600060006000f000', '303f600155303b600255600a6000f3', '60016001556002600255600360035500',
+    '30ff', '6130ff6000526002601ef3', '60646000f3',
+    'fe', '60ef60005360016000f3', '6160016000f3', '6180016000f3', '5b600056', '6104006000f3'];
+  /** How many of INITS leave their creator most of its gas: the contract itself creates with those alone (the rest burn all they are given, and the contract would end there). */
+  const SPARING = 12;
+  const out: Program[] = [];
+  for (let k = 0; k < count; k++) {
+    const address = (i: number) => (0xf0440000 + k * 16 + i).toString(16).padStart(40, '0');
+    const self = address(0), helpers = [1, 2, 3].map(address);
+    const D1 = address(4), D2 = address(5), D_PRECOMPILE = address(6), D_CHAIN = address(7), D_NONE = address(8), FUNDED = address(9), STOPS = address(10), NOWHERE = address(11), WRAPPER = address(12);
+    const fresh = () => (0xf0aa0000 + Math.floor(rand() * 0xffff)).toString(16).padStart(40, '0');
+    const anyAccount = () => pick([...helpers, self, D1, D2, D_PRECOMPILE, D_CHAIN, D_NONE, FUNDED, STOPS, fresh(), fresh(), pick(PRECOMPILES), pick(PRECOMPILES), pick(SYSTEM), 'ADDRESS', 'CALLER', 'ORIGIN', 'COINBASE', '00']);
+    const creations: { by: number; salt?: string; init: string }[] = [];
+    const create = (level: number): string => {
+      const init = pick(level ? INITS : INITS.slice(0, SPARING)), n = init.length / 2, value = pick(['00', '00', '01', 'ff']);
+      const placed = n ? `${init} ${((32 - n) * 8).toString(16).padStart(2, '0')} SHL 00 MSTORE ` : '';
+      const size = n.toString(16).padStart(2, '0'), salt = pick(['07', '08']), two = rand() < 0.45;
+      creations.push({ by: level, init, ...(two && { salt }) });
+      const after: string[] = [];
+      for (let j = Math.floor(rand() * 4); j > 0; j--) after.push(pick([`DUP1 ${ACC}`, `DUP1 EXTCODEHASH ${ACC}`, `DUP1 EXTCODESIZE ${ACC}`, `DUP1 BALANCE ${ACC}`, `20 00 0240 DUP4 EXTCODECOPY 0240 MLOAD ${ACC}`,
+        `00 00 00 00 ${pick(['00', '01'])} DUP6 GAS CALL ${ACC}`, `00 00 00 00 ${pick(['00', '01'])} DUP6 GAS CALL ${ACC}`, `00 00 00 00 DUP5 GAS STATICCALL ${ACC}`, `00 00 00 00 DUP5 GAS DELEGATECALL ${ACC}`]));
+      return `${placed}${two ? `${salt} ${size} 00 ${value} CREATE2` : `${size} 00 ${value} CREATE`} ${after.join(' ')} POP`;
+    };
+    const call = (level: number): string => {
+      const r = rand(), kind = pick(['CALL', 'CALL', 'CALL', 'CALLCODE', 'DELEGATECALL', 'STATICCALL']);
+      // (The contract itself hands on no more than half its gas: a helper that burns what it is given would end it.)
+      let target: string, gas = pick(level ? ['GAS', 'GAS', 'GAS', '00', '08fc', '7530', '0186a0', '01d4c0', 'ffffffffffffffff', '02 GAS DIV', '40 GAS DIV'] : ['02 GAS DIV', '02 GAS DIV', '03 GAS DIV', '04 GAS DIV', '00', '08fc', '7530', '0186a0', '01d4c0', '40 GAS DIV']);
+      if (r < 0.5 && level < 3) target = helpers[level + Math.floor(rand() * (3 - level))];
+      else if (r < 0.65) target = pick([...(level < 1 ? [D1] : []), ...(level < 2 ? [D2] : []), D_PRECOMPILE, D_CHAIN, D_NONE]);
+      else if (r < 0.75) target = pick(PRECOMPILES);
+      else if (r < 0.9) target = pick([fresh(), FUNDED, STOPS, NOWHERE, '00', pick(SYSTEM)]);
+      else {
+        // Back up, or into the caller itself: once for each contract (a transient slot keeps count), on a set amount of gas.
+        target = pick([self, ...helpers.slice(0, level), 'ADDRESS']);
+        gas = `09 TLOAD ISZERO 01 09 TSTORE ${pick(['7530', '0186a0'])} MUL`;
+      }
+      // Its input: the word kept at 0x200 and what follows it, or zeros from further up (which several precompiles
+      // take: the point at infinity added, multiplied and paired, BLAKE2's 213 bytes with no rounds), of the lengths
+      // the precompiles ask for among others.
+      const input = pick(['00', '00', '20', '80', '40', '60', 'a0', 'c0', 'd5', '0100', '0180', '0200']), from = pick(['0200', '0200', '4000']), value = kind === 'CALL' || kind === 'CALLCODE' ? ` ${pick(['00', '00', '01', 'ff'])}` : '';
+      return `20 0220 ${input} ${from}${value} ${target} ${gas} ${kind} ${ACC} RETURNDATASIZE ${ACC} 0220 MLOAD ${ACC}`;
+    };
+    const steps = (level: number): string => {
+      const parts: string[] = [];
+      for (let j = 2 + Math.floor(rand() * 7); j > 0; j--) {
+        const r = rand();
+        if (r < 0.14) parts.push(`${pick(['00', '00', '01', '02'])} ${pick(['01', '02', '03'])} SSTORE`);
+        else if (r < 0.18) parts.push(`${pick(['01', '02', '03'])} SLOAD ${ACC}`);
+        else if (r < 0.22) parts.push(`${pick(['00', '01', '02'])} ${pick(['01', '02'])} TSTORE`);
+        else if (r < 0.25) parts.push(`${pick(['01', '02'])} TLOAD ${ACC}`);
+        else if (r < 0.30) parts.push(pick([`01 ${pick(level ? ['1000', '8000', '030000', '100000'] : ['1000', '8000', '030000'])} MSTORE`, `MSIZE ${ACC}`, `${pick(['00', '20', '0400', '8000'])} ${pick(['00', '0200', '010000'])} ${pick(['00', '0260', '020000'])} MCOPY`,
+          `${pick(['00', '20', '2000'])} ${pick(['00', 'ffff'])} 0260 CALLDATACOPY`, `${pick(['00', '20', '2000'])} ${pick(['00', 'ffff'])} 0260 CODECOPY`]));
+        else if (r < 0.35) { const n = Math.floor(rand() * 5); parts.push(`${Array.from({ length: n }, (_, i) => `a${i}`).join(' ')} ${pick(['00', '01', '20', '0400', '2710', '010000'])} ${pick(['00', '0200', '8000'])} LOG${n}`.trim()); }
+        else if (r < 0.62) parts.push(call(level));
+        else if (r < 0.72) parts.push(create(level));
+        // (Not the fee recipient's balance: Polygon's node pays it the base fee of a call sent at no price, taken from
+        // nobody, so that it reads differently after every call of a simulated block; see crafted. One of 300 wide
+        // programs differed so on 2026-12-11, by 111,072 gas at 250 gwei.)
+        else if (r < 0.80) { const account = anyAccount(), read = pick(['BALANCE', 'EXTCODESIZE', 'EXTCODEHASH']); parts.push(rand() < 0.7 ? `${account} ${account === 'COINBASE' && read === 'BALANCE' ? 'EXTCODEHASH' : read} ${ACC}` : `${pick(['20', '0400'])} ${pick(['00', '10', 'ffff'])} 0240 ${account} EXTCODECOPY 0240 MLOAD ${ACC}`); }
+        // (Those that halt the call, only in helpers.)
+        else if (r < 0.85) parts.push(pick(['RETURNDATASIZE 00 0260 RETURNDATACOPY', '00 RETURNDATASIZE 0260 RETURNDATACOPY', ...(level ? ['01 RETURNDATASIZE 0260 RETURNDATACOPY', `00 ${'ff'.repeat(32)} 0260 RETURNDATACOPY`, '20 00 0260 RETURNDATACOPY'] : [])]));
+        else if (r < 0.92) parts.push(pick([`SELFBALANCE ${ACC}`, `CALLVALUE ${ACC}`, `RETURNDATASIZE ${ACC}`, `CALLDATASIZE ${ACC}`, `00 CALLDATALOAD ${ACC}`, `CALLER ${ACC}`, `ADDRESS ${ACC}`, `01 NUMBER SUB BLOCKHASH ${ACC}`, `${pick(['20', '2000'])} 00 KECCAK256 ${ACC}`, `${'ff'.repeat(pick([1, 8, 32]))} 03 EXP ${ACC}`]));
+        else { const again = parts.filter(p => level > 0 || !p.includes('CREATE2')); parts.push(again.length ? pick(again) : `SELFBALANCE ${ACC}`); }
+      }
+      return parts.join(' ');
+    };
+    const ending = () => {
+      const r = rand();
+      return r < 0.40 ? 'STOP' : r < 0.60 ? '20 0200 RETURN' : r < 0.72 ? '20 0200 REVERT' : r < 0.76 ? 'INVALID' : r < 0.87 ? `${pick(['CALLER', 'CALLER', fresh(), 'ADDRESS', FUNDED, pick(PRECOMPILES), '00', helpers[0], NOWHERE])} SELFDESTRUCT`
+        : r < 0.90 ? '@spin :spin JUMP' : r < 0.92 ? 'POP' : r < 0.97 ? '2000 00 RETURN' : 'ffffffff 00 RETURN';
+    };
+    const held = (): Record<string, string> | undefined => (rand() < 0.4 ? { [`0x${word(pick([1, 2, 3]))}`]: `0x${word(5)}` } : undefined);
+    // A search, by the contract itself, for the least gas on which a call to a helper (or a delegated account)
+    // succeeds or comes back with data: the lowest in 0 to 262,144, by halving, each try made through a wrapper that
+    // reverts with what it saw (the gas before and after, whether the call succeeded, how much came back and its
+    // first word), so that every try starts from the same state. Each try's answer and the gas found are mixed in:
+    // where the node and the local EVM put a call's last unit of gas a unit apart, the bytes returned differ.
+    const searched = rand() < 0.35 ? { target: pick([helpers[0], helpers[0], helpers[1], D1, D2]), kind: pick(['CALL', 'CALL', 'CALL', 'STATICCALL', 'DELEGATECALL', 'CALLCODE']), value: pick(['00', '00', '01']) } : undefined;
+    const wrapperCode = searched && assemble(`GAS 00 MSTORE 20 0220 00 00${searched.kind === 'CALL' || searched.kind === 'CALLCODE' ? ` ${searched.value}` : ''} ${searched.target} 00 CALLDATALOAD ${searched.kind} GAS 20 MSTORE 40 MSTORE RETURNDATASIZE 60 MSTORE 0220 MLOAD 80 MSTORE a0 00 REVERT`);
+    const search = searched ? `00 02a0 MSTORE 040000 02c0 MSTORE @search 02c0 MLOAD 02a0 MLOAD ADD 01 SHR DUP1 02e0 MSTORE 00 00 20 02e0 00 ${WRAPPER} GAS CALL POP RETURNDATASIZE 00 0300 RETURNDATACOPY a0 0300 KECCAK256 ${ACC} 0360 MLOAD 0340 MLOAD ADD :found JUMPI 02a0 MSTORE :next JUMP @found 02c0 MSTORE @next 01 02a0 MLOAD ADD 02c0 MLOAD GT :search JUMPI 02c0 MLOAD ${ACC}` : '';
+    const body = steps(0), searchFirst = rand() < 0.5;
+    const code = assemble(`${searchFirst ? `${search} ${body}` : `${body} ${search}`} 01 SLOAD 00 MSTORE 02 SLOAD 20 MSTORE 03 SLOAD 40 MSTORE 0200 MLOAD 60 MSTORE SELFBALANCE 80 MSTORE MSIZE a0 MSTORE c0 00 RETURN`);
+    const helperCode = [1, 2, 3].map(level => assemble(`${steps(level)} ${ending()}`));
+    const accounts: StateChanges = Object.fromEntries(helpers.map((h, i) => { const slots = held(); return [`0x${h}`, { code: helperCode[i], balance: '0x64', ...(slots && { stateDiff: slots }) }]; }));
+    const delegatedTo = (target: string) => { const slots = held(); return { code: `0xef0100${target.padStart(40, '0')}`, balance: '0x64', ...(slots && { stateDiff: slots }) }; };
+    accounts[`0x${D1}`] = delegatedTo(helpers[0]); accounts[`0x${D2}`] = delegatedTo(helpers[1]); accounts[`0x${D_PRECOMPILE}`] = delegatedTo(pick(PRECOMPILES)); accounts[`0x${D_CHAIN}`] = delegatedTo(D1); accounts[`0x${D_NONE}`] = delegatedTo(NOWHERE);
+    accounts[`0x${FUNDED}`] = { balance: '0x64' }; accounts[`0x${STOPS}`] = { code: '0x00', balance: '0x1' };
+    if (wrapperCode) accounts[`0x${WRAPPER}`] = { code: wrapperCode, balance: '0x64' };
+    // An account where one of the creations lands (its creator's first, by CREATE, or the CREATE2's address): holding
+    // wei alone (no collision), a nonce, code, both, or a delegation. (Not a slot and nothing else, EIP-7610: an
+    // override's slot doesn't make a node refuse the creation, and nodes differ in what its constructor then reads:
+    // see lifecyclePrograms.)
+    if (creations.length && rand() < 0.4) {
+      const c = pick(creations), from = `0x${[self, ...helpers][c.by]}` as Hex;
+      const lands = c.salt ? getContractAddress({ opcode: 'CREATE2', from, salt: `0x${word(BigInt(`0x${c.salt}`))}`, bytecode: `0x${c.init}` }) : getContractAddress({ from, nonce: 0n });
+      accounts[lands.toLowerCase()] = pick<StateChanges[string]>([{ balance: '0x5' }, { nonce: '0x1' }, { code: '0x00' }, { nonce: '0x2', balance: '0x7' }, { code: `0xef0100${helpers[2]}` }]);
+    }
+    // (A search has 9,000,000 gas: eighteen tries of up to 262,144 each. Three such fit a simulated block.)
+    const storage = held(), gas = searched ? 9_000_000n : pick([undefined, undefined, undefined, 150_000n, 250_000n, 400_000n, 2_000_000n, 2_000_000n, 16_000_000n]);
+    const value = rand() < 0.2 ? 1n : undefined;
+    const data = rand() < 0.3 ? `0x${Array.from({ length: pick([4, 36, 68, 200]) }, () => (rand() < 0.4 ? '00' : hex2(Math.floor(rand() * 256)))).join('')}` as Hex : undefined;
+    const accessList = rand() < 0.12 ? [{ address: `0x${self}`, storageKeys: [`0x${word(1)}`, `0x${word(2)}`] }, { address: `0x${helpers[1]}`, storageKeys: [] }, { address: `0x${FUNDED}`, storageKeys: [`0x${word(1)}`] }] : undefined;
+    // How it is sent: most at no price; some at one (a gwei over the base fee: its gas is bought first, and the fee
+    // recipient tipped after), some as an EIP-1559 transaction, some by a delegated account (EIP-7702) in place of
+    // the usual sender, whose own code is then the second helper's when the program calls back into its caller.
+    const sent = rand(), how = sent < 0.10 ? { priced: true } : sent < 0.15 ? { fees: { cap: 2_000_000_000n, tip: 1_000_000_000n } } : sent < 0.23 ? { from: `0x${D2}` } : {};
+    // --fuzz-creations: each is sent as a creation instead, the contract's code its initcode (what it returns is the
+    // new contract's code: 192 bytes), on a limit that pays for a new account. The helpers' calls back up then find
+    // nothing at the contract's usual address.
+    const program: Program = FUZZ_CREATIONS
+      ? { random: true, label: `wide random program ${seed}/${k}, a creation`, create: true, data: code, state: accounts, gas: searched ? 9_000_000n : gas !== undefined && gas >= 2_000_000n ? gas : 1_500_000n, ...(value !== undefined && { value }), ...(accessList && { accessList }), ...how }
+      : { random: true, label: `wide random program ${seed}/${k}`, to: `0x${self}`, code, balance: 100n, state: accounts, ...(storage && { storage }), ...(gas !== undefined && { gas }), ...(value !== undefined && { value }), ...(data && { data }), ...(accessList && { accessList }), ...how };
+    // (All of it, as --programs reads it back.)
+    program.detail = `--fuzz-wide --seed ${seed}: ${JSON.stringify(program, (_, v) => (typeof v === 'bigint' ? `${v}n` : v))}`;
+    out.push(program);
+    // The same call again, next in its block (where the block has room for it): what a transaction leaves the one
+    // after it, which is the contracts it made and destroyed, its slots, nonces and wei, and nothing transient or warm.
+    if (rand() < 0.3) out.push({ ...program, label: `${program.label}, again` });
+  }
+  return out;
+}
+
+/**
+ * Amsterdam's DUPN, SWAPN and EXCHANGE (EIP-8024) with each of the 256 values of their immediate byte (--immediates):
+ * over a stack of 256 different items, then the whole stack written to memory and its hash returned. Which item each
+ * immediate reaches, and which immediates halt, is a table the EIP rewrote more than once; the crafted programs try
+ * three of its entries.
+ */
+function immediatePrograms(): Program[] {
+  const pushes = Array.from({ length: 256 }, (_, i) => `61${(i + 1).toString(16).padStart(4, '0')}`).join('');
+  const dump = Array.from({ length: 256 }, (_, i) => `61${(i * 32).toString(16).padStart(4, '0')}52`).join('');
+  return ([[0xe6, 'DUPN'], [0xe7, 'SWAPN'], [0xe8, 'EXCHANGE']] as const).flatMap(([op, name]) => Array.from({ length: 256 }, (_, immediate): Program => (
+    { label: `${name} with the immediate 0x${hex2(immediate)}, over 256 items: the stack after it`, code: `0x${pushes}${hex2(op)}${hex2(immediate)}${dump}61200060002060005260206000f3` })));
+}
+
+/** --programs file: the programs of a JSON file (an array of wideFuzzPrograms' details, or written by hand; a number ending in n is a bigint). */
+const programsOf = (file: string): Program[] => JSON.parse(readFileSync(file, 'utf8'), (_, v) => (typeof v === 'string' && /^\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)) as Program[];
 
 /**
  * Opcodes in combination, which one opcode after seventeen pushes can't reach: arithmetic at its edges (shifts of
@@ -2019,6 +2211,30 @@ async function boundaries(chain: Chain, chainId: number, report: Report): Promis
   await compare(chain, chainId, programs, report);
 }
 
+/**
+ * --fuzz-boundaries, with --fuzz N: each random program that runs on the node is run again on the gas the node says
+ * it needed at most (maxUsedGas, or where it gives none the gas it used), on one less, and on what it used after its
+ * refund where that is less: the limits a gas estimate lands on, where a transaction's last unit of gas decides what
+ * it does (the call's own, not a call's inside it, which the wide programs search for themselves).
+ */
+async function fuzzBoundaries(chain: Chain, chainId: number, programs: Program[], report: Report): Promise<void> {
+  if (CHAIN_PROFILES[chainId]?.arbitrum) return;
+  const again: Program[] = [];
+  for (let i = 0; i < programs.length; i += 16) {
+    const batch = programs.slice(i, i + 16).map(p => ({ ...p, gas: undefined, first: false })), wide = batch.map(p => ({ ...p, gas: 1_800_000n }));
+    (await chain.both(wide)).forEach(({ node }, j) => {
+      const needs = node.peak ?? node.gas;
+      if (node.kind !== 'runs' || needs === undefined) return;
+      const at = (gas: bigint, what: string): Program => ({ ...batch[j], label: `${batch[j].label}, ${what}`, gas, detail: `gas limit ${gas}; ${batch[j].detail}` });
+      // (Not one less for a program with calldata, where what it needs may be its floor: a gas limit under the
+      // floor the node refuses, and its whole simulated block with it. Sepolia's did, sixteen programs uncompared.)
+      again.push(at(needs, 'on the gas it needs'), ...(batch[j].data ? [] : [at(needs - 1n, 'on a gas less')]));
+      if (node.gas !== undefined && node.gas < needs && !batch[j].data) again.push(at(node.gas, 'on what it uses after its refund'));
+    });
+  }
+  await compare(chain, chainId, again, report);
+}
+
 async function precompilePrograms(): Promise<Program[]> {
   const zeros = (n: number) => '00'.repeat(n);
   // ecrecover: a real signature by a throwaway key.
@@ -2828,17 +3044,22 @@ async function check(chainId: number): Promise<Report> {
   const programs: Program[] = focused ?? [...base, ...lifecycle, ...contextPrograms(chainId), ...gasPrograms(), ...delegations, ...edges, ...combinationPrograms(chainId, amsterdam)];
   // RULES_ONLY=<part of a label>: only the programs it names.
   const only = (ps: Program[]) => process.env.RULES_ONLY ? ps.filter(p => p.label.includes(process.env.RULES_ONLY!)) : ps;
-  if (!ONLY_FUZZ) await compare(chain, chainId, only(programs), report);
+  if (!ONLY_FUZZ && !PROGRAMS && !IMMEDIATES) await compare(chain, chainId, only(programs), report);
   // Programs run again on exactly the gas the node's run of them needed, and one less (with the gas programs).
-  if (!ONLY_FUZZ && (!focused || ONLY_GAS)) await boundaries(chain, chainId, report);
+  if (!ONLY_FUZZ && !PROGRAMS && !IMMEDIATES && (!focused || ONLY_GAS)) await boundaries(chain, chainId, report);
   // --fuzz N: as many random programs again (see fuzzPrograms), from --seed.
-  if (FUZZ) await compare(chain, chainId, fuzzPrograms(FUZZ, SEED), report);
+  const random = FUZZ ? only(FUZZ_WIDE ? wideFuzzPrograms(FUZZ, SEED) : fuzzPrograms(FUZZ, SEED)) : [];
+  if (FUZZ && !FUZZ_BOUNDARIES) await compare(chain, chainId, random, report);
+  // (Those without a search of their own, which runs on 9,000,000 gas, and not the second runs.)
+  if (FUZZ && FUZZ_BOUNDARIES) await fuzzBoundaries(chain, chainId, random.filter(p => !p.label.endsWith(', again') && p.gas !== 9_000_000n), report);
+  if (PROGRAMS) await compare(chain, chainId, only(programsOf(PROGRAMS)), report);
+  if (IMMEDIATES) await compare(chain, chainId, only(immediatePrograms()), report);
   report.programsDiffer = report.differences.length;
   // Where blocks carry their access lists (Amsterdam), what happened is on record down to each storage slot: recent
   // transactions are replayed with a trace, and each must match its receipt and change exactly the state its
   // block's list says it changed.
   // (Not when one family is run alone.)
-  if (head.blockAccessListHash !== undefined && !NEXT && !focused && !ONLY_FUZZ) {
+  if (head.blockAccessListHash !== undefined && !NEXT && !focused && !ONLY_FUZZ && !PROGRAMS && !IMMEDIATES) {
     const { replayed, differ } = await replays(chainId, chain.url);
     report.replays = `${replayed} recent transactions replayed with a trace: ${differ.length ? `${differ.length} differ` : "all match their receipts and change the state their block's access list records"}`;
     report.differences.push(...differ);
