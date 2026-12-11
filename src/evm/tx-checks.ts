@@ -52,6 +52,10 @@ export const LEAST_TIP: Record<number, bigint> = { 56: 50_000_000n, 137: 25_000_
  * 86 of 868 transactions in ten blocks of BNB Chain on 2026-11-25, validators' own aside, a plain account's USDC
  * transfer among them. A zero price there was first told "the network will reject this transaction as it is". None
  * of 2,576 priced ones paid between zero and the least, and none of Polygon's 6,361 tipped nothing.
+ * (2026-12-11: a few priced at 1 wei are mined there too, 9 of 8,937 priced transactions in 150 blocks, from four
+ * senders, up to four beside one another in a block, the three senders looked at on nonces of 166,000 to 201,000,
+ * while the node suggested 0.05 gwei as before and 4,051 paid exactly that. So a price under the least is refused
+ * by its nodes, which is what a transaction sent the ordinary way meets, and the warning says that much there.)
  */
 const SPONSORED = new Set([56]);
 const gwei = (v: bigint) => `${formatUnits(v, 9)} gwei`;
@@ -182,7 +186,7 @@ export async function transactionChecks(tx: Tx, gasUsed: bigint | undefined, dep
     if (offered === 0n && SPONSORED.has(tx.chainId)) {
       b.warn('info', 'fee_zero_sponsored', `This transaction offers no fee. ${chainName(tx.chainId)} mines such a transaction only where someone else pays for it (a wallet's or an app's gas sponsorship, which sends it on with a paying transaction); sent the ordinary way, its nodes refuse it.`);
     } else if (offered < least) {
-      b.warn('danger', 'fee_below_minimum', `The ${what} (${gwei(offered)}) is below the least ${chainName(tx.chainId)} takes (${gwei(least)}): its nodes refuse a transaction that offers less, so the network will reject this transaction as it is.`);
+      b.warn('danger', 'fee_below_minimum', `The ${what} (${gwei(offered)}) is below the least ${chainName(tx.chainId)} takes (${gwei(least)}): its nodes refuse a transaction that offers less, so ${SPONSORED.has(tx.chainId) ? 'sent the ordinary way, ' : ''}the network will reject this transaction as it is.`);
     } else if (cap !== undefined && over !== undefined && over < least && !(tx.maxPriorityFeePerGas !== undefined && tx.maxPriorityFeePerGas > cap)) {
       // (Taken by a node, and left by validators until the base fee leaves them their least: of 6,361 transactions
       // on Polygon three were included with a little less, 24.78 gwei at the lowest.)

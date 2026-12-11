@@ -275,6 +275,22 @@ console.log('\n# HyperCore markets: every live asset ID resolves to a named mark
     st.n++;
     if (a.kind === 'unknown' || !a.midKey || !(Number(mids.get(a.dex ?? '')?.[a.midKey]) > 0)) st.bad.push(id);
   }
+  // An outcome settles and leaves the list while this runs: they come and go by the hour (311 listed at the
+  // scheduled run of 2026-12-11, which failed on the two sides of one that was in the list as the check began and
+  // didn't resolve to a priced market; an hour and a half later 320 were listed, that one not among them, and every
+  // side resolved). What didn't resolve is looked up again in the list as it is now: an outcome no longer in it
+  // isn't a live asset, and one still in it is given the prices as they are now.
+  const outcomeSides = stats.get('outcome sides');
+  if (outcomeSides?.bad.length) {
+    const fresh = new HttpHyperliquidInfo(undefined, { retries: 6 });
+    const [listed, now] = [new Set((await fresh.outcomeMeta()).outcomes.map(o => o.outcome)), await fresh.allMids()];
+    const gone = outcomeSides.bad.filter(id => !listed.has(Math.floor((id - 100_000_000) / 10)));
+    const still: number[] = [];
+    for (const id of outcomeSides.bad.filter(x => !gone.includes(x))) { const a = await resolveAsset(fresh, id); if (a.kind === 'unknown' || !a.midKey || !(Number(now[a.midKey]) > 0)) still.push(id); }
+    if (gone.length) console.log(`     outcome sides    ${gone.length} settled while this ran, and left the list: ${gone.slice(0, 5).join(', ')}`);
+    outcomeSides.n -= gone.length;
+    outcomeSides.bad = still;
+  }
   for (const [kind, st] of stats) check(st.bad.length === 0, `${kind.padEnd(16)} ${st.n - st.bad.length}/${st.n}`, st.bad.length ? `unresolved: ${st.bad.slice(0, 5).join(', ')}` : '');
   const mode = await info.userAbstraction('0x0000000000000000000000000000000000000001');
   check(['unifiedAccount', 'portfolioMargin', 'disabled', 'default'].includes(mode), 'userAbstraction returns a known account mode', `live: ${mode}`);
@@ -751,24 +767,30 @@ console.log('\n# Contracts read from their layout or signed types: still the cod
   }
 }
 
-// The least fee a chain's nodes take (LEAST_TIP in src/evm/tx-checks.ts): a request naming less is told the network
-// will reject it. A chain that lowers its least mines transactions under it within blocks, and those warnings would
+// The least fee a chain's nodes take (LEAST_TIP in src/evm/tx-checks.ts): a request naming less is told its nodes
+// refuse it. A chain that lowers its least mines transactions under it within blocks, and those warnings would
 // then be wrong: what the transactions of its latest blocks paid validators over the base fee is read here.
 console.log("\n# The least fee a chain's nodes take: what the transactions of its latest blocks paid");
 for (const [id, least] of Object.entries(LEAST_TIP)) {
   const url = process.env[EVM_RPCS[Number(id)].env] ?? EVM_RPCS[Number(id)].public;
   const head = BigInt((await jsonRpc(url, { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] })).result);
-  let lowest: bigint | undefined, priced = 0;
-  for (let i = 0n; i < 6n; i++) {
-    const block = (await jsonRpc(url, { jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: [toHex(head - i * 25n), true] }))?.result as { baseFeePerGas?: string; transactions?: { gasPrice?: string }[] } | null;
+  let lowest: bigint | undefined, priced = 0, under = 0;
+  for (let i = 0n; i < 24n; i++) {
+    const block = (await jsonRpc(url, { jsonrpc: '2.0', id: 1, method: 'eth_getBlockByNumber', params: [toHex(head - i * 7n), true] }))?.result as { baseFeePerGas?: string; transactions?: { gasPrice?: string }[] } | null;
     const base = BigInt(block?.baseFeePerGas ?? 0);
     // (A price of zero is a validator's system transaction, a state sync, or on BNB Chain one a sponsor pays for:
     // those aren't under the least, they are outside it, and the preview says so of one, as information.)
-    for (const t of block?.transactions ?? []) { const price = BigInt(t.gasPrice ?? 0); if (price === 0n) continue; priced++; if (lowest === undefined || price - base < lowest) lowest = price - base; }
+    // (A tenth under the least isn't under it: Polygon's validators include a few with a little less than its nodes
+    // take, 24.43 gwei the lowest of 10,856.)
+    for (const t of block?.transactions ?? []) { const price = BigInt(t.gasPrice ?? 0); if (price === 0n) continue; priced++; if ((price - base) * 10n < least * 9n) under++; if (lowest === undefined || price - base < lowest) lowest = price - base; }
   }
-  // (Polygon's validators include a few with a little less than its nodes take: 24.43 gwei the lowest of 10,856.
-  // A tenth under is allowed for that; a least that was lowered shows well under it.)
-  check(lowest !== undefined && lowest * 10n >= least * 9n, `Least fee, ${CHAINS[Number(id)].name}`.padEnd(34), `the lowest of ${priced} priced transactions paid ${lowest === undefined ? 'nothing read' : formatUnits(lowest, 9)} gwei over the base fee; held to ${formatUnits(least, 9)}`);
+  // A least that was lowered shows in what transactions at large pay, which follows the node's suggestion: the check
+  // fails where more than one priced transaction in fifty paid under it. Not on the lowest alone: BNB Chain mines a
+  // few priced at 1 wei with its least where it was (2026-12-11: 9 of 8,937 priced transactions in 150 blocks, from
+  // four senders, up to four beside one another, in blocks of three validators, the three senders looked at on
+  // nonces of 166,000 to 201,000; 4,051 paid 0.05 gwei exactly, which its node still suggested, and none of the
+  // rest less), and one of those among the 501 read failed the scheduled run that day.
+  check(lowest !== undefined && under * 50 <= priced, `Least fee, ${CHAINS[Number(id)].name}`.padEnd(34), `${under} of ${priced} priced transactions paid under it over the base fee, the lowest ${lowest === undefined ? 'nothing read' : formatUnits(lowest, 9)} gwei; held to ${formatUnits(least, 9)}`);
 }
 
 // A signature that isn't the stand-in's passes through ecrecover's stand-in to the moved precompile, which a node
