@@ -244,3 +244,54 @@ test("An account whose code is a proxy takes a payment on a transfer's 2,300 gas
   const plain = await send([calls[2]], PLAIN, true);
   assert.deepEqual([plain.simulation?.status, codes(plain).includes('batch_call_fails_alone'), /as one transaction|own code makes it/.test(plain.simulation?.source ?? '')], ['reverted', false, false]);
 });
+
+test("A batch of one call is run as the account's own code makes it only where that run is of what the call's own was: not after pending transactions, with an authorization, or failing at its price", async () => {
+  // Found in review (2026-12-11). The call's own run is after the wallet's pending transactions, with the call's own
+  // authorizations applied, and at the price it would pay; the one transaction was run on the latest state alone, as
+  // the account is, and kept as it went at no price. So a call that fails for what a pending transaction did, for
+  // the code its authorization gives the account, or at the price alone was shown going through, "sent instead as a
+  // plain transaction … it fails", where it fails however it is sent.
+  const rpc = (fees: boolean): Dependencies['rpc'] => ({ has: () => true, call: async (_c: number, m: string, p: unknown[]) => {
+    const r = await chain.fetchImpl(URL_, { method: 'POST', body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: m, params: p }) });
+    const j = await r.json() as { result?: unknown; error?: { message: string } };
+    if (j.error) throw new Error(j.error.message);
+    // (The chain's base fee is 0, at which nothing is priced: with `fees`, a base fee and a tip, as a chain has.)
+    if (fees && m === 'eth_maxPriorityFeePerGas') return '0x3b9aca00';
+    if (fees && m === 'eth_getBlockByNumber' && j.result) return { ...(j.result as object), baseFeePerGas: '0x3b9aca00' };
+    return j.result;
+  } });
+  const send = (from: string, call: Record<string, unknown>, context: { pendingTransactions?: { to: string; data: string; value: string }[] } = {}, fees = false) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x1', from, calls: [call] }] },
+    { now: NOW, ...context }, { tokens: new StaticTokenRegistry(), simulator: new RpcSimulator({ 1: URL_ }, { fetchImpl: chain.fetchImpl, fork: sim }), rpc: rpc(fees) });
+  const shown = (p: Awaited<ReturnType<typeof send>>) => [p.simulation?.status, codes(p).includes('simulation_reverted'), codes(p).includes('batch_call_fails_alone')];
+  // After a pending transfer of all the account's USDC, a transfer of 5: it goes through alone, and fails after it.
+  const five = { to: usdc, data: transfer(5_000_000n), value: '0x0' };
+  assert.equal((await send(USER, five)).simulation?.status, 'success');
+  const after = await send(USER, five, { pendingTransactions: [{ to: usdc, data: transfer(1000_000_000n), value: '0x0' }] });
+  assert.deepEqual(shown(after), ['reverted', true, false], JSON.stringify([after.simulation, after.warnings]));
+  // A contract that reverts where the transaction pays a price (GASPRICE), as a token with a limit on it does.
+  const PRICEY = '0x00000000000000000000000000000000009a5001';
+  await chain.putCode(PRICEY, '0x3a600557005b60006000fd');
+  const pricey = { to: PRICEY, data: '0x', value: '0x0' };
+  assert.equal((await send(USER, pricey)).simulation?.status, 'success');
+  const atPrice = await send(USER, pricey, {}, true);
+  assert.deepEqual(shown(atPrice), ['reverted', true, false], JSON.stringify([atPrice.simulation, atPrice.warnings]));
+  // So too between calls that need to be one transaction: at no price they all go through as one, and at the price
+  // the batch would pay it fails, so it isn't shown going through.
+  const between = (fees: boolean) => previewRequest({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', chainId: '0x1', from: USER, calls: [calls[0], pricey, calls[2]].map(c => ({ to: c.to, data: c.data, value: '0x0' })) }] },
+    { now: NOW }, { tokens: new StaticTokenRegistry(), simulator: new RpcSimulator({ 1: URL_ }, { fetchImpl: chain.fetchImpl, fork: sim }), rpc: rpc(fees) });
+  assert.match((await between(false)).simulation?.source ?? '', /3 calls as one transaction$/);
+  const priced = await between(true);
+  assert.deepEqual([priced.simulation?.status, /as one transaction/.test(priced.simulation?.source ?? ''), codes(priced).includes('batch_partial_failure')], ['reverted', false, true], JSON.stringify([priced.simulation, priced.warnings]));
+  // An account whose code takes coin, and a call with an authorization for code that refuses it: the payment fails.
+  const PAYER = '0x0000000000000000000000000000000000ba1e14', TAKES = '0x00000000000000000000000000000000007a4e53', REFUSES = '0x00000000000000000000000000000000007a4e54', HOLDER = '0x00000000000000000000000000000000000a11d2';
+  await chain.putCode(PAYER, '0x60006000600060006001336000f160165760006000fd5b00');
+  await chain.putCode(TAKES, '0x00');
+  await chain.putCode(REFUSES, '0x60006000fd');
+  await chain.putCode(HOLDER, `0xef0100${TAKES.slice(2)}` as Hex);
+  await chain.setBalance(PAYER, 10n ** 18n);
+  await chain.setBalance(HOLDER, 10n ** 18n);
+  const paid = { to: PAYER, data: '0x', value: '0x0' };
+  assert.equal((await send(HOLDER, paid)).simulation?.status, 'success');
+  const authorized = await send(HOLDER, { ...paid, authorizationList: [{ address: REFUSES, chainId: '0x1' }] });
+  assert.deepEqual(shown(authorized), ['reverted', true, false], JSON.stringify([authorized.simulation, authorized.warnings]));
+});

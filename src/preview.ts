@@ -441,10 +441,15 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
         const fails = (result: SimulationResult) => { const failed = failedCall(result.returnData); return { ...(failed && failed.index < txs.length && { call: failed.index + 1 }), reason: failed ? decodeRevert(failed.data) : result.revertReason }; };
         // The one transaction is what is shown (`failed`: the call that fails run a transaction each, or -1):
         // at the price it would pay where that changes what it does.
+        // (Not where it fails at that price: then it isn't what goes through, and the calls' own results stand. It
+        // was shown going through, as it does at no price: a call that reverts where the transaction pays a price
+        // above a limit, "expected to fail" as a transaction of its own, read "goes through when your account's own
+        // code makes it", and it fails at that price either way. Found in review, 2026-12-11.)
         const shown = async (result: SimulationResult, failed: number) => {
-          whole = { result, failed, ...(failed !== -1 && { reason: each[failed].revertReason }), ...(plain && { plain }) }; ran = [request];
           const again = await repriced(result);
-          if (again?.result.status === 'success' && differ(again.result, result)) { whole = { ...whole, result: again.result }; priced = again.price; ran = [again.request]; }
+          if (again?.result.status === 'reverted') return;
+          whole = { result, failed, ...(failed !== -1 && { reason: each[failed].revertReason }), ...(plain && { plain }) }; ran = [request];
+          if (again && differ(again.result, result)) { whole = { ...whole, result: again.result }; priced = again.price; ran = [again.request]; }
         };
         if (failing !== -1) {
           if (result?.status === 'success' && !result.limited && !result.refused) await shown(result, failing);
@@ -535,7 +540,13 @@ export async function previewBatch(raw: unknown, context: PreviewContext, deps: 
   // call) was previewed "expected to fail: execution reverted" and was mined succeeding. So a single call that
   // fails as a transaction of its own is run as the one transaction too, and where it goes through so, that run is
   // the one shown, with a caution that says both.
-  if (txs.length === 1 && !results && txs[0].to && calls[0].simulation?.status === 'reverted' && calls[0].warnings.some(w => w.code === 'simulation_reverted' && w.message.startsWith('The transaction is expected to fail'))) {
+  // Only where the call's own run was of the account as it is on the latest state, as the one transaction's is. Not
+  // after the wallet's pending transactions, nor with an authorization of the call's own (EIP-7702) for the account's
+  // code: the call's own run had those and the one transaction's hasn't, so a call that fails for what a pending
+  // transaction did (a transfer of 5 USDC after a pending transfer of all the account holds), or for the code the
+  // authorization gives the account, was shown going through. Found in review, 2026-12-11: its own result stands.
+  const asItIs = !context.pendingTransactions?.length && !txs[0].authorizations?.length;
+  if (txs.length === 1 && !results && asItIs && txs[0].to && calls[0].simulation?.status === 'reverted' && calls[0].warnings.some(w => w.code === 'simulation_reverted' && w.message.startsWith('The transaction is expected to fail'))) {
     const tx = txs[0], sole = calls[0].simulation;
     try {
       named = await namedBlock(context, deps.rpc, tx.chainId);
