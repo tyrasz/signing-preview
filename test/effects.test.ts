@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { encodeAbiParameters, encodeFunctionData, maxUint256, parseAbi } from 'viem';
 import { previewRequest } from '../src/preview.ts';
 import { PERMIT2, StaticTokenRegistry } from '../src/chains.ts';
-import { ELSEWHERE, parseLogs, RpcSimulator } from '../src/simulation.ts';
+import { batchRefusal, ELSEWHERE, parseLogs, RpcSimulator, unfunded, withoutRefused } from '../src/simulation.ts';
 import type { Dependencies, SimulationRequest, SimulationResult, Simulator, TokenRegistry } from '../src/types.ts';
 import { ALICE, BOB, ROUTER, SPENDER } from '../mocks/data.ts';
 import { codes, NOW } from './helpers.ts';
@@ -273,6 +273,45 @@ test('Whether a node took a priced call’s gas from its sender is read from its
   assert.deepEqual(await run([{ logs: [], after: 10n ** 9n }, { logs: sends(5n), after: 10n ** 9n - 5n - FEE }], [call(alice, 0n), call(ROUTER, 5n)]), [[[alice, ELSEWHERE, START - 10n ** 9n - FEE]], [[alice, ROUTER, 5n]]]);
   // A call at no price says nothing of the gas, and is read as before on either node.
   assert.deepEqual(await run([{ logs: [], after: 0n }], [{ ...call(alice, 0n), gasPrice: undefined }]), [[[alice, ELSEWHERE, START]]]);
+});
+
+test('A node that runs and fails a call whose sender can’t cover its value is read as the refusal other nodes give', async () => {
+  // Base's public node (reth, base/v1.7.0; 2026-12-11) answers a transfer of more than its sender holds as a call
+  // that failed, "EVM error: OutOfFunds" on 21,000 gas, where every other node refuses the request ("insufficient
+  // funds for gas * price + value"). The network takes no such transaction, and the preview had it mined and
+  // failing: "expected to fail: EVM error: OutOfFunds. You would still pay the network fee".
+  const alice = ALICE.toLowerCase(), HELD = 5n;
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const calls = JSON.parse(String(init.body)).params[0].blockStateCalls[0].calls as { from?: string; to?: string; data?: string; value?: string }[];
+    return new Response(JSON.stringify({ result: [{ calls: calls.map(c => (c.from?.toLowerCase() === alice && BigInt(c.value ?? '0x0') > HELD
+      ? { status: '0x0', gasUsed: '0x5208', returnData: '0x', logs: [], error: { code: -32015, message: 'EVM error: OutOfFunds' } }
+      : { status: '0x1', gasUsed: '0x5208', logs: [], returnData: c.data?.startsWith('0x4d2301cc') ? data(HELD) : '0x' })) }] }));
+  }) as typeof fetch;
+  const simulator = new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl });
+  const send = (value: bigint): SimulationRequest => ({ chainId: 8453, from: alice, to: ROUTER, data: '0x', value });
+  // One call: the refusal, as a node's own is told.
+  const one = (await simulator.simulate(send(10n)))!;
+  assert.deepEqual([one.status, one.refused, one.revertReason, one.gasUsed], ['reverted', true, "insufficient funds: the account can't cover the value it sends", undefined]);
+  // At a price too: what it can't cover is the value (this node takes no gas from a simulated sender).
+  assert.equal((await simulator.simulate({ ...send(10n), gasPrice: 7n }))!.revertReason, "insufficient funds: the account can't cover the value it sends");
+  // A batch: in the words a node refuses the lot in, naming the sender, so the calls it wouldn't take are found
+  // as they are on any node, and the others run without them.
+  let said = '';
+  await simulator.simulateBatch([send(10n), send(1n)]).catch((e: Error) => { said = e.message; });
+  assert.match(said, new RegExp(`insufficient funds for gas \\* price \\+ value: address ${alice} \\(the node ran the call and failed it: EVM error: OutOfFunds\\)`));
+  const batch = [send(10n), send(1n), send(7n)], refusal = batchRefusal(said, batch);
+  assert.deepEqual(refusal, { first: "insufficient funds: the account can't cover the value it sends", overBlock: false });
+  const found = (await withoutRefused(batch, simulator, refusal!.first))!;
+  assert.deepEqual([found.results.map(r => [r.status, r.refused ?? false]), found.live, found.unknown], [[['reverted', true], ['success', false], ['reverted', true]], [1], []]);
+  // A batch the account can cover runs as before.
+  assert.deepEqual((await simulator.simulateBatch([send(1n), send(2n)]))!.map(r => r.status), ['success', 'success']);
+  // Only the node's own halt of the outermost call: not a contract that reverts with those words (it has data),
+  // nor another halt.
+  assert.equal(unfunded({ status: '0x0', returnData: '0x', error: { message: 'EVM error: OutOfFunds' } }), true);
+  assert.equal(unfunded({ status: '0x0', returnData: `0x08c379a0${data(32n, 10n).slice(2)}${'4f75744f6646756e6473'.padEnd(64, '0')}`, error: { message: 'execution reverted: OutOfFunds' } }), false);
+  assert.equal(unfunded({ status: '0x0', returnData: '0x', error: { message: 'execution reverted: OutOfFunds' } }), false);
+  assert.equal(unfunded({ status: '0x0', returnData: '0x', error: { message: 'EVM error: OutOfGas' } }), false);
+  assert.equal(unfunded({ status: '0x1', returnData: '0x', error: { message: 'EVM error: OutOfFunds' } }), false);
 });
 
 test('On a node that splits a block’s gas among the calls that set none, a heavy balanceOf is read again on its own', async () => {

@@ -695,6 +695,16 @@ export class RpcSimulator implements Simulator {
       if (ran) return ran;
     }
     if (body.error || !results || results.length !== reqs.length) throw new Error(`eth_simulateV1 failed: ${body.error?.message ?? 'unexpected result'}`);
+    // A call whose sender can't cover the value it sends, which Base's public node now runs and fails where it used
+    // to refuse the request, as the other six nodes do (unfunded, below): read as the refusal it is. One call's is
+    // its result, as theirs is (above). A batch's, or a call's after its block's earlier transactions, is told in the
+    // words a node refuses the lot in, naming whose funds fall short (aboutOthers), so whoever finds the calls of
+    // such a refusal (withoutRefused) finds them here the same way.
+    const short = results.findIndex(unfunded);
+    if (short >= 0) {
+      if (reqs.length === 1 && !before.length) return [{ status: 'reverted', source, revertReason: rejection('insufficient funds', { value: reqs[0].value })!, transfers: [], limited: true, refused: true }];
+      throw new Error(`eth_simulateV1 failed: insufficient funds for gas * price + value: address ${reqs[short].from.toLowerCase()} (the node ran the call and failed it: ${results[short].error?.message})`);
+    }
     // The same allowance, met without a word: what the block's earlier transactions used comes out of it, and a
     // call after them is given what is left where that is under its own limit. On Ethereum's public node a Safe
     // transaction with a limit of 8,964,428 ran on the 8,153,736 left after its block's 41,846,264, and its call
@@ -1314,6 +1324,24 @@ const isEmpty = (data: string) => data === '0x' || data === '';
  */
 export function faultReason(message: string | undefined): string | undefined {
   return message && /invalid ?fe ?opcode|invalid opcode: invalid\b|opcode 0xfe not defined/i.test(message) ? "the contract stopped on a failed check of its own (an invalid opcode, an older contract's assert: it gives no reason, and takes all the gas the call was given)" : message;
+}
+
+/**
+ * Whether a node's result for a call is its word for a sender that can't cover the value the call sends: the call
+ * run and failed on that, where a node otherwise refuses the request ("insufficient funds for gas * price + value",
+ * error -38014). Base's public node (reth, base/v1.7.0) was found answering so on 2026-12-11: status 0x0, 21,000
+ * gas, "EVM error: OutOfFunds", for a transfer of 1 ETH from an account holding none, which Ethereum's, OP
+ * Mainnet's, Arbitrum's, Polygon's, BNB Chain's and Sepolia's nodes refused the same day. (It takes no gas from a
+ * simulated sender either: unloggedNative.) The network takes no such transaction, and the preview had it mined and
+ * failing: "The transaction is expected to fail: EVM error: OutOfFunds. You would still pay the network fee", and
+ * in a batch "the wallet may still carry out the other calls" with the first told as a call that fails.
+ *
+ * Only the node's own halt of the outermost call: a call inside that can't pay returns nothing to its caller and
+ * the transaction goes on, and a contract that reverts with those words has data to show (and "execution
+ * reverted" before them), which this has none of.
+ */
+export function unfunded(r: { status: string; returnData?: string; error?: { message?: string; data?: string } }): boolean {
+  return r.status !== '0x1' && /^(EVM error: )?OutOfFunds$/i.test((r.error?.message ?? '').trim()) && isEmpty(r.error?.data ?? r.returnData ?? '0x');
 }
 
 /** A node's refusal that says why the transaction can't run at all, worded for the preview; null for other errors. */
