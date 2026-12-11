@@ -1484,6 +1484,24 @@ test('Rules that aren’t today’s or aren’t the local EVM’s: a past Ethere
   } finally { chain.config = undefined; }
 });
 
+test('a creation starts with the zero address cold: only its sender, the new contract, the fee recipient and the precompiles are warm', async () => {
+  // A creation is sent to no address, and the local EVM had warmed the zero address in its place: initcode that
+  // read the zero address's balance, or called it, came out 2,500 gas under the node's (a warm account's 100 for a
+  // cold one's 2,600). The figures are Polygon's node's for the same creations on 2026-12-11 (block 98,849,759),
+  // where 56 of 259 random programs sent as creations had differed so. An address nothing has touched, and the new
+  // contract's own, cost the same before and after.
+  const header = { number: 17n, timestamp: 0x65000001n, coinbase: '0x00000000000000000000000000000000000c01b5', gasLimit: 45_000_000n, baseFeePerGas: 0n, prevRandao: `0x${'00'.repeat(32)}` as Hex };
+  const gas = async (data: Hex) => (await new ForkSimulator({ 137: URL_ }, { fetchImpl: chain.fetchImpl }).simulateBatch([{ chainId: 137, from: BOB, to: null, data, value: 0n, gas: 1_048_576n, at: { block: '0x10', header } }]))![0].gasUsed;
+  // PUSH1 0, BALANCE, POP, STOP: the zero address, cold (it was 53,163).
+  assert.equal(await gas('0x6000315000'), 55_663n);
+  // A call to it (it was 53,296).
+  assert.equal(await gas('0x6000600060006000600060005af15000'), 55_796n);
+  // PUSH2 0xbeef, BALANCE: an address nothing has touched, as cold.
+  assert.equal(await gas('0x61beef315000'), 55_691n);
+  // ADDRESS, BALANCE: the contract being created, warm.
+  assert.equal(await gas('0x30315000'), 53_158n);
+});
+
 test('Amsterdam (Glamsterdam) blocks run Amsterdam’s rules: what Sepolia’s node charges, and the chain’s own transfer log', async () => {
   // A block whose header says it is Amsterdam's, on Ethereum's testnet. The gas figures are those Sepolia's node gave
   // for the same requests on 2026-11-11.

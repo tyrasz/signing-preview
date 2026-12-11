@@ -3785,7 +3785,11 @@ export class ForkSimulator implements Simulator {
       await evm.journal.cleanup();
       state.originalStorageCache.clear();
       // (An address that isn't a precompile on this chain is an account like any other: cold until touched.)
-      for (const a of [caller, target, block.header.coinbase.toString(), ...(chainId === BASE ? [...Object.keys(BASE_REGISTRIES), B20_FACTORY].map(r => r.slice(2)) : []), ...[...evm.precompiles.keys()].filter(k => !absent.some(x => x.address.slice(2) === k))]) evm.journal.addAlwaysWarmAddress(a);
+      // (A creation has no target: the contract it makes is warmed as it is made, and the zero address, which stands
+      // for "none" here, is as cold as any. Warmed, initcode that read its balance or called it came out a cold
+      // account's 2,500 gas under the node's: 53,163 for the 55,663 that the nodes of Ethereum, Arbitrum One, Base,
+      // OP Mainnet, Polygon and BNB Chain each gave, 207,763 for Sepolia's 210,663; 2026-12-11.)
+      for (const a of [caller, ...(req.to ? [target] : []), block.header.coinbase.toString(), ...(chainId === BASE ? [...Object.keys(BASE_REGISTRIES), B20_FACTORY].map(r => r.slice(2)) : []), ...[...evm.precompiles.keys()].filter(k => !absent.some(x => x.address.slice(2) === k))]) evm.journal.addAlwaysWarmAddress(a);
       for (const e of req.accessList ?? []) { evm.journal.addAlwaysWarmAddress(e.address); for (const k of e.storageKeys) evm.journal.addAlwaysWarmSlot(e.address, k); }
       // The sender's nonce goes up first, then the EIP-7702 authorizations apply (and stay, whatever the call does).
       const sender = createAddressFromString(caller);
