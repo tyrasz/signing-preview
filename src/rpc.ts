@@ -17,7 +17,8 @@ export const ASK_AGAIN_MS = 10 * 60_000;
 
 /**
  * What a node was found not to do (it has no eth_simulateV1, it ignores state overrides, it won't build a call with
- * blob hashes, it has no eth_createAccessList), remembered for a time and then asked of it again.
+ * blob hashes, it has no eth_createAccessList, it takes no gas from a simulated call's sender), remembered for a time
+ * and then asked of it again.
  *
  * These were sets, added to and never taken from: for the life of the process. A node is found not to have a method
  * by what it says when asked, and what refuses for another reason can say the same ("transaction type not
@@ -38,6 +39,7 @@ export class Lapsing<K> {
     return false;
   }
   add(key: K): void { this.until.set(key, Date.now() + this.ms); }
+  delete(key: K): void { this.until.delete(key); }
   clear(): void { this.until.clear(); }
 }
 

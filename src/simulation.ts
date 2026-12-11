@@ -325,6 +325,11 @@ export class RpcSimulator implements Simulator {
   private noProbe = new Lapsing<number>();
   /** Chains whose node refused a call that names blob hashes (see buildable). */
   private noBlobCalls = new Lapsing<number>();
+  /**
+   * Chains whose node last answered a priced call without having taken its gas from the sender (readState's
+   * unloggedNative). An answer that shows which it did is read by itself; this is for one that doesn't.
+   */
+  private gasUnpaid = new Lapsing<number>();
   /** `urls`: an RPC per chain. See RpcSimulatorOptions for the fallback simulator and replays. */
   constructor(urls: Record<number, string>, options: RpcSimulatorOptions = {}) {
     this.urls = urls;
@@ -993,23 +998,43 @@ export class RpcSimulator implements Simulator {
     const stateOverrides = await simulateV1Overrides(reqs, this.stateOf(reqs));
     const blockOverrides = await this.blockOverrides(url, reqs);
     const before = await this.before(reqs[0].chainId, reqs, fitted);
-    // The native coin: what the balance moved beyond the logged transfers (and the gas a priced run's sender paid,
-    // exactly its gas used at its price on every node, 2026-11-12, an EIP-7702 call's too as priceFields prices it,
-    // 2026-11-15) is added as a transfer of its own, the logged ones kept for whom they name. Not for a blob call
-    // (its blob gas is paid too), nor the block's fee recipient (paid the tips).
-    const recipient = blockOverrides?.feeRecipient?.toLowerCase();
+    // The native coin: what the balance moved beyond the logged transfers, and beyond the gas a priced run's sender
+    // paid, is added as a transfer of its own, the logged ones kept for whom they name. Not for a blob call (its blob
+    // gas is paid too), nor the block's fee recipient (paid the tips).
+    // Whether the node took that gas from the sender, its answer says. Every node did, exactly the gas used at the
+    // call's price (2026-11-12; an EIP-7702 call's too as priceFields prices it, 2026-11-15), and it was taken as
+    // paid, until Base's public node (reth, base/v1.7.0; 2026-12-10) stopped charging a call it isn't asked to
+    // validate: the sender's balance came back as the logged transfers left it, and with the fee counted as paid
+    // every preview on Base showed its sender receiving what the gas costs (a wrap of 1 wei: "ETH in 166688016523").
+    // So a balance that moved by the logged transfers less the fee says the node charged it, and one that moved by
+    // the logged transfers alone that it didn't. One that moved otherwise (coin that came or went unlogged besides,
+    // as a SELFDESTRUCT's does on some nodes) doesn't say: it is read as the request's other calls said (settle),
+    // else as the node last said (gasUnpaid), else as charged.
+    const recipient = blockOverrides?.feeRecipient?.toLowerCase(), chain = reqs[0].chainId;
+    let charges: boolean | undefined;
+    const unsure: ((paid: boolean) => void)[] = [];
+    const settle = () => {
+      if (charges === true) this.gasUnpaid.delete(chain); else if (charges === false) this.gasUnpaid.add(chain);
+      for (const add of unsure.splice(0)) add(charges ?? !this.gasUnpaid.has(chain));
+    };
     // (Whether the owner's native transfers now add up to what its balance did: a call that read it, its readAssets.)
     const unloggedNative = (p: SimulationResult, i: number, owner: string, x: bigint, y: bigint, gasUsed = p.gasUsed): boolean => {
       if (reqs[i].blobVersionedHashes?.length || owner === recipient) return false;
       const fee = reqs[i].gasPrice !== undefined && reqs[i].from.toLowerCase() === owner ? (gasUsed ?? 0n) * reqs[i].gasPrice! : 0n;
       const logged = p.transfers.reduce((sum, t) => t.asset !== 'native' ? sum : sum + (t.to === owner ? t.raw : 0n) - (t.from === owner ? t.raw : 0n), 0n);
-      const unlogged = y - x + fee - logged;
+      const moved = y - x - logged, says = fee === 0n ? undefined : moved === -fee ? true : moved === 0n ? false : undefined;
       // (Elsewhere, too, for an account that isn't the call's sender, a UserOperation's: its call's target is the
       // EntryPoint, and what the account pays the EntryPoint is for the operation's preview to tell apart, its
       // prefund from its deposits: withoutGas, in src/erc4337-sim.ts.)
       const to = (reqs[i].to ?? READER).toLowerCase(), target = to === owner || owner !== reqs[i].from.toLowerCase() || owners.includes(to) ? ELSEWHERE : to;
-      if (unlogged < 0n) p.transfers.push({ asset: 'native', from: owner, to: target, raw: -unlogged });
-      else if (unlogged > 0n) p.transfers.push({ asset: 'native', from: target, to: owner, raw: unlogged });
+      const add = (paid: boolean) => {
+        const unlogged = moved + (paid ? fee : 0n);
+        if (unlogged < 0n) p.transfers.push({ asset: 'native', from: owner, to: target, raw: -unlogged });
+        else if (unlogged > 0n) p.transfers.push({ asset: 'native', from: target, to: owner, raw: unlogged });
+      };
+      if (fee === 0n) add(true);
+      else if (says === undefined) unsure.push(add);
+      else { charges ??= says; add(says); }
       return true;
     };
     // (On a node that caps the calls it runs, the reads between calls go packed: packReads.)
@@ -1074,6 +1099,7 @@ export class RpcSimulator implements Simulator {
         p.balancesRead = true;
         p.readAssets = readAssets;
       });
+      settle();
       return;
     }
     if (!out) return;
@@ -1119,6 +1145,7 @@ export class RpcSimulator implements Simulator {
       p.balancesRead = true;
       p.readAssets = readAssets;
     });
+    settle();
   }
 
   /**

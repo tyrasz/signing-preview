@@ -91,6 +91,7 @@ interface Program { label: string; code?: Hex; to?: string; data?: Hex; value?: 
   /** An access list (EIP-2930), with the transaction's type: 1 with `priced`, 2 with `fees`, 4 with an authorization list. */ accessList?: { address: string; storageKeys: string[] }[];
   /** Sent as an EIP-1559 transaction: a fee cap `cap` over the block's base fee and a tip `tip` (the whole cap where none); the local EVM is given the price that comes to. */ fees?: { cap: bigint; tip?: bigint };
   /** A creation: sent to no address, `data` its initcode. */ create?: boolean;
+  /** The word of what it returns that is the sender's balance, read in a call that pays for its gas (see unpaidGas). */ paid?: number;
   /** Its gas is given back in part at the end (a refund): what it needs is more than what it uses. */ refunds?: boolean;
   /** Reads what a program before it in the same block did: only where the node runs a block (not through eth_call). */ sequel?: boolean;
   /** A call or creation inside burns all the gas it is given (63/64 of what is left): on Arbitrum, whose node takes its L1 charge out of the gas a call is given, a little less of it. */ burns?: boolean }
@@ -158,7 +159,7 @@ function crafted(amsterdam: boolean): Program[] {
     { label: 'a static call that writes, given all the gas, on a limit of 20,000,000', code: asm(`00 00 00 00 ${KEEPER} GAS STATICCALL ${RET}`), gas: 20_000_000n, state: keeper },
     // Sent at a price, as a transaction is: its gas is bought before it runs, so its sender's balance is lower by
     // the gas limit at that price while it runs; what the code reads of the price, and the fee recipient's balance.
-    { label: 'BALANCE of the sender, in a call that pays for its gas', code: asm(`CALLER BALANCE ${RET}`), priced: true },
+    { label: 'BALANCE of the sender, in a call that pays for its gas', code: asm(`CALLER BALANCE ${RET}`), priced: true, paid: 0 },
     { label: 'GASPRICE and BASEFEE, in a call that pays for its gas', code: asm('GASPRICE 00 MSTORE BASEFEE 20 MSTORE 40 00 RETURN'), priced: true },
     // (First in its block: Polygon's node pays the fee recipient the base fee of a call sent at no price, which no
     // transaction is, before the next call in the block reads it; a program burning 19,687,885 gas so moved it.)
@@ -330,10 +331,10 @@ function accessListPrograms(): Program[] {
       state: { [D_RET]: { code: `0xef0100${RET42.slice(2)}` }, [RET42]: { code: '0x602a60005260206000f3' } } },
     // (First in a block: on HyperEVM, whose node answers each in an eth_call of its own, a wei the sender sent earlier in
     // the batch is gone from its balance in the local EVM's run.)
-    { label: 'type 2: GASPRICE and the sender\'s balance, at a cap of 2 gwei over the base fee and a tip of 1', code: price, fees: { cap: 2_000_000_000n, tip: 1_000_000_000n }, first: true },
+    { label: 'type 2: GASPRICE and the sender\'s balance, at a cap of 2 gwei over the base fee and a tip of 1', code: price, fees: { cap: 2_000_000_000n, tip: 1_000_000_000n }, first: true, paid: 1 },
     // (Not a tip above the cap itself: nodes refuse such a transaction outright, even unvalidated.)
     // (And on Arbitrum, whose node charges the call before it for its L1 data too, which the local EVM leaves to the node.)
-    { label: 'type 2: GASPRICE and the sender\'s balance, at a tip as large as the cap (1 gwei over the base fee)', code: price, fees: { cap: 1_000_000_000n }, first: true },
+    { label: 'type 2: GASPRICE and the sender\'s balance, at a tip as large as the cap (1 gwei over the base fee)', code: price, fees: { cap: 1_000_000_000n }, first: true, paid: 1 },
   ];
 }
 
@@ -2634,6 +2635,25 @@ const EXPECTED: Record<number, Record<string, string>> = {
 const AFTER_ACTIVATION = /^(BLOCKHASH of the block before(, whether there is one)?|EIP-2935's history contract, asked for the block (two )?before|EIP-2935 history 2 blocks back(, 1 wei sent)?|EIP-2935 history and BLOCKHASH agree, 2 blocks back|EIP-4788 beacon root at the time of the block before)$/;
 
 /**
+ * A node that takes no gas from the sender of a call it isn't asked to validate, as Base's public node was found to
+ * on 2026-12-10 (reth, base/v1.7.0; Ethereum's and OP Mainnet's reth nodes charge it, and so did Base's the day
+ * before): the sender's balance, read in a call that pays for its gas, is whole there, where the local EVM has taken the gas limit
+ * at the call's price before the call runs, as a transaction's is. Told by what differs between the two answers:
+ * that word alone, the node's the greater by a whole number of gas limits. The reason to give, or none.
+ * (The three programs that read it failed Base's scheduled check on 2026-12-10. What the preview makes of such a
+ * node: unloggedNative, in src/simulation.ts.)
+ */
+function unpaidGas(p: Program, node: Outcome, local: Outcome): string | undefined {
+  if (p.paid === undefined || node.kind !== 'runs' || local.kind !== 'runs' || node.gas !== local.gas || node.logs !== local.logs || node.returns.length !== local.returns.length) return undefined;
+  const at = 2 + 64 * p.paid, cut = (s: string) => [s.slice(0, at), s.slice(at, at + 64), s.slice(at + 64)];
+  const [before, whole, after] = cut(node.returns), [b, less, a] = cut(local.returns);
+  if (before !== b || after !== a || whole.length !== 64) return undefined;
+  const over = BigInt(`0x${whole}`) - BigInt(`0x${less}`), limit = p.gas ?? GAS;
+  if (over <= 0n || over % limit !== 0n) return undefined;
+  return `the node takes no gas from the sender of a call it simulates without validating it: the balance read whole there, and less the gas limit at ${over / limit} wei a gas in the local EVM, which buys the gas before the call runs, as a transaction's is`;
+}
+
+/**
  * Whether a gas difference is more than `slack` either way. A random program on Arbitrum is allowed the L1 charge
  * itself: its node takes the charge out of the gas a call is given, so a call inside that fails with all it was
  * handed burns a little less there (2 and 5 gas, in two programs of 192).
@@ -2712,7 +2732,7 @@ async function compare(chain: Chain, chainId: number, programs: Program[], repor
         // random programs: 94,219 of 100,000 used locally).
         const squeezed = !compareGas && batch[j].gas !== undefined && node.kind === 'fails' && /out of gas/i.test(node.why ?? '') && local.kind === 'runs' && local.gas !== undefined
           && local.gas + (l1Charge !== undefined && l1Charge > 0n ? l1Charge * 2n : 20_000n) >= batch[j].gas!;
-        const known = EXPECTED[chainId]?.[batch[j].label] ?? (report.amsterdam ? OVER_THE_CAP[batch[j].label] : undefined)
+        const known = EXPECTED[chainId]?.[batch[j].label] ?? unpaidGas(batch[j], node, local) ?? (report.amsterdam ? OVER_THE_CAP[batch[j].label] : undefined)
           ?? (chain.afterActivation && AFTER_ACTIVATION.test(batch[j].label) ? "the block before is the empty one the node puts at the fork's time (it takes calls only in the block after), which the local EVM hasn't" : undefined)
           ?? (squeezed ? `Arbitrum's node takes its charge for L1 data out of the gas the call is given: on ${batch[j].gas} it ran out where the local EVM used ${local.gas}` : undefined);
         if (process.env.RULES_FULL) console.log(`  [full] ${batch[j].label}:\n    node  ${node.kind} gas ${node.gas} ${node.why ?? ''}\n      ${node.returns}\n      logs ${node.logs}\n    local ${local.kind} gas ${local.gas} ${local.why ?? ''}\n      ${local.returns}\n      logs ${local.logs}`);

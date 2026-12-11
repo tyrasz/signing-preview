@@ -233,6 +233,48 @@ test('Native coin a node logs no transfer for (a SELFDESTRUCT) is read from the 
   assert.deepEqual(natives(op), [[alice, ELSEWHERE, 10n ** 18n]]);
 });
 
+test('Whether a node took a priced call’s gas from its sender is read from its answer: one that doesn’t charge shows no coin coming in', async () => {
+  // Base's public node (reth, base/v1.7.0; 2026-12-10) stopped taking a call's gas from its sender where it isn't
+  // asked to validate the call. The fee was counted as paid on every node, so there each preview showed its sender
+  // receiving what the gas costs: wrapping 1 wei, "ETH in 166688016523" for "ETH out 1".
+  const alice = ALICE.toLowerCase(), GAS = 0xd163n, PRICE = 10n, FEE = GAS * PRICE, START = 10n ** 18n;
+  const sends = (n: bigint) => [{ address: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', topics: [T.transfer, w(ALICE), w(ROUTER)], data: data(n) }];
+  // A node's answers for a batch of Alice's calls: each call's logged transfers, and her coin once it has run.
+  type Step = { logs: { address: string; topics: string[]; data: string }[]; after: bigint };
+  let steps: Step[] = [];
+  const fetchImpl = (async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)), calls = body.params[0].blockStateCalls[0].calls as { from?: string; to?: string; data: string }[];
+    if (body.params[0].traceTransfers) return new Response(JSON.stringify({ result: [{ calls: steps.map(s => ({ status: '0x1', gasUsed: '0xd163', returnData: '0x', logs: s.logs })) }] }));
+    let done = 0;
+    return new Response(JSON.stringify({ result: [{ calls: calls.map(c => {
+      if (c.from?.toLowerCase() === alice) { done++; return { status: '0x1', gasUsed: '0xd163', returnData: '0x', logs: [] }; }
+      return { status: '0x1', gasUsed: '0x5208', logs: [], returnData: c.data.startsWith('0x4d2301cc') ? data(done ? steps[done - 1].after : START) : '0x' };
+    }) }] }));
+  }) as typeof fetch;
+  const simulator = new RpcSimulator({ 8453: 'http://rpc.invalid' }, { fetchImpl });
+  const natives = (r: SimulationResult) => r.transfers.filter(t => t.asset === 'native').map(t => [t.from, t.to, t.raw]);
+  const call = (to: string, value: bigint): SimulationRequest => ({ chainId: 8453, from: alice, to, data: '0x', value, gasPrice: PRICE });
+  const run = async (given: Step[], requests: SimulationRequest[]) => { steps = given; return (await simulator.simulateBatch(requests))!.map(natives); };
+  // A call that selfdestructs Alice's account, its coin gone with no transfer logged: what its balance did is the
+  // coin gone and, on a node that charges, the gas, and the answer doesn't say which. Read as charged, as every
+  // node did: the gas isn't a transfer.
+  assert.deepEqual(await run([{ logs: [], after: 0n }], [call(alice, 0n)]), [[[alice, ELSEWHERE, START - FEE]]]);
+  // A node that didn't charge: 5 wei sent, logged, and the balance down by the 5. Nothing comes in.
+  assert.deepEqual(await run([{ logs: sends(5n), after: START - 5n }], [call(ROUTER, 5n)]), [[[alice, ROUTER, 5n]]]);
+  // ...and the selfdestruct is now read as that node answers: all of the coin gone, no gas among it.
+  assert.deepEqual(await run([{ logs: [], after: 0n }], [call(alice, 0n)]), [[[alice, ELSEWHERE, START]]]);
+  // A node that charges says so too (another backend behind the same address, or the node updated again), and the
+  // next answer that doesn't say is read as charged again.
+  assert.deepEqual(await run([{ logs: sends(5n), after: START - 5n - FEE }], [call(ROUTER, 5n)]), [[[alice, ROUTER, 5n]]]);
+  assert.deepEqual(await run([{ logs: [], after: 0n }], [call(alice, 0n)]), [[[alice, ELSEWHERE, START - FEE]]]);
+  // Within one request, a call whose answer doesn't say is read as its other calls say, whichever comes first: the
+  // selfdestruct, then a plain payment, on a node that doesn't charge and on one that does.
+  assert.deepEqual(await run([{ logs: [], after: 7n }, { logs: sends(5n), after: 2n }], [call(alice, 0n), call(ROUTER, 5n)]), [[[alice, ELSEWHERE, START - 7n]], [[alice, ROUTER, 5n]]]);
+  assert.deepEqual(await run([{ logs: [], after: 10n ** 9n }, { logs: sends(5n), after: 10n ** 9n - 5n - FEE }], [call(alice, 0n), call(ROUTER, 5n)]), [[[alice, ELSEWHERE, START - 10n ** 9n - FEE]], [[alice, ROUTER, 5n]]]);
+  // A call at no price says nothing of the gas, and is read as before on either node.
+  assert.deepEqual(await run([{ logs: [], after: 0n }], [{ ...call(alice, 0n), gasPrice: undefined }]), [[[alice, ELSEWHERE, START]]]);
+});
+
 test('On a node that splits a block’s gas among the calls that set none, a heavy balanceOf is read again on its own', async () => {
   // reth's eth_simulateV1 (BNB Chain's public node) gives each call without a gas field an equal share of what the
   // block has left. A token like Open Genesis works out a holder's balance for 1.37 million gas and emits events
